@@ -1487,7 +1487,9 @@ for (const id of [
       state.grabAllRemaining = false;
       document.querySelectorAll("[data-grab]").forEach((c) => c.classList.remove("active"));
     }
-    if (id === "startNumberInput" && state.mode === "series" && state.startBySeriesIndex) {
+    if (id === "startNumberInput" && state.mode === "series") {
+      state.startBySeriesIndex = true;
+      setActiveStartMode(null);
       const targetNum = Math.max(1, parseInt($("startNumberInput").value, 10) || 1);
       if (targetNum === 1 && state.firstChapterUrl) {
         $("startChapterLabel").textContent = "Chapter 1 (First Chapter)";
