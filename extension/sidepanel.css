@@ -572,7 +572,7 @@ code {
 .progress-meta {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 96px;
-  grid-template-rows: auto auto;
+  grid-template-rows: 14px 30px;
   align-items: center;
   column-gap: 8px;
   row-gap: 3px;
@@ -603,19 +603,41 @@ code {
 }
 
 .wait-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
   grid-column: 2;
   grid-row: 2;
   justify-self: end;
   box-sizing: border-box;
   width: 96px;
+  height: 30px;
   text-align: right;
   white-space: nowrap;
   font-size: 11px;
   font-weight: 600;
-  padding: 1px 7px;
+  padding: 2px 7px;
+  line-height: 1;
+  gap: 2px;
   border-radius: 999px;
   background: var(--amber-soft);
   color: var(--amber);
+}
+
+.wait-pill[hidden] {
+  display: flex;
+  visibility: hidden;
+}
+
+.wait-label {
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.wait-time {
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .progress-track {

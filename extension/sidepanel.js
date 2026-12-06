@@ -99,7 +99,7 @@ const fetcher = new ScribbleFetcher({
     if (!el) return;
     if (ms > 0) {
       el.hidden = false;
-      el.textContent = `Polite wait ${(ms / 1000).toFixed(1)}s`;
+      el.querySelector(".wait-time").textContent = `${(ms / 1000).toFixed(1)}s`;
       if (liveEtaTracker && ms > liveEtaTracker.inFlightWaitTotalMs) {
         liveEtaTracker.inFlightWaitTotalMs = ms;
       }
