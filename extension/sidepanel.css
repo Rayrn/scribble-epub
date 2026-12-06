@@ -613,12 +613,12 @@ code {
   align-self: start;
   box-sizing: border-box;
   width: max-content;
-  height: 31px;
+  height: 35px;
   text-align: right;
   white-space: nowrap;
   font-size: 11px;
   font-weight: 600;
-  padding: 0 6px;
+  padding: 3px 8px;
   line-height: 14px;
   border-radius: 999px;
   background: var(--amber-soft);
