@@ -6,6 +6,7 @@ let runnerStatus = {
   running: false,
   volumes: [],
 };
+let pendingRunnerStart = false;
 let creatingRunner = null;
 let restoringRunnerStatus = null;
 let hasFreshRunnerStatus = false;
@@ -85,7 +86,16 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onMessage.addListener((message) => {
       if (message?.type === "RUNNER_STATUS") {
         hasFreshRunnerStatus = true;
-        runnerStatus = { ...runnerStatus, ...message.status };
+        const reportedStatus = message.status || {};
+        if (pendingRunnerStart && !reportedStatus.running) {
+          runnerStatus = {
+            ...runnerStatus,
+            ...(Array.isArray(reportedStatus.volumes) ? { volumes: reportedStatus.volumes } : {}),
+          };
+        } else {
+          runnerStatus = { ...runnerStatus, ...reportedStatus };
+          if (reportedStatus.running) pendingRunnerStart = false;
+        }
         persistRunnerStatus(!runnerStatus.running);
         updateActionBadge(runnerStatus);
         for (const panelPort of sidePanelPorts) {
@@ -101,7 +111,9 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onDisconnect.addListener(() => {
       if (runnerPort === port) runnerPort = null;
     });
-    port.postMessage({ type: "GET_RUNNER_STATUS" });
+    restoreRunnerStatus().then(() => {
+      if (runnerPort === port) port.postMessage({ type: "GET_RUNNER_STATUS" });
+    });
     return;
   }
 
@@ -112,10 +124,15 @@ chrome.runtime.onConnect.addListener((port) => {
       runnerPort?.postMessage({ type: "GET_RUNNER_STATUS" });
     });
     port.onMessage.addListener(async (message) => {
+      let ownsPendingRunnerStart = false;
       try {
         if (message?.type === "START_RUN") {
           await restoreRunnerStatus();
-          if (runnerStatus.running) throw new Error("A background download is already running.");
+          if (runnerStatus.running || pendingRunnerStart) {
+            throw new Error("A background download is already running.");
+          }
+          pendingRunnerStart = true;
+          ownsPendingRunnerStart = true;
           runnerStatus = {
             ...runnerStatus,
             running: true,
@@ -137,8 +154,10 @@ chrome.runtime.onConnect.addListener((port) => {
           runnerPort?.postMessage({ type: "CLEAR_VOLUMES" });
         }
       } catch (err) {
-        if (message?.type === "START_RUN") {
+        if (ownsPendingRunnerStart && pendingRunnerStart) {
+          pendingRunnerStart = false;
           runnerStatus = { ...runnerStatus, running: false, detail: err?.message || String(err) };
+          persistRunnerStatus(true);
           updateActionBadge(runnerStatus);
           broadcastRunnerStatus();
         }

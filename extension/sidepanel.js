@@ -52,6 +52,7 @@ function connectContextPort() {
       if (contextPort !== port) return;
       contextPort = null;
       contextPortReady = false;
+      rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
       scheduleContextReconnect();
     });
     flushQueuedContextMessages();
@@ -74,6 +75,14 @@ function scheduleContextReconnect() {
   }, delay);
 }
 
+function rejectPendingDownloads(reason) {
+  for (const [requestId, pending] of pendingDownloads) {
+    clearTimeout(pending.timeoutId);
+    pendingDownloads.delete(requestId);
+    pending.reject(new Error(reason));
+  }
+}
+
 function flushQueuedContextMessages() {
   while (contextPortReady && queuedContextMessages.length > 0) {
     const message = queuedContextMessages.shift();
@@ -83,6 +92,7 @@ function flushQueuedContextMessages() {
       queuedContextMessages.unshift(message);
       contextPortReady = false;
       contextPort = null;
+      rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
       scheduleContextReconnect();
     }
   }
@@ -99,6 +109,7 @@ function postContextMessage(message, { queueWhenDisconnected = false } = {}) {
   } catch {
     contextPortReady = false;
     contextPort = null;
+    rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
     if (queueWhenDisconnected) queuedContextMessages.push(message);
     scheduleContextReconnect();
     return false;
@@ -175,33 +186,39 @@ function syncUpdateButtonDisabledState() {
 
 function applyRemoteRunStatus(status) {
   if (!status) return;
-  const wasRunning = state.running;
+  const wasRunnerRunning = Boolean(runnerStatus?.running);
   runnerStatus = status;
-  state.running = Boolean(status.running);
-  syncUpdateButtonDisabledState();
-  $("startRunBtn").disabled = state.running;
-  $("stopRunBtn").hidden = !state.running;
-  $("progressPanel").hidden = !state.running && !status.detail;
-  if (status.countText) $("progressCountText").textContent = status.countText;
-  if (status.detail) $("progressDetailText").textContent = status.detail;
-  if (Number.isFinite(status.progressPercent)) {
-    $("progressBarFill").style.width = `${status.progressPercent}%`;
+  const localOperationOwnsUi = Boolean(state.abortController) && !status.running;
+  if (!localOperationOwnsUi) {
+    state.running = Boolean(status.running) || Boolean(state.abortController);
+    syncUpdateButtonDisabledState();
+    $("startRunBtn").disabled = state.running;
+    $("stopRunBtn").hidden = !state.running;
+    $("progressPanel").hidden = !state.running && !status.detail;
+    if (status.running) $("actionCard").hidden = false;
+    if (status.countText) $("progressCountText").textContent = status.countText;
+    if (status.detail) $("progressDetailText").textContent = status.detail;
+    if (Number.isFinite(status.progressPercent)) {
+      $("progressBarFill").style.width = `${status.progressPercent}%`;
+    }
+    $("etaText").textContent = status.eta || "";
+    $("etaText").hidden = !status.eta;
+    $("waitCountdownText").hidden = !status.waitVisible;
+    document.querySelector("#waitCountdownText .wait-time").textContent = status.wait || "";
+    if (status.banner) showBanner(status.banner, status.bannerKind || "info");
+    else if (status.running) {
+      showBanner("Download is running in the background. You can close this panel and reopen it from the toolbar.", "info");
+    } else showBanner("");
   }
-  $("etaText").textContent = status.eta || "";
-  $("etaText").hidden = !status.eta;
-  $("waitCountdownText").hidden = !status.waitVisible;
-  document.querySelector("#waitCountdownText .wait-time").textContent = status.wait || "";
-  if (status.banner) showBanner(status.banner, status.bannerKind || "info");
-  else if (status.running) {
-    showBanner("Download is running in the background. You can close this panel and reopen it from the toolbar.", "info");
-  } else showBanner("");
-  state.generatedBlobs = (status.volumes || []).map((volume) => ({
+  const localVolumes = state.generatedBlobs.filter((volume) => !volume.background);
+  const backgroundVolumes = (status.volumes || []).map((volume) => ({
     filename: volume.filename,
     blobUrl: volume.url,
     background: true,
   }));
+  state.generatedBlobs = [...localVolumes, ...backgroundVolumes];
   renderVolumesList();
-  if (wasRunning && !state.running) {
+  if (wasRunnerRunning && !status.running) {
     refreshCacheBadges().catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
   }
 }
@@ -1069,11 +1086,18 @@ async function handleLoadFullToc() {
     $("etaText").hidden = true;
     await fetcher.clearNavigationHeaders();
     $("waitCountdownText").hidden = true;
-    state.running = false;
-    syncUpdateButtonDisabledState();
     state.abortController = null;
-    $("loadFullTocBtn").disabled = false;
-    $("stopRunBtn").hidden = true;
+    if (runnerStatus) applyRemoteRunStatus(runnerStatus);
+    else {
+      state.running = false;
+      syncUpdateButtonDisabledState();
+    }
+    $("loadFullTocBtn").disabled = state.running;
+    if (!state.running) {
+      $("stopRunBtn").hidden = true;
+      $("progressPanel").hidden = true;
+    }
+    refreshCacheBadges().catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
   }
 }
 
@@ -1314,7 +1338,7 @@ $("startRunBtn").addEventListener("click", launchBackgroundRun);
 
 $("stopRunBtn").addEventListener("click", () => {
   if (state.abortController) state.abortController.abort();
-  else postContextMessage({ type: "STOP_RUN" });
+  if (!state.abortController || runnerStatus?.running) postContextMessage({ type: "STOP_RUN" });
 });
 
 $("repackCachedBtn").addEventListener("click", handleRepackCached);
