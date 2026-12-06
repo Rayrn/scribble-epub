@@ -16,11 +16,11 @@ import {
   parseSeriesDocument,
 } from "./lib/scribblehub.js";
 import {
-  applyCachedSeriesIfCurrent,
   applyNewestCachedChapterIfCurrent,
   canStartBackgroundRun,
   compareCachedChapterOrder,
   getBackgroundVolumeSignature,
+  hydrateCachedSeriesState,
   localOperationOwnsPanel,
   mergeGeneratedVolumes,
   resetRunnerSeriesState,
@@ -174,10 +174,8 @@ function applyRemoteRunStatus(status) {
     const seriesId = status.context?.state?.seriesId || state.seriesId;
     if (state.seriesId !== seriesId) return;
     hydrateFromCachedSeries(seriesId)
-      .then(async (hydrated) => {
+      .then((hydrated) => {
         if (!hydrated || state.seriesId !== seriesId) return;
-        await refreshNewestCachedChapter(seriesId);
-        if (state.seriesId !== seriesId) return;
         renderStoryState();
       })
       .catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
@@ -532,7 +530,6 @@ async function handleImportSeriesCache(event) {
     if (!confirm(`Import ${chapters.length} chapter(s) for "${series.title}"?${detail}`)) return;
     await cache.importSeriesArchive(series, chapters);
     await hydrateFromCachedSeries(state.seriesId);
-    await refreshNewestCachedChapter();
     await refreshCacheBadges();
     await refreshCacheChapterList();
     showBanner(`Imported ${chapters.length} cached chapter(s) for ${series.title}.`, "success");
@@ -647,10 +644,8 @@ function restoreRunnerContext(context) {
   applyOverrides();
   if (seriesChanged) {
     const seriesId = runState.seriesId;
-    hydrateFromCachedSeries(seriesId).then(async (hydrated) => {
+    hydrateFromCachedSeries(seriesId).then((hydrated) => {
       if (!hydrated || state.seriesId !== seriesId) return;
-      await refreshNewestCachedChapter(seriesId);
-      if (state.seriesId !== seriesId) return;
       if (state.tocEntries.length > 0) {
         $("tocPickerWrap").hidden = false;
         renderTocDropdown($("tocFilterInput").value);
@@ -698,8 +693,13 @@ function renderTocDropdown(filterText = "") {
 }
 
 async function hydrateFromCachedSeries(seriesId) {
-  const cachedSeries = await cache.getSeries(seriesId);
-  return applyCachedSeriesIfCurrent(state, seriesId, state.seriesId, cachedSeries);
+  const result = await hydrateCachedSeriesState(state, seriesId, {
+    getSelectedSeriesId: () => state.seriesId,
+    getSeries: (id) => cache.getSeries(id),
+    getChapters: (id) => cache.getChaptersForSeries(id),
+  });
+  if (result.applied) updateCachedStartButton();
+  return result.applied;
 }
 
 async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
@@ -744,7 +744,7 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
       genres: state.genres,
       totalChapters: state.totalChapters,
     });
-    const newestCachedChapter = await refreshNewestCachedChapter(state.seriesId);
+    const newestCachedChapter = state.newestCachedChapter;
 
     if (state.tocEntries.length > 0) {
       $("tocPickerWrap").hidden = false;
@@ -793,8 +793,6 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
     if (parsedCh.rawContentHtml) {
       await cache.saveChapter(parsedCh);
     }
-
-    await refreshNewestCachedChapter(state.seriesId);
 
     await hydrateFromCachedSeries(state.seriesId);
 

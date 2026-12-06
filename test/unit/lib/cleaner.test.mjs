@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cleanChapterToXhtml, isDecorativeDividerText } from "../extension/lib/cleaner.js";
-import { parseMiniHtml } from "./helpers/mini-dom.js";
+import { cleanChapterToXhtml, isDecorativeDividerText } from "../../../extension/lib/cleaner.js";
+import { parseMiniHtml } from "../helpers/mini-dom.js";
 
 test("ElevenReader cleaner strips author notes, silences dividers, flattens stat tables, and deduplicates title", () => {
   assert.equal(isDecorativeDividerText("***"), true);

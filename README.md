@@ -35,7 +35,10 @@ Run the automated test suite (Node.js 24+ and Python 3 required for ZIP CRC and 
 npm test
 ```
 
-The suite is split into focused files for background-run lifecycle, reconnecting ports, panel state, run metadata, Scribble Hub parsing, content cleanup, EPUB/ZIP generation, and updater behaviour.
+Tests are organised by scope.
+`test/unit/lib/` mirrors `extension/lib/` and covers isolated module behaviour, including state transitions and async cache hydration with mocked cache reads.
+`test/integration/` covers extension lifecycle behaviour across the background runner and reconnecting panel port.
+Run `npm test` for both layers, or `npm run test:unit` and `npm run test:integration` separately.
 
 Syntax-check the extension entrypoints without mutating any files:
 

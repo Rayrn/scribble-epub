@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createReconnectingPort } from "../extension/lib/reconnecting-port.js";
+import { createReconnectingPort } from "../../../extension/lib/reconnecting-port.js";
 
 function event() {
   const listeners = [];

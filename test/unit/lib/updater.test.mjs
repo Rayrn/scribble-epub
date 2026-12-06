@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compareVersions } from "../extension/lib/updater.js";
-import { ZipArchive, unzipEntries } from "../extension/lib/zip.js";
+import { compareVersions } from "../../../extension/lib/updater.js";
+import { ZipArchive, unzipEntries } from "../../../extension/lib/zip.js";
 
 test("unzipEntries and compareVersions handle release zip extraction and version checks", async () => {
   assert.equal(compareVersions("0.1.2", "0.1.1"), 1);

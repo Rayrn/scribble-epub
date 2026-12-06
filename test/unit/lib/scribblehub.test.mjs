@@ -4,8 +4,8 @@ import {
   ScribbleFetcher, detectSecurityChallenge, classifyScribbleUrl,
   extractChapterNumberFromTitle, normalizeTocOldestFirst,
   parseChapterDocument, parseSeriesDocument, parseTocEntriesFromDoc,
-} from "../extension/lib/scribblehub.js";
-import { parseMiniHtml } from "./helpers/mini-dom.js";
+} from "../../../extension/lib/scribblehub.js";
+import { parseMiniHtml } from "../helpers/mini-dom.js";
 
 test("classifyScribbleUrl parses series and chapter URLs accurately", () => {
   const s = classifyScribbleUrl(

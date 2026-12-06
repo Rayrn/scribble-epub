@@ -54,6 +54,26 @@ export function applyCachedSeriesIfCurrent(state, seriesId, selectedSeriesId, ca
   return true;
 }
 
+export async function hydrateCachedSeriesState(state, seriesId, {
+  getSelectedSeriesId,
+  getSeries,
+  getChapters,
+}) {
+  const [cachedSeries, chapters] = await Promise.all([
+    getSeries(seriesId),
+    getChapters(seriesId),
+  ]);
+
+  // Cache reads can finish after the user has selected another story.
+  if (getSelectedSeriesId() !== seriesId) {
+    return { applied: false, chapter: null };
+  }
+
+  applyCachedSeriesIfCurrent(state, seriesId, seriesId, cachedSeries);
+  const newest = applyNewestCachedChapterIfCurrent(state, seriesId, seriesId, chapters);
+  return { applied: true, chapter: newest.chapter };
+}
+
 export function applyNewestCachedChapterIfCurrent(state, seriesId, selectedSeriesId, chapters) {
   if (selectedSeriesId !== seriesId) return { applied: false, chapter: null };
   const ordered = [...chapters].sort(compareCachedChapterOrder);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveEpubMetadata } from "../extension/lib/run-controller.js";
+import { resolveEpubMetadata } from "../../../extension/lib/run-controller.js";
 
 test("EPUB metadata uses fetched values unless the user supplied overrides", () => {
   const resolved = resolveEpubMetadata({ title: "Fetched Story", author: "Fetched Author" }, {});

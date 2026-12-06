@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  applyCachedSeriesIfCurrent,
   applyNewestCachedChapterIfCurrent,
   canStartBackgroundRun,
   getBackgroundVolumeSignature,
+  hydrateCachedSeriesState,
   localOperationOwnsPanel,
   mergeGeneratedVolumes,
   resetRunnerSeriesState,
   restoreContextForNewRunnerRun,
-} from "../extension/lib/runner-panel-state.js";
+} from "../../../extension/lib/runner-panel-state.js";
 
 test("same-story reruns restore settings on every idle-to-running transition", () => {
   const firstContext = { state: { seriesId: "series-a", startUrl: "/chapter/1" }, chunkSize: 100 };
@@ -42,19 +42,62 @@ test("background status replaces only runner volumes and keeps locally packed EP
   assert.equal(getBackgroundVolumeSignature(remote), getBackgroundVolumeSignature([...remote]));
 });
 
-test("a delayed cache read cannot apply metadata after the selected story changes", async () => {
+test("a delayed mocked cache read cannot apply metadata or chapters after selection changes", async () => {
   const state = { seriesId: "series-a", title: "", author: "", coverUrl: "", description: "", genres: [], totalChapters: 0, tocEntries: [] };
-  let finishRead;
-  const cachedRead = new Promise((resolve) => { finishRead = resolve; });
-  const hydration = cachedRead.then((cached) =>
-    applyCachedSeriesIfCurrent(state, "series-a", state.seriesId, cached));
+  let finishSeriesRead;
+  let finishChaptersRead;
+  const seriesRead = new Promise((resolve) => { finishSeriesRead = resolve; });
+  const chaptersRead = new Promise((resolve) => { finishChaptersRead = resolve; });
+  const cache = {
+    getSeries: (id) => {
+      assert.equal(id, "series-a");
+      return seriesRead;
+    },
+    getChapters: (id) => {
+      assert.equal(id, "series-a");
+      return chaptersRead;
+    },
+  };
+  const hydration = hydrateCachedSeriesState(state, "series-a", {
+    ...cache,
+    getSelectedSeriesId: () => state.seriesId,
+  });
 
   state.seriesId = "series-b";
-  finishRead({ title: "Series A", author: "Author A", tocEntries: [{ title: "A1" }] });
+  finishSeriesRead({ title: "Series A", author: "Author A", tocEntries: [{ title: "A1" }] });
+  finishChaptersRead([{ title: "Chapter 100", chapterId: "100", url: "/series-a/100" }]);
 
-  assert.equal(await hydration, false);
+  assert.deepEqual(await hydration, { applied: false, chapter: null });
   assert.equal(state.title, "");
   assert.deepEqual(state.tocEntries, []);
+  assert.equal(state.newestCachedChapter, undefined);
+});
+
+test("cache hydration uses mocked reads and applies metadata plus newest chapter for the selected story", async () => {
+  const state = { seriesId: "series-a", title: "", author: "", coverUrl: "", description: "", genres: [], totalChapters: 0, tocEntries: [] };
+  const calls = [];
+  const result = await hydrateCachedSeriesState(state, "series-a", {
+    getSelectedSeriesId: () => state.seriesId,
+    getSeries: async (id) => {
+      calls.push(["series", id]);
+      return { title: "Series A", author: "Author A", tocEntries: [{ title: "Chapter 1" }] };
+    },
+    getChapters: async (id) => {
+      calls.push(["chapters", id]);
+      return [
+        { title: "Chapter 9: Later", chapterId: "9", url: "/series-a/9" },
+        { title: "Chapter 2: Earlier", chapterId: "2", url: "/series-a/2" },
+      ];
+    },
+  });
+
+  assert.deepEqual(calls.sort(), [["chapters", "series-a"], ["series", "series-a"]]);
+  assert.equal(result.applied, true);
+  assert.equal(result.chapter.url, "/series-a/9");
+  assert.equal(state.title, "Series A");
+  assert.equal(state.author, "Author A");
+  assert.deepEqual(state.tocEntries, [{ title: "Chapter 1" }]);
+  assert.equal(state.newestCachedChapter.url, "/series-a/9");
 });
 
 test("changing runner stories clears the previous newest cached chapter", () => {

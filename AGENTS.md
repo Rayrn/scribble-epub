@@ -28,7 +28,9 @@ Pushes to `main` trigger `.github/workflows/release.yml` to test, version-stamp 
 - `git status --short --branch` — inspect working-tree state and tracking branch.
 - `git diff --check` — check for whitespace errors before staging or committing.
 - `node --check extension/background.js && node --check extension/sidepanel.js && node --check extension/lib/updater.js` — syntax-check Chrome extension modules without writing files.
-- `npm test` — run `node --test test/*.test.mjs`, verifying URL/TOC normalisation, TTS cleaning, ZIP round-tripping, and Python `zipfile` + `ElementTree` EPUB validation using a self-cleaning OS temp file.
+- `npm test` — run both test layers.
+- `npm run test:unit` — test isolated modules and mocked dependencies under `test/unit/lib/`, mirroring `extension/lib/`.
+- `npm run test:integration` — test extension lifecycle behaviour under `test/integration/`.
 
 ### Service Commands
 

@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "../extension/lib/epub.js";
-import { ZipArchive, unzipEntries } from "../extension/lib/zip.js";
-import { parseMiniHtml } from "./helpers/mini-dom.js";
+import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "../../../extension/lib/epub.js";
+import { ZipArchive, unzipEntries } from "../../../extension/lib/zip.js";
+import { parseMiniHtml } from "../helpers/mini-dom.js";
 
 test("chunkChaptersIntoVolumes and buildEpubBytes produce valid OCF/XML 100-chapter EPUBs", async () => {
   const chapters = Array.from({ length: 235 }, (_, i) => {

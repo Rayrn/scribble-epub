@@ -73,7 +73,7 @@ function createBackgroundHarness({ createDocument, closeDocument } = {}) {
     downloads: { download: async () => 1 },
     cookies: { getAll: async () => [], set: async () => {} },
   };
-  const source = fs.readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const source = fs.readFileSync(new URL("../../extension/background.js", import.meta.url), "utf8");
   const sandbox = { chrome, URL, Date, Promise, setTimeout, console };
   vm.runInNewContext(source, sandbox, { filename: "extension/background.js" });
   return {
