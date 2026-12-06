@@ -2,6 +2,8 @@
 
 A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **100-chapter EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
 
+[![Build & Release Extension](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml)
+
 ## Purpose
 
 Importing serialised web novels into ElevenReader one chapter at a time is tedious, while generic web-to-EPUB tools often scrape Scribble Hub backwards or trip Cloudflare rate limits.
