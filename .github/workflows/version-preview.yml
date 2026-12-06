@@ -1,0 +1,78 @@
+name: Version Preview
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: version-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The workflow itself comes from the base branch. Only the PR manifest is read below;
+      # no scripts, workflows, or actions from the PR checkout are executed.
+      - name: Checkout pull request merge result
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+
+      - name: Calculate and update version preview comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          LAST_RELEASE_RUN="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?per_page=1" \
+            --jq '.workflow_runs[0].run_number // 0')"
+          if [[ ! "$LAST_RELEASE_RUN" =~ ^[0-9]+$ ]]; then
+            echo "Could not read the latest release workflow run number: $LAST_RELEASE_RUN" >&2
+            exit 1
+          fi
+          NEXT_RELEASE_RUN=$((LAST_RELEASE_RUN + 1))
+
+          BASE_VERSION="$(jq -r '.version // empty' extension/manifest.json)"
+          if [[ ! "$BASE_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            echo "Manifest version must use major.minor.patch format: $BASE_VERSION" >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${NEXT_RELEASE_RUN}"
+
+          cat > version-preview-comment.md <<EOF
+          <!-- scribble-epub-version-preview -->
+
+          ## Version Preview
+
+          If this PR is merged and the next release workflow run publishes successfully, the extension version will be **$VERSION**.
+
+          The release workflow stamps the manifest's major and minor version with its run number. The latest release workflow run is #$LAST_RELEASE_RUN, so the next run is expected to be #$NEXT_RELEASE_RUN. Another release run before this PR is merged will change the preview.
+          EOF
+
+          COMMENT_ID="$(gh api \
+            "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --paginate \
+            --jq '.[] | select(.user.type == "Bot" and (.body | contains("<!-- scribble-epub-version-preview -->"))) | .id' \
+            | tail -n 1)"
+
+          if [[ -n "$COMMENT_ID" ]]; then
+            gh api --method PATCH \
+              "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" \
+              -F body=@version-preview-comment.md
+          else
+            gh api --method POST \
+              "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              -F body=@version-preview-comment.md
+          fi
