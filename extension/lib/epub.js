@@ -1,10 +1,13 @@
 /**
- * EPUB 3 (+ EPUB 2 NCX compatible) builder and 100-chapter volume chunker.
+ * EPUB 3 (+ EPUB 2 NCX compatible) builder and title-aware volume chunker.
  * Outputs clean chapter-level TOC metadata so ElevenReader recognises every chapter title.
  */
 
 import { cleanChapterToXhtml, escapeXml } from "./cleaner.js";
+import { extractChapterNumberFromTitle } from "./scribblehub.js";
 import { ZipArchive } from "./zip.js";
+
+const MAX_BOUNDARY_WINDOW = 10;
 
 const DEFAULT_STYLESHEET = `body {
   font-family: Georgia, "Times New Roman", serif;
@@ -67,8 +70,68 @@ function padChapterNum(num, width = 4) {
   return String(Math.max(0, Math.floor(num))).padStart(width, "0");
 }
 
+function boundaryWindow(chunkSize) {
+  return Math.min(MAX_BOUNDARY_WINDOW, Math.floor(Math.max(1, chunkSize) / 2));
+}
+
+export function getVolumeBoundaryWindow(chunkSize = 100) {
+  const safeChunk = Math.max(1, Math.floor(Number(chunkSize) || 100));
+  return boundaryWindow(safeChunk);
+}
+
+function getTitleBoundary(chapters, cutIndex) {
+  const nextTitle = String(chapters[cutIndex]?.title || "").trim();
+  if (/^interlude\b/i.test(nextTitle)) return { type: "interlude", title: nextTitle };
+  if (extractChapterNumberFromTitle(nextTitle) !== 1) return null;
+
+  for (let index = cutIndex - 1; index >= Math.max(0, cutIndex - 5); index -= 1) {
+    const previousNumber = extractChapterNumberFromTitle(chapters[index]?.title);
+    if (previousNumber == null) continue;
+    return previousNumber > 1 ? { type: "book", title: nextTitle } : null;
+  }
+  return null;
+}
+
+function findSuggestedCut(chapters, target, window, startOffset = 0) {
+  const minCut = Math.max(1, target - window);
+  const maxCut = Math.min(chapters.length - 1, target + window);
+  const candidates = [];
+  for (let cut = minCut; cut <= maxCut; cut += 1) {
+    if (cut <= startOffset) continue;
+    const boundary = getTitleBoundary(chapters, cut);
+    if (boundary) candidates.push({ cut, ...boundary });
+  }
+  candidates.sort((a, b) =>
+    Math.abs(a.cut - target) - Math.abs(b.cut - target) ||
+    (a.type === b.type ? 0 : a.type === "book" ? -1 : 1) ||
+    a.cut - b.cut
+  );
+  return candidates[0] || null;
+}
+
+/** Suggest split positions after scanning titles, falling back to the requested size. */
+export function discoverVolumeBoundarySuggestions(chapters, { chunkSize = 100 } = {}) {
+  const safeChunk = Math.max(1, Math.floor(Number(chunkSize) || 100));
+  const window = boundaryWindow(safeChunk);
+  const suggestions = [];
+  let offset = 0;
+  while (offset + safeChunk < chapters.length) {
+    const target = offset + safeChunk;
+    const preferred = findSuggestedCut(chapters, target, window, offset);
+    const cut = preferred?.cut ?? target;
+    suggestions.push({
+      afterIndex: cut,
+      type: preferred?.type || "size",
+      title: preferred?.title || chapters[cut]?.title || "",
+    });
+    offset = cut;
+  }
+  return suggestions;
+}
+
 /**
- * Split an ordered (oldest -> newest) list of chapters into N-chapter volume descriptors.
+ * Split an ordered (oldest -> newest) list into volumes near N chapters, preferring title markers.
+ * Explicit break positions are one-based chapter counts within the supplied list.
  */
 export function chunkChaptersIntoVolumes(
   chapters,
@@ -76,6 +139,7 @@ export function chunkChaptersIntoVolumes(
     chunkSize = 100,
     startNumber = 1,
     seriesTitle = "Series",
+    manualBreaks = [],
   } = {}
 ) {
   const safeChunk = Math.max(1, Math.floor(Number(chunkSize) || 100));
@@ -84,12 +148,19 @@ export function chunkChaptersIntoVolumes(
   const padWidth = Math.max(4, String(totalSpanEnd).length);
   const cleanSeries = sanitizeFilename(seriesTitle);
 
+  const windows = boundaryWindow(safeChunk);
+  const requestedBreaks = [...new Set(manualBreaks.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
   const volumes = [];
-  for (let offset = 0; offset < chapters.length; offset += safeChunk) {
-    const slice = chapters.slice(offset, offset + safeChunk);
+  let offset = 0;
+  while (offset < chapters.length) {
+    const target = offset + safeChunk;
+    const manualCut = requestedBreaks.find((cut) => cut > offset && cut <= offset + safeChunk + windows);
+    const suggestedCut = findSuggestedCut(chapters, target, windows, offset)?.cut;
+    const cut = Math.min(chapters.length, manualCut ?? suggestedCut ?? target);
+    const slice = chapters.slice(offset, cut);
     const rangeStart = baseStart + offset;
     const rangeEnd = rangeStart + slice.length - 1;
-    const volumeIndex = Math.floor(offset / safeChunk) + 1;
+    const volumeIndex = volumes.length + 1;
 
     const rangeLabel =
       rangeStart === rangeEnd
@@ -109,6 +180,7 @@ export function chunkChaptersIntoVolumes(
       bookTitle: `${seriesTitle} (${humanRange})`,
       filename: `${cleanSeries} - ${rangeLabel}.epub`,
     });
+    offset = cut;
   }
 
   return volumes;

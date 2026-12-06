@@ -4,7 +4,7 @@
 
 Pick the path that matches what you want to do:
 
-1. [Chapter Fetching And Bundling](features/chapter-fetching-and-bundling.md) — export a Scribble Hub story from Chapter 1 or your current reading spot into 100-chapter ElevenReader EPUBs.
+1. [Chapter Fetching And Bundling](features/chapter-fetching-and-bundling.md) — export a Scribble Hub story from Chapter 1 or your current reading spot into title-aware ElevenReader EPUB volumes.
 2. [Release And Self Update](features/release-and-self-update.md) — understand how pushes to `main` publish new builds and how the 1-click **Update** button works.
 3. [Extension Pipeline](architecture/extension-pipeline.md) — trace how modules fetch, cache, clean, and pack EPUB 3 archives without external dependencies.
 4. [Chrome And Scribblehub Constraints](limitations/chrome-and-scribblehub-constraints.md) — check rate-limit timings, folder-picker rules, and private-repo login requirements.

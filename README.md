@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Build & Release Extension](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml) [![Release](https://img.shields.io/github/v/release/Rayrn/scribble-epub?label=Release)](https://github.com/Rayrn/scribble-epub/releases/latest)
 
-A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **100-chapter EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
+A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
 
 ## Purpose
 
@@ -11,7 +11,7 @@ Importing serialised web novels into ElevenReader one chapter at a time is tedio
 This extension runs alongside your normal Chrome session to solve three things cleanly:
 
 - **Start anywhere, read chronologically:** Walk forward from whichever chapter tab you have open, or pick a starting chapter from an oldest-first table of contents.
-- **Ready for ElevenReader:** Emits 100-chapter `.epub` volumes with native chapter navigation, stripped author notes, silent scene breaks instead of `***` spam, and flattened LitRPG stat tables.
+- **Ready for ElevenReader:** Emits `.epub` volumes of about 100 chapters, preferring nearby book starts and interludes as split points, with native chapter navigation, stripped author notes, silent scene breaks instead of `***` spam, and flattened LitRPG stat tables.
 - **Resumable by default:** Caches every fetched chapter locally in `IndexedDB` so interrupted runs resume instantly and re-packing costs zero network requests.
 
 ## Quick Install (Chrome)

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Chrome Side Panel extension to bundle Scribble Hub stories into ElevenReader-ready 100-chapter EPUBs",
+  "description": "Chrome Side Panel extension to bundle Scribble Hub stories into title-aware ElevenReader-ready EPUB volumes",
   "scripts": {
     "test": "node test/run.mjs",
     "test:unit": "node test/run.mjs --unit",

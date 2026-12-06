@@ -158,6 +158,21 @@
       <p id="volumePreviewHint" class="hint-line">
         Will output 1 EPUB (Ch. 1–100)
       </p>
+
+      <details class="volume-boundary-details">
+        <summary>Auto-discover and edit EPUB split points</summary>
+        <p class="muted-xs">
+          Scan the loaded chapter list for new books and interludes near each volume limit. Edit the chapter positions below to move splits.
+        </p>
+        <button id="discoverVolumeBoundariesBtn" class="btn btn-secondary btn-sm" type="button">
+          Auto-discover split points
+        </button>
+        <label class="field volume-boundary-field">
+          <span>Split after chapter positions in this grab</span>
+          <input id="volumeBreaksInput" type="text" inputmode="numeric" placeholder="Automatic (title-aware)" />
+        </label>
+        <div id="volumeBoundaryPreview" class="muted-xs" aria-live="polite"></div>
+      </details>
     </section>
 
     <!-- ElevenReader / TTS Options -->

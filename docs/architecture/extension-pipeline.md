@@ -36,7 +36,7 @@ flowchart TD
   CacheCheck -->|"No"| PoliteFetch["Wait 7.5s + Chained Referer Fetch"]
   PoliteFetch --> SaveCache["Save Raw HTML + nextUrl to IndexedDB"]
   SaveCache --> Collect
-  Collect --> BatchFull["100 Chapters Collected (or End)?"]
+  Collect --> BatchFull["Near volume target or title boundary?"]
   BatchFull -->|"No"| Loop
   BatchFull -->|"Yes"| Clean["Clean HTML -> Strict XHTML (cleaner.js)"]
   Clean --> Pack["Build EPUB 3 + NCX ZIP (epub.js + zip.js)"]
@@ -50,6 +50,7 @@ flowchart TD
 - **Run boundary:** Closing the Side Panel is safe, while closing Chrome or reloading the extension ends the in-memory run. Fetched chapters remain in `IndexedDB` and can be selected again after reopening.
 - **Scoped `declarativeNetRequest` headers:** Fetching from `chrome-extension://<id>` normally omits `Referer` and sets cross-site `Sec-Fetch-*` headers, which Scribble Hub's Cloudflare rules block with `403`. `ScribbleFetcher` attaches chained `Referer` and same-origin navigation headers scoped strictly via `initiatorDomains` so normal tab browsing is untouched.
 - **Store raw HTML, clean on pack:** Saving unmodified `#chp_raw` markup plus `nextUrl` in `IndexedDB` means users can toggle author notes or change volume chunk sizes later and re-pack instantaneously without re-fetching.
+- **Title-aware volume boundaries:** Volumes target the configured chapter count, prefer nearby interludes and chapter-number resets, and never exceed the target by more than the title-search window. Users with a loaded TOC can auto-discover and edit suggested split positions before fetching.
 - **Dual EPUB 3 `nav.xhtml` + EPUB 2 `toc.ncx`:** Emitting both navigation formats alongside an uncompressed leading `mimetype` entry (`STORE` method `0`, zero extra-field bytes) ensures compatibility across ElevenReader, Apple Books, Calibre, and Kobo.
 
 ---

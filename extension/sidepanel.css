@@ -438,6 +438,39 @@ select:focus {
   color: var(--accent);
 }
 
+.volume-boundary-details {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.volume-boundary-details summary {
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.volume-boundary-details > p {
+  margin: 7px 0;
+  line-height: 1.45;
+}
+
+.volume-boundary-field {
+  margin-top: 8px;
+}
+
+.volume-boundary-field input {
+  width: 100%;
+}
+
+.volume-boundary-preview {
+  margin-top: 7px;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
 /* Toggles */
 .toggle-list {
   display: flex;

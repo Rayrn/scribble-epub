@@ -1,6 +1,12 @@
 import { ChapterCache } from "./lib/cache.js";
 import { parseSafeHtml } from "./lib/safe-html.js";
-import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "./lib/epub.js";
+import {
+  buildEpubBytes,
+  chunkChaptersIntoVolumes,
+  discoverVolumeBoundarySuggestions,
+  getVolumeBoundaryWindow,
+  sanitizeFilename,
+} from "./lib/epub.js";
 import {
   checkLatestRelease,
   downloadAndInstallLatestUpdate,
@@ -333,6 +339,61 @@ function getCleanerOptions() {
   };
 }
 
+function getManualVolumeBreaks(maxChapters) {
+  const raw = $("volumeBreaksInput").value.trim();
+  if (!raw) return [];
+  const parsed = raw.split(",").map((part) => Number(part.trim()));
+  if (parsed.some((value) => !Number.isInteger(value) || value < 1) || new Set(parsed).size !== parsed.length) {
+    showBanner("Volume split positions must be unique positive chapter counts separated by commas.", "error");
+    return null;
+  }
+  const breaks = [...parsed].sort((a, b) => a - b);
+  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const maxSpan = chunkSize + getVolumeBoundaryWindow(chunkSize);
+  if (breaks.some((value, index) => value > maxChapters || value - (breaks[index - 1] || 0) > maxSpan)) {
+    showBanner(`Each split must be within ${maxSpan} chapters of the previous split and within this grab.`, "error");
+    return null;
+  }
+  return breaks;
+}
+
+function autoDiscoverVolumeBoundaries() {
+  if (!state.tocEntries.length) {
+    showBanner("Load the full chapter list before auto-discovering editable split points.", "info");
+    return;
+  }
+  const startUrlIndex = state.tocEntries.findIndex((entry) => entry.url === state.startUrl);
+  const startIndex = startUrlIndex >= 0
+    ? startUrlIndex
+    : state.startBySeriesIndex
+      ? Math.max(0, Math.max(1, parseInt($("startNumberInput").value, 10) || 1) - 1)
+      : -1;
+  if (startIndex < 0) {
+    showBanner("The selected starting chapter is not in the loaded chapter list. Choose it from the list, then scan again.", "info");
+    return;
+  }
+  const requested = state.grabAllRemaining
+    ? state.tocEntries.length - startIndex
+    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+  const chapters = state.tocEntries.slice(startIndex, startIndex + requested);
+  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const suggestions = discoverVolumeBoundarySuggestions(chapters, { chunkSize });
+  $("volumeBreaksInput").value = suggestions.map(({ afterIndex }) => afterIndex).join(", ");
+  $("volumeBoundaryPreview").textContent = suggestions.length
+    ? suggestions.map(({ afterIndex, title, type }, index) => {
+      const reason = type === "book" ? "New book" : type === "interlude" ? "Interlude" : "Size limit";
+      return `EPUB ${index + 1}: after #${afterIndex} · ${reason}${title ? ` · ${title}` : ""}`;
+    }).join("\n")
+    : "This selection fits in one EPUB; no split is needed.";
+  showBanner(`Suggested ${suggestions.length} editable EPUB split point(s) from chapter titles.`, "success");
+}
+
+function markVolumeBoundarySuggestionsStale() {
+  if ($("volumeBreaksInput").value.trim()) {
+    $("volumeBoundaryPreview").textContent = "Settings changed. Re-run auto-discover to refresh the split suggestions; the edited positions remain active.";
+  }
+}
+
 function showBanner(message, kind = "info") {
   const el = $("statusBanner");
   if (!message) {
@@ -356,15 +417,17 @@ function updateVolumePreviewHint() {
     : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
 
   if (grabCount == null) {
-    $("volumePreviewHint").textContent = `Will fetch all remaining chapters from Ch. ${startNum} onwards in ${chunkSize}-chapter EPUBs`;
+    const maxVolumeSize = chunkSize + getVolumeBoundaryWindow(chunkSize);
+    $("volumePreviewHint").textContent = `Will fetch all remaining chapters from Ch. ${startNum} onwards in EPUBs around ${chunkSize} chapters each (up to ${maxVolumeSize})`;
     return;
   }
 
   const volCount = Math.ceil(grabCount / chunkSize);
+  const maxVolumeSize = chunkSize + getVolumeBoundaryWindow(chunkSize);
   const endNum = startNum + grabCount - 1;
   const delaySec = Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5);
   const estMs = Math.max(0, grabCount - 1) * (delaySec * 1000 + 650) + 800;
-  $("volumePreviewHint").textContent = `Will output ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, up to ${chunkSize} per book) · ~${formatEtaDuration(estMs)} uncached`;
+  $("volumePreviewHint").textContent = `About ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatEtaDuration(estMs)} uncached`;
 }
 
 async function refreshCacheBadges() {
@@ -649,6 +712,7 @@ async function handleClearSelectedCache() {
 }
 
 function setStartPoint({ url, label, startNumber = null }) {
+  markVolumeBoundarySuggestionsStale();
   state.startUrl = url;
   state.startLabel = label || url || "—";
   $("startChapterLabel").textContent = state.startLabel;
@@ -923,6 +987,8 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
   if (previousSeriesId !== state.seriesId) {
     selectedCacheChapterIds.clear();
     $("cacheChapterFilterInput").value = "";
+    $("volumeBreaksInput").value = "";
+    $("volumeBoundaryPreview").textContent = "";
   }
   renderStoryState();
 }
@@ -1100,6 +1166,7 @@ function buildBackgroundRunConfig() {
     startNumber: Math.max(1, parseInt($("startNumberInput").value, 10) || 1),
     totalToGrab: Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100),
     chunkSize: Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100),
+    manualBreaks: getManualVolumeBreaks(state.grabAllRemaining ? 5000 : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100)) || [],
     delaySeconds: Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5),
     options: {
       removeAuthorNotes: $("optRemoveAuthorNotes").checked,
@@ -1116,6 +1183,10 @@ async function launchBackgroundRun() {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
   }
+  const requestedChapters = state.grabAllRemaining
+    ? 5000
+    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+  if (getManualVolumeBreaks(requestedChapters) === null) return;
   await savePrefs();
   if (!canStartBackgroundRun(state.running, updateInProgress)) return;
   $("startRunBtn").disabled = true;
@@ -1391,6 +1462,10 @@ $("useCachedChBtn").addEventListener("click", () => {
 });
 
 $("loadFullTocBtn").addEventListener("click", handleLoadFullToc);
+$("discoverVolumeBoundariesBtn").addEventListener("click", autoDiscoverVolumeBoundaries);
+$("volumeBreaksInput").addEventListener("input", () => {
+  $("volumeBoundaryPreview").textContent = "Edited split positions will be used for this grab.";
+});
 
 $("tocFilterInput").addEventListener("input", (e) => {
   renderTocDropdown(e.target.value);
@@ -1445,6 +1520,7 @@ for (const chip of document.querySelectorAll("[data-grab]")) {
       $("totalToGrabInput").disabled = false;
       $("totalToGrabInput").value = val;
     }
+    markVolumeBoundarySuggestionsStale();
     updateVolumePreviewHint();
   });
 }
@@ -1479,6 +1555,9 @@ for (const id of [
         $("startChapterLabel").textContent = `Chapter #${targetNum} (resolved from TOC on start)`;
         state.startUrl = null;
       }
+    }
+    if (["startNumberInput", "totalToGrabInput", "chunkSizeInput"].includes(id)) {
+      markVolumeBoundarySuggestionsStale();
     }
     updateVolumePreviewHint();
     savePrefs();

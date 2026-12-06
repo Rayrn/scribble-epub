@@ -2,13 +2,15 @@
 
 ## Summary
 
-Fetches Scribble Hub chapters strictly **oldest to newest** from any starting point, cleans the HTML for text-to-speech playback, caches raw chapters locally, and emits **100-chapter EPUB 3** volumes as each block finishes.
+Fetches Scribble Hub chapters strictly **oldest to newest** from any starting point, cleans the HTML for text-to-speech playback, caches raw chapters locally, and emits EPUB 3 volumes around the configured chapter count.
 
 ## Why it matters
 
 - Scribble Hub lists chapters newest-first (`15` per page), which makes scraping long series slow and error-prone.
 - Raw web-novel HTML includes author promos, ASCII dividers (`***`, `===`), and LitRPG `<table>` stat boxes that sound awkward in **ElevenReader**.
-- Streaming out each 100-chapter volume immediately lets you import Volume 1 and start listening while later volumes finish downloading.
+- Streaming out each volume as it finishes lets you import Volume 1 and start listening while later volumes finish downloading.
+- Title-aware dividers prefer nearby interludes and new-book chapter resets. The default target is 100 chapters; a title search can extend a volume by up to 10 chapters to reach a nearby marker.
+- Editable suggestions appear after loading the full chapter list. Choose **Auto-discover split points**, then edit the comma-separated chapter positions before starting the run. Leave the field empty to use automatic title-aware splitting during fetch and re-pack.
 
 ## How it works
 
@@ -45,6 +47,7 @@ Each chapter is sanitised into strict XHTML (`OEBPS/chapters/ch-NNNN.xhtml`) wit
 
 - Click the toolbar icon to open `extension/sidepanel.html`.
 - Set **Start Ch. #**, **Chapters to grab** (`100`, `200`, `300`, `500`, or `All remaining`), and **Per EPUB** (default `100`).
+- Optionally load the full chapter list, auto-discover split points, and edit the suggested positions.
 - Click **Fetch & Download EPUBs**.
 
 The run continues if you close the Side Panel. The toolbar icon shows `RUN` while it is active; click the icon again to reopen the panel and see its current progress or stop it.
@@ -66,7 +69,7 @@ Closing Chrome or reloading the extension ends the active run, but chapters alre
 - [extension/offscreen.js](../../extension/offscreen.js) - Runs chapter jobs after the Side Panel closes.
 - [extension/lib/scribblehub.js](../../extension/lib/scribblehub.js) - URL classifier, Series/Chapter DOM parsers, oldest-first TOC normaliser, and polite chained-`Referer` fetcher.
 - [extension/lib/cleaner.js](../../extension/lib/cleaner.js) - ElevenReader HTML cleaner and strict XHTML serialiser.
-- [extension/lib/epub.js](../../extension/lib/epub.js) - 100-chapter volume chunker and EPUB 3 + NCX builder.
+- [extension/lib/epub.js](../../extension/lib/epub.js) - title-aware volume chunker and EPUB 3 + NCX builder.
 - [extension/lib/cache.js](../../extension/lib/cache.js) - `IndexedDB` persistence for series metadata and raw chapters.
 
 </details>

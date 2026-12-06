@@ -72,8 +72,37 @@ export function extractChapterNumberFromTitle(title) {
   if (!title) return null;
   const chMatch = title.match(/\b(?:chapter|ch\.?)\s*(\d+(?:\.\d+)?)\b/i);
   if (chMatch) return Number(chMatch[1]);
+  const wordMatch = title.match(/\b(?:chapter|ch\.?)\s+([a-z]+(?:[- ][a-z]+){0,3})(?=\s*(?:[:–—-]|$))/i);
+  if (wordMatch) {
+    const parsed = parseEnglishChapterNumber(wordMatch[1]);
+    if (parsed != null) return parsed;
+  }
   const leadingMatch = title.trim().match(/^#?(\d+)(?:\s*[-:.)]|\s+)/);
   if (leadingMatch) return Number(leadingMatch[1]);
+  return null;
+}
+
+function parseEnglishChapterNumber(raw) {
+  const units = {
+    zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+    ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
+    seventeen: 17, eighteen: 18, nineteen: 19,
+  };
+  const tens = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+  const words = raw.toLowerCase().replace(/-/g, " ").split(/\s+/).filter((word) => word !== "and");
+  if (words.length === 1 && Object.hasOwn(units, words[0])) return units[words[0]];
+  if (words.length === 1 && Object.hasOwn(tens, words[0])) return tens[words[0]];
+  if (words.length === 2 && Object.hasOwn(tens, words[0]) && Object.hasOwn(units, words[1]) && units[words[1]] > 0 && units[words[1]] < 10) {
+    return tens[words[0]] + units[words[1]];
+  }
+  if (words.length >= 2 && words[1] === "hundred" && units[words[0]] > 0 && units[words[0]] < 10) {
+    if (words.length === 2) return units[words[0]] * 100;
+    if (words.length === 3 && Object.hasOwn(units, words[2])) return units[words[0]] * 100 + units[words[2]];
+    if (words.length === 3 && Object.hasOwn(tens, words[2])) return units[words[0]] * 100 + tens[words[2]];
+    if (words.length === 4 && Object.hasOwn(tens, words[2]) && Object.hasOwn(units, words[3]) && units[words[3]] > 0 && units[words[3]] < 10) {
+      return units[words[0]] * 100 + tens[words[2]] + units[words[3]];
+    }
+  }
   return null;
 }
 
