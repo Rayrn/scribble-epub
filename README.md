@@ -37,7 +37,7 @@ npm test
 
 Tests are organised by scope.
 `test/unit/lib/` mirrors `extension/lib/` and covers isolated module behaviour, including state transitions and async cache hydration with mocked cache reads.
-`test/integration/` covers extension lifecycle behaviour across the background runner and reconnecting panel port.
+`test/integration/` covers the background, offscreen, and side panel entry points, plus reconnecting panel port behaviour.
 Run `npm test` for both layers, or `npm run test:unit` and `npm run test:integration` separately.
 
 Syntax-check the extension entrypoints without mutating any files:
