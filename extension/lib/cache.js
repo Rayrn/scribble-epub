@@ -109,6 +109,19 @@ export class ChapterCache {
     });
   }
 
+  async getChapterById(seriesId, chapterId) {
+    if (!seriesId || !chapterId) return null;
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(CHAPTERS_STORE, "readonly");
+      const req = tx.objectStore(CHAPTERS_STORE).get(
+        ChapterCache.chapterKey(String(seriesId), String(chapterId))
+      );
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   async getChaptersForSeries(seriesId) {
     if (!seriesId) return [];
     const db = await this.open();

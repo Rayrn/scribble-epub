@@ -1063,6 +1063,15 @@ async function runFetchAndBundle() {
       if (!targetUrl) break;
 
       let chapterRecord = await cache.getChapterByUrl(targetUrl);
+      if (!chapterRecord) {
+        const targetInfo = classifyScribbleUrl(targetUrl);
+        if (targetInfo.kind === "chapter") {
+          chapterRecord = await cache.getChapterById(
+            targetInfo.seriesId,
+            targetInfo.chapterId
+          );
+        }
+      }
       const cachedNextUrl = cachedNextUrlByPreviousUrl.get(targetUrl) || null;
       const needsNextUrlRefresh =
         !plannedTocSlice &&
