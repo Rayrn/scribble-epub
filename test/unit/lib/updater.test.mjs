@@ -166,3 +166,51 @@ test("update install writes verified release files into the selected extension f
     }
   }
 });
+
+test("update install reports when IndexedDB cannot save the chosen extension folder", async () => {
+  const previous = {
+    fetch: globalThis.fetch,
+    indexedDB: globalThis.indexedDB,
+    window: globalThis.window,
+  };
+  const archive = new ZipArchive();
+  archive.add("manifest.json", JSON.stringify({ name: "Scribble Hub to EPUB", version: "0.2.0" }));
+  const zipBytes = await archive.toUint8Array();
+  globalThis.fetch = async () => ({
+    url: LATEST_ZIP_URL,
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength),
+  });
+  globalThis.indexedDB = {
+    open() {
+      const request = {};
+      queueMicrotask(() => {
+        request.error = new Error("IndexedDB unavailable");
+        request.onerror?.();
+      });
+      return request;
+    },
+  };
+  globalThis.window = {
+    showDirectoryPicker: async () => ({
+      async getFileHandle() {
+        return { async getFile() { return { async text() {
+          return JSON.stringify({ name: "Scribble Hub to EPUB", version: "0.1.0" });
+        } }; } };
+      },
+    }),
+  };
+
+  try {
+    await assert.rejects(
+      downloadAndInstallLatestUpdate({ forcePickFolder: true }),
+      /IndexedDB unavailable/,
+    );
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});

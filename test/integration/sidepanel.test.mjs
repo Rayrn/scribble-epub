@@ -18,6 +18,7 @@ function makeElement() {
   const classes = new Set();
   const children = [];
   const attributes = new Map();
+  const queriedElements = new Map();
   return {
     hidden: false,
     disabled: false,
@@ -45,7 +46,10 @@ function makeElement() {
     click() { this.clicked = true; },
     getAttribute(name) { return attributes.get(name) ?? null; },
     setAttribute(name, value) { attributes.set(name, String(value)); },
-    querySelector() { return makeElement(); },
+    querySelector(selector) {
+      if (!queriedElements.has(selector)) queriedElements.set(selector, makeElement());
+      return queriedElements.get(selector);
+    },
   };
 }
 
@@ -434,6 +438,7 @@ test("side panel loads an oldest-first TOC and resets controls after completion"
       async fetchSeriesTocOldestFirst(config) {
         assert.equal(config.seriesMeta.seriesId, "411747");
         assert.equal(config.tabId, 9);
+        config.onProgress({ phase: "ajax", loaded: 1, total: 2 });
         return entries;
       },
       async clearNavigationHeaders() {},
@@ -448,6 +453,9 @@ test("side panel loads an oldest-first TOC and resets controls after completion"
   assert.equal(byId("startNumberInput").value, 1);
   assert.match(byId("statusBanner").textContent, /Loaded 2 chapters sorted Oldest/);
   assert.equal(byId("progressPanel").hidden, true);
+  assert.equal(byId("progressCountText").textContent, "1 / 2");
+  assert.equal(byId("progressBarFill").style.width, "50%");
+  assert.equal(byId("progressDetailText").textContent, "Loading full chapter list…");
   assert.equal(byId("stopRunBtn").hidden, true);
   assert.equal(saveCalls.at(-1).totalChapters, 2);
   assert.equal(typeof fetcherOptions.fetchSeriesTocOldestFirst, "function");
@@ -906,18 +914,31 @@ test("extension update handles a denied lock and an explicit force install", asy
 
 test("disconnection rejects pending download and update-lock requests", async () => {
   const timers = [];
-  const { internals } = await loadSidePanel({
+  const { internals, port } = await loadSidePanel({
     setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
     clearTimeout: () => {},
   });
   const download = internals.requestBackgroundDownload("blob:pending", "pending.epub");
   const lock = internals.requestExtensionUpdateLock();
   await new Promise((resolve) => setImmediate(resolve));
-  internals.rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
-  internals.rejectPendingUpdateLockRequests("The background connection closed. Try updating again.");
+  port.onDisconnect.emit();
   await assert.rejects(download, /background connection closed/);
   await assert.rejects(lock, /background connection closed/);
   assert.equal(timers.length, 2);
+});
+
+test("wait countdown callback shows a formatted delay and hides at zero", async () => {
+  const { byId, internals } = await loadSidePanel();
+  const countdown = byId("waitCountdownText");
+  const waitTime = countdown.querySelector(".wait-time");
+
+  internals.fetcher.config.onWaitTick(4750);
+  assert.equal(countdown.hidden, false);
+  assert.equal(waitTime.textContent, "4.8s");
+
+  internals.fetcher.config.onWaitTick(0);
+  assert.equal(countdown.hidden, true);
+  assert.equal(waitTime.textContent, "4.8s");
 });
 
 test("side panel helper branches handle empty cache states and tab inspection failures", async () => {

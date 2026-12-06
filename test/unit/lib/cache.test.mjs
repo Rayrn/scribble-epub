@@ -107,6 +107,42 @@ function createIndexedDbMock() {
   };
 }
 
+function createFailingIndexedDb({ requestError = null, transactionError = null }) {
+  const db = {
+    objectStoreNames: { contains: () => true },
+    transaction() {
+      const tx = {
+        objectStore() {
+          return {
+            get() {
+              const req = {};
+              queueMicrotask(() => {
+                req.error = requestError;
+                req.onerror?.();
+              });
+              return req;
+            },
+            put() {
+              queueMicrotask(() => {
+                tx.error = transactionError;
+                tx.onerror?.();
+              });
+            },
+          };
+        },
+      };
+      return tx;
+    },
+  };
+  return {
+    open() {
+      const req = { result: db };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  };
+}
+
 test("chapter cache persists, indexes, imports, and clears per-series data", async () => {
   const previousIndexedDb = globalThis.indexedDB;
   globalThis.indexedDB = createIndexedDbMock();
@@ -145,6 +181,24 @@ test("chapter cache persists, indexes, imports, and clears per-series data", asy
     await cache.clearSeriesCache("series-a");
     assert.equal(await cache.getSeries("series-a"), null);
     assert.equal(await cache.countChaptersForSeries("series-a"), 0);
+  } finally {
+    if (previousIndexedDb === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = previousIndexedDb;
+  }
+});
+
+test("cache reads and writes reject when IndexedDB reports request or transaction errors", async () => {
+  const previousIndexedDb = globalThis.indexedDB;
+  try {
+    const requestError = new Error("IndexedDB request failed");
+    globalThis.indexedDB = createFailingIndexedDb({ requestError });
+    await assert.rejects(new ChapterCache().getSeries("series-a"), requestError);
+
+    const transactionError = new Error("IndexedDB transaction failed");
+    globalThis.indexedDB = createFailingIndexedDb({ transactionError });
+    await assert.rejects(new ChapterCache().saveChapter({
+      seriesId: "series-a", chapterId: "1", title: "Chapter 1",
+    }), transactionError);
   } finally {
     if (previousIndexedDb === undefined) delete globalThis.indexedDB;
     else globalThis.indexedDB = previousIndexedDb;
