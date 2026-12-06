@@ -17,13 +17,13 @@ This extension runs alongside your normal Chrome session to solve three things c
 ## Quick Install (Chrome)
 
 1. Download `scribble-hub-to-epub.zip` from the [Latest Release](https://github.com/Rayrn/scribble-epub/releases/latest).
-2. Extract it into its own subfolder, such as `Documents\scribble-hub-to-epub`.
+2. Extract it into a dedicated folder, such as `D:\chrome-custom\scribblehub-to-epub`.
 3. Open `chrome://extensions`, toggle **Developer mode** on, click **Load unpacked**, and select that folder.
 4. Open any Scribble Hub story or chapter, click the **Scribble Hub to EPUB** toolbar icon, and click **Fetch & Download EPUBs**.
 
 > [!IMPORTANT]
-> Extract the archive into a dedicated subfolder rather than directly into the root of `Downloads` or `Documents`.
-> Chrome blocks write access to top-level system folders, which prevents the 1-click **Update** button from updating files in place.
+> Use a dedicated folder like the example above; do not extract directly into the root of `Downloads` or `Documents`.
+> Chrome blocks write access to those top-level system folders, which prevents the 1-click **Update** button from updating files in place.
 
 ## Local Development
 
