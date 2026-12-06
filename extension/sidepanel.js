@@ -1,6 +1,10 @@
 import { ChapterCache } from "./lib/cache.js";
 import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "./lib/epub.js";
 import {
+  checkLatestRelease,
+  downloadAndInstallLatestUpdate,
+} from "./lib/updater.js";
+import {
   ChallengeBlockedError,
   DEFAULT_DELAY_MS,
   ScribbleFetcher,
@@ -821,6 +825,39 @@ async function handleRepackCached() {
 // Wire Event Listeners
 $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonScribble: false }));
 
+$("updateExtBtn").addEventListener("click", async (event) => {
+  if (state.running) return;
+  const btn = $("updateExtBtn");
+  btn.disabled = true;
+  try {
+    showBanner("Checking Rayrn/scribble-epub for updates…", "info");
+    const info = await checkLatestRelease();
+    if (!info.latestVersion) {
+      showBanner("No published release found on GitHub yet.", "info");
+      return;
+    }
+    if (!info.updateAvailable && !event.shiftKey) {
+      btn.classList.remove("btn-update-ready");
+      btn.textContent = "Update";
+      showBanner(
+        `Up to date (v${info.currentVersion}). Shift-click Update to force reinstall.`,
+        "success"
+      );
+      return;
+    }
+    await downloadAndInstallLatestUpdate({
+      forcePickFolder: event.shiftKey,
+      onStatus: (msg) => showBanner(msg, "info"),
+    });
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      showBanner(`Update failed: ${err.message}`, "error");
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $("loadManualUrlBtn").addEventListener("click", async () => {
   const url = $("manualUrlInput").value.trim();
   const info = classifyScribbleUrl(url);
@@ -972,5 +1009,20 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 });
 
 // Boot
+$("extVersionLabel").textContent = `v${chrome.runtime.getManifest().version}`;
 await loadPrefs();
 await detectActiveTab({ silentIfNonScribble: true });
+
+// Silent background check for newer GitHub Release
+checkLatestRelease()
+  .then((info) => {
+    if (info.updateAvailable) {
+      const btn = $("updateExtBtn");
+      btn.classList.add("btn-update-ready");
+      btn.textContent = `Update v${info.latestVersion}`;
+      btn.title = `Install v${info.latestVersion} (currently v${info.currentVersion})`;
+    }
+  })
+  .catch(() => {
+    // Silent when offline or signed out of GitHub
+  });

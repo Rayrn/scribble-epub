@@ -49,6 +49,31 @@ async function deflateRaw(bytes) {
   return out;
 }
 
+async function inflateRaw(bytes) {
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  writer.write(bytes);
+  writer.close();
+
+  const chunks = [];
+  let total = 0;
+  const reader = ds.readable.getReader();
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 function dateToDos(date = new Date()) {
   const year = Math.max(1980, date.getUTCFullYear());
   const month = date.getUTCMonth() + 1;
@@ -183,4 +208,89 @@ export class ZipArchive {
 
     return result;
   }
+}
+
+/**
+ * Extract all files from a standard ZIP archive (STORE method 0 and DEFLATE method 8),
+ * verifying CRC32 checksums and blocking path-traversal segments.
+ * @param {Uint8Array} zipBytes
+ * @returns {Promise<Array<{ path: string, bytes: Uint8Array }>>}
+ */
+export async function unzipEntries(zipBytes) {
+  const bytes = zipBytes instanceof Uint8Array ? zipBytes : new Uint8Array(zipBytes);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder("utf-8");
+
+  // Locate End of Central Directory (0x06054b50), scanning backwards up to 65KB comment window
+  let eocdOffset = -1;
+  const minEocd = Math.max(0, bytes.byteLength - 65557);
+  for (let i = bytes.byteLength - 22; i >= minEocd; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("Invalid ZIP archive: End of Central Directory not found.");
+  }
+
+  const entryCount = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+
+  const extracted = [];
+  let cdCursor = cdOffset;
+
+  for (let idx = 0; idx < entryCount; idx++) {
+    if (view.getUint32(cdCursor, true) !== 0x02014b50) {
+      throw new Error("Invalid ZIP Central Directory entry signature.");
+    }
+    const method = view.getUint16(cdCursor + 10, true);
+    const expectedCrc = view.getUint32(cdCursor + 16, true);
+    const compSize = view.getUint32(cdCursor + 20, true);
+    const uncompSize = view.getUint32(cdCursor + 24, true);
+    const nameLen = view.getUint16(cdCursor + 28, true);
+    const extraLen = view.getUint16(cdCursor + 30, true);
+    const commentLen = view.getUint16(cdCursor + 32, true);
+    const localHeaderOffset = view.getUint32(cdCursor + 42, true);
+
+    const rawPath = decoder.decode(bytes.subarray(cdCursor + 46, cdCursor + 46 + nameLen));
+    cdCursor += 46 + nameLen + extraLen + commentLen;
+
+    const cleanPath = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!cleanPath || cleanPath.endsWith("/")) {
+      continue; // Skip directory entries
+    }
+    const segments = cleanPath.split("/");
+    if (cleanPath.startsWith("/") || segments.some((s) => s === ".." || s === "")) {
+      throw new Error(`Unsafe path in ZIP archive: ${rawPath}`);
+    }
+
+    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      throw new Error(`Invalid local file header for ${cleanPath}.`);
+    }
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const compSlice = bytes.subarray(dataStart, dataStart + compSize);
+
+    let fileBytes;
+    if (method === 0) {
+      fileBytes = new Uint8Array(compSlice);
+    } else if (method === 8) {
+      fileBytes = await inflateRaw(compSlice);
+    } else {
+      throw new Error(`Unsupported ZIP compression method ${method} for ${cleanPath}.`);
+    }
+
+    if (fileBytes.byteLength !== uncompSize) {
+      throw new Error(`Size mismatch extracting ${cleanPath}.`);
+    }
+    if (crc32(fileBytes) !== expectedCrc) {
+      throw new Error(`CRC32 checksum mismatch extracting ${cleanPath}.`);
+    }
+
+    extracted.push({ path: cleanPath, bytes: fileBytes });
+  }
+
+  return extracted;
 }

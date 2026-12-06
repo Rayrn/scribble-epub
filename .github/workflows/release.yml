@@ -1,0 +1,88 @@
+name: Build & Release Extension
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Syntax check & run tests
+        run: |
+          node --check extension/background.js
+          node --check extension/sidepanel.js
+          node --check extension/lib/updater.js
+          npm test
+
+      - name: Package version-stamped extension zip
+        id: pkg
+        env:
+          RUN_NUM: ${{ github.run_number }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf dist scribble-hub-to-epub.zip
+          mkdir -p dist/extension
+          cp -R extension/. dist/extension/
+
+          VERSION="$(node -e '
+            const fs = require("fs");
+            const mfPath = "dist/extension/manifest.json";
+            const mf = JSON.parse(fs.readFileSync(mfPath, "utf8"));
+            const parts = String(mf.version || "0.1.0").split(".");
+            const nextVer = `${parts[0] || 0}.${parts[1] || 1}.${process.env.RUN_NUM}`;
+            mf.version = nextVer;
+            fs.writeFileSync(mfPath, JSON.stringify(mf, null, 2) + "\n");
+            fs.writeFileSync(
+              "dist/extension/build.json",
+              JSON.stringify(
+                {
+                  version: nextVer,
+                  commit: process.env.COMMIT_SHA,
+                  builtAt: new Date().toISOString(),
+                },
+                null,
+                2
+              ) + "\n"
+            );
+            process.stdout.write(nextVer);
+          ')"
+
+          (cd dist/extension && zip -qr ../../scribble-hub-to-epub.zip .)
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Packaged scribble-hub-to-epub.zip (v${VERSION})"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scribble-hub-to-epub-v${{ steps.pkg.outputs.version }}
+          path: scribble-hub-to-epub.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          gh release create "v${VERSION}" scribble-hub-to-epub.zip \
+            --title "v${VERSION}" \
+            --generate-notes \
+            --latest

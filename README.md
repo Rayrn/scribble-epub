@@ -1,4 +1,4 @@
-# Scribble to EPUB
+# Scribble Hub to EPUB
 
 A lightweight, zero-dependency Chrome Side Panel extension tailored for exporting **Scribble Hub** web novels into **ElevenReader**-friendly **100-chapter EPUB 3** volumes—always ordered **Oldest → Newest** from any starting chapter.
 
@@ -14,20 +14,16 @@ A lightweight, zero-dependency Chrome Side Panel extension tailored for exportin
   - Converts `***` / `===` / `---` ASCII dividers into silent `<hr />` scene breaks so TTS voices do not read punctuation aloud.
   - Flattens LitRPG HTML `<table>` stat boxes into natural spoken lines.
   - Deduplicates repeated leading chapter headings so titles are not read twice.
+- **1-Click In-Place Self-Update**: Every push to `main` builds a versioned `scribble-hub-to-epub.zip` GitHub Release. Clicking **Update** in the Side Panel downloads the latest zip using your browser's GitHub session, writes updated files straight into your unpacked extension folder, and reloads the extension automatically.
 - **Local `IndexedDB` Chapter Cache**: Every fetched chapter is cached immediately. Interrupted runs resume instantly without re-fetching, and cached chapters can be re-bundled into new chunk sizes in under a second.
-- **Polite Chained-Referer Fetching**: Sends chained `Referer` and `Sec-Fetch-*` navigation headers (scoped solely to this extension) with a configurable polite delay (default `7.5s`) between uncached pages.
 
-## Loading Unpacked in Chrome (WSL2 / Windows)
+## Installing in Chrome
 
-1. If Chrome runs on Windows, mirror `extension/` to a local Windows folder (avoids Chrome UNC path quirks):
-   ```bash
-   ./sync-to-windows.sh
-   ```
-   *(Or load directly from `\\wsl.localhost\<Distro>\home\jackh\Github\scribble-epub\extension` if your Chrome build allows WSL paths.)*
-2. In Chrome, open `chrome://extensions`.
-3. Enable **Developer mode** (top right).
-4. Click **Load unpacked** and select the `extension` folder (or the synced Windows folder printed by `./sync-to-windows.sh`).
-5. Click the **Scribble to EPUB** icon in Chrome's toolbar to open the Side Panel on any Scribble Hub series or chapter page.
+1. Download `scribble-hub-to-epub.zip` from the [Latest Release](https://github.com/Rayrn/scribble-epub/releases/latest) and extract it to a dedicated subfolder on your machine (for example `Documents\scribble-hub-to-epub`—avoid placing loose files directly in the root of `Downloads` or `Documents` so Chrome allows future in-place updates).
+2. In Chrome, open `chrome://extensions` and enable **Developer mode** (top right).
+3. Click **Load unpacked** and select that extracted `scribble-hub-to-epub` folder.
+4. Click the **Scribble Hub to EPUB** icon in Chrome's toolbar to open the Side Panel.
+5. For future updates: click **Update** in the Side Panel header (the first update prompts once for your extracted extension folder and remembers it thereafter).
 
 ## Running Tests
 

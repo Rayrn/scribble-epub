@@ -11,16 +11,23 @@
     <div class="brand">
       <img src="icons/icon-32.png" alt="" class="brand-icon" />
       <div>
-        <h1>Scribble → EPUB</h1>
+        <h1>Scribble → EPUB <span id="extVersionLabel" class="ver-tag"></span></h1>
         <p class="subtitle">Oldest-first bundler for ElevenReader</p>
       </div>
     </div>
-    <button id="detectTabBtn" class="btn btn-ghost btn-sm" title="Read active Scribble Hub tab">
-      Sync Tab
-    </button>
+    <div class="topbar-actions">
+      <button id="updateExtBtn" class="btn btn-ghost btn-sm" type="button" title="Check GitHub for latest build and update in-place">
+        Update
+      </button>
+      <button id="detectTabBtn" class="btn btn-ghost btn-sm" type="button" title="Read active Scribble Hub tab">
+        Sync Tab
+      </button>
+    </div>
   </header>
 
   <main class="stack">
+    <div id="statusBanner" class="status-banner" hidden></div>
+
     <!-- Empty / Non-ScribbleHub Prompt -->
     <section id="emptyStateCard" class="card empty-card">
       <p class="empty-title">Open a Scribble Hub story or chapter</p>
@@ -209,8 +216,6 @@
         </div>
         <p id="progressDetailText" class="progress-detail">Preparing…</p>
       </div>
-
-      <div id="statusBanner" class="status-banner" hidden></div>
 
       <div id="volumesListWrap" class="volumes-wrap" hidden>
         <h4>Generated Volumes</h4>

@@ -37,7 +37,9 @@
     "unlimitedStorage"
   ],
   "host_permissions": [
-    "*://*.scribblehub.com/*"
+    "*://*.scribblehub.com/*",
+    "https://github.com/Rayrn/scribble-epub/*",
+    "https://*.githubusercontent.com/*"
   ],
   "minimum_chrome_version": "120"
 }
