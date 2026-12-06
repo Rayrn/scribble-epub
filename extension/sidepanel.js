@@ -16,9 +16,82 @@ import {
   parseSeriesDocument,
 } from "./lib/scribblehub.js";
 
-// Keep lifecycle port open so background worker cleans up DNR rules when Side Panel closes.
-const lifecyclePort = chrome.runtime.connect({ name: "sidepanel-lifecycle" });
-void lifecyclePort;
+const IS_BACKGROUND_RUNNER = new URLSearchParams(location.search).get("backgroundRunner") === "1";
+let contextPort = null;
+let contextPortReady = false;
+const queuedContextMessages = [];
+const pendingDownloads = new Map();
+let downloadRequestId = 0;
+let runnerStatus = null;
+let runnerClosing = false;
+let hasBackgroundRun = false;
+
+function connectContextPort() {
+  contextPort = chrome.runtime.connect({
+    name: IS_BACKGROUND_RUNNER ? "background-runner" : "sidepanel-ui",
+  });
+  contextPortReady = true;
+  contextPort.onMessage.addListener((message) => {
+    if (message?.type === "DOWNLOAD_RESULT") {
+      const pending = pendingDownloads.get(message.requestId);
+      if (!pending) return;
+      pendingDownloads.delete(message.requestId);
+      clearTimeout(pending.timeoutId);
+      if (message.error) pending.reject(new Error(message.error));
+      else pending.resolve(message.downloadId);
+      return;
+    }
+    if (IS_BACKGROUND_RUNNER) {
+      if (message?.type === "GET_RUNNER_STATUS") {
+        if (hasBackgroundRun) publishRunnerStatus();
+      } else if (message?.type === "START_RUN") {
+        applyBackgroundRunConfig(message.config);
+        runFetchAndBundle();
+      } else if (message?.type === "STOP_RUN") {
+        state.abortController?.abort();
+      } else if (message?.type === "CLEAR_VOLUMES") {
+        clearGeneratedVolumes();
+      } else if (message?.type === "CLOSE_RUNNER") {
+        runnerClosing = true;
+      }
+    } else {
+      if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
+      if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
+    }
+  });
+  if (IS_BACKGROUND_RUNNER) {
+    contextPort.onDisconnect.addListener(() => {
+      contextPortReady = false;
+      if (!runnerClosing) setTimeout(connectContextPort, 250);
+    });
+  }
+  while (contextPortReady && queuedContextMessages.length > 0) {
+    contextPort.postMessage(queuedContextMessages.shift());
+  }
+}
+
+function postContextMessage(message, { queueWhenDisconnected = false } = {}) {
+  if (!contextPortReady || !contextPort) {
+    if (queueWhenDisconnected) queuedContextMessages.push(message);
+    return false;
+  }
+  try {
+    contextPort.postMessage(message);
+    return true;
+  } catch {
+    contextPortReady = false;
+    if (queueWhenDisconnected) queuedContextMessages.push(message);
+    return false;
+  }
+}
+
+if (IS_BACKGROUND_RUNNER) document.body.hidden = true;
+connectContextPort();
+if (IS_BACKGROUND_RUNNER) {
+  window.addEventListener("pagehide", () => {
+    runnerClosing = true;
+  });
+}
 
 let liveEtaTracker = null;
 
@@ -89,6 +162,7 @@ function renderLiveEta(currentWaitRemainingMs = null) {
   } else {
     el.textContent = `· ETA ~${formatEtaDuration(totalRemainingMs)}`;
   }
+  publishRunnerStatus();
 }
 
 const cache = new ChapterCache();
@@ -104,8 +178,10 @@ const fetcher = new ScribbleFetcher({
         liveEtaTracker.inFlightWaitTotalMs = ms;
       }
       renderLiveEta(ms);
+      publishRunnerStatus();
     } else {
       el.hidden = true;
+      publishRunnerStatus();
     }
   },
 });
@@ -139,6 +215,81 @@ const state = {
   abortController: null,
   generatedBlobs: [], // [{ filename, url }]
 };
+
+function publishRunnerStatus(overrides = {}) {
+  if (!IS_BACKGROUND_RUNNER) return;
+  const status = {
+    running: state.running,
+    countText: $("progressCountText")?.textContent || "",
+    detail: $("progressDetailText")?.textContent || "",
+    progressPercent: parseFloat($("progressBarFill")?.style.width) || 0,
+    eta: $("etaText")?.textContent || "",
+    wait: document.querySelector("#waitCountdownText .wait-time")?.textContent || "",
+    waitVisible: Boolean($("waitCountdownText") && !$("waitCountdownText").hidden),
+    banner: $("statusBanner")?.textContent || "",
+    bannerKind: $("statusBanner")?.className?.replace("status-banner", "").trim() || "info",
+    volumes: state.generatedBlobs.map(({ filename, blobUrl }) => ({ filename, url: blobUrl })),
+    ...overrides,
+  };
+  postContextMessage({ type: "RUNNER_STATUS", status });
+}
+
+function applyRemoteRunStatus(status) {
+  if (!status) return;
+  runnerStatus = status;
+  state.running = Boolean(status.running);
+  $("startRunBtn").disabled = state.running;
+  $("stopRunBtn").hidden = !state.running;
+  $("progressPanel").hidden = !state.running && !status.detail;
+  if (status.countText) $("progressCountText").textContent = status.countText;
+  if (status.detail) $("progressDetailText").textContent = status.detail;
+  if (Number.isFinite(status.progressPercent)) {
+    $("progressBarFill").style.width = `${status.progressPercent}%`;
+  }
+  $("etaText").textContent = status.eta || "";
+  $("etaText").hidden = !status.eta;
+  $("waitCountdownText").hidden = !status.waitVisible;
+  document.querySelector("#waitCountdownText .wait-time").textContent = status.wait || "";
+  if (status.banner) showBanner(status.banner, status.bannerKind || "info");
+  else if (status.running) {
+    showBanner("Download is running in the background. You can close this panel and reopen it from the toolbar.", "info");
+  } else showBanner("");
+  state.generatedBlobs = (status.volumes || []).map((volume) => ({
+    filename: volume.filename,
+    blobUrl: volume.url,
+    background: true,
+  }));
+  renderVolumesList();
+}
+
+function applyBackgroundRunConfig(config) {
+  hasBackgroundRun = true;
+  Object.assign(state, config.state, {
+    activeTabId: null,
+    activeTabHtml: null,
+    activeTabRawUrl: null,
+    running: false,
+    abortController: null,
+  });
+  $("titleInput").value = config.title;
+  $("authorInput").value = config.author;
+  $("startNumberInput").value = config.startNumber;
+  $("totalToGrabInput").value = config.totalToGrab;
+  $("chunkSizeInput").value = config.chunkSize;
+  $("delaySecondsInput").value = config.delaySeconds;
+  $("optRemoveAuthorNotes").checked = config.options.removeAuthorNotes;
+  $("optCleanDividers").checked = config.options.cleanDividers;
+  $("optFlattenTables").checked = config.options.flattenTables;
+  $("optIncludeCover").checked = config.options.includeCover;
+  $("progressPanel").hidden = false;
+  $("progressCountText").textContent = "0 / Preparing…";
+  $("progressDetailText").textContent = "Preparing background download…";
+  $("progressBarFill").style.width = "0%";
+  $("etaText").hidden = true;
+  $("waitCountdownText").hidden = true;
+  showBanner("");
+  fetcher.setDelayMs(config.delaySeconds * 1000);
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -207,6 +358,7 @@ function showBanner(message, kind = "info") {
   el.hidden = false;
   el.textContent = message;
   el.className = `status-banner ${kind}`;
+  publishRunnerStatus();
 }
 
 function updateVolumePreviewHint() {
@@ -799,11 +951,27 @@ async function triggerBrowserDownload(epubBytes, filename) {
 
   state.generatedBlobs.push({ filename: safeName, blobUrl });
   renderVolumesList();
+  publishRunnerStatus();
+  await requestBackgroundDownload(blobUrl, safeName, false);
+}
 
-  await chrome.downloads.download({
-    url: blobUrl,
-    filename: safeName,
-    saveAs: false,
+function requestBackgroundDownload(url, filename, saveAs) {
+  const requestId = ++downloadRequestId;
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      pendingDownloads.delete(requestId);
+      reject(new Error("The browser download request timed out."));
+    }, 120000);
+    pendingDownloads.set(requestId, { resolve, reject, timeoutId });
+    const sent = postContextMessage(
+      { type: "DOWNLOAD", requestId, url, filename, saveAs },
+      { queueWhenDisconnected: IS_BACKGROUND_RUNNER }
+    );
+    if (!sent && !IS_BACKGROUND_RUNNER) {
+      clearTimeout(timeoutId);
+      pendingDownloads.delete(requestId);
+      reject(new Error("The background download service is unavailable."));
+    }
   });
 }
 
@@ -829,11 +997,8 @@ function renderVolumesList() {
     btn.className = "btn btn-secondary btn-sm";
     btn.textContent = "Save again";
     btn.addEventListener("click", () => {
-      chrome.downloads.download({
-        url: item.blobUrl,
-        filename: item.filename,
-        saveAs: true,
-      });
+      requestBackgroundDownload(item.blobUrl, item.filename, true)
+        .catch((err) => showBanner(`Could not save EPUB again: ${err.message}`, "error"));
     });
 
     li.append(span, btn);
@@ -847,6 +1012,8 @@ function clearGeneratedVolumes() {
   }
   state.generatedBlobs.length = 0;
   renderVolumesList();
+  if (!IS_BACKGROUND_RUNNER) postContextMessage({ type: "CLEAR_VOLUMES" });
+  publishRunnerStatus();
 }
 
 async function maybeFetchSeriesMetadata(signal) {
@@ -914,6 +1081,54 @@ async function emitVolume(volumeDescriptor, coverAsset) {
   await triggerBrowserDownload(epubBytes, volumeDescriptor.filename);
 }
 
+function buildBackgroundRunConfig() {
+  return {
+    state: {
+      mode: state.mode,
+      seriesId: state.seriesId,
+      seriesUrl: state.seriesUrl,
+      title: state.title,
+      author: state.author,
+      coverUrl: state.coverUrl,
+      description: state.description,
+      genres: state.genres,
+      totalChapters: state.totalChapters,
+      firstChapterUrl: state.firstChapterUrl,
+      continueChapterUrl: state.continueChapterUrl,
+      continueChapterLabel: state.continueChapterLabel,
+      tocEntries: state.tocEntries,
+      startBySeriesIndex: state.startBySeriesIndex,
+      startUrl: state.startUrl,
+      startLabel: state.startLabel,
+      grabAllRemaining: state.grabAllRemaining,
+    },
+    title: $("titleInput").value.trim() || state.title || "Untitled Series",
+    author: $("authorInput").value.trim() || state.author || "Unknown Author",
+    startNumber: Math.max(1, parseInt($("startNumberInput").value, 10) || 1),
+    totalToGrab: Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100),
+    chunkSize: Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100),
+    delaySeconds: Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5),
+    options: {
+      removeAuthorNotes: $("optRemoveAuthorNotes").checked,
+      cleanDividers: $("optCleanDividers").checked,
+      flattenTables: $("optFlattenTables").checked,
+      includeCover: $("optIncludeCover").checked,
+    },
+  };
+}
+
+async function launchBackgroundRun() {
+  if (state.running) return;
+  if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
+    showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
+    return;
+  }
+  if (!IS_BACKGROUND_RUNNER) await savePrefs();
+  $("startRunBtn").disabled = true;
+  showBanner("Starting background download…", "info");
+  postContextMessage({ type: "START_RUN", config: buildBackgroundRunConfig() });
+}
+
 async function runFetchAndBundle() {
   if (state.running) return;
   if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
@@ -921,7 +1136,7 @@ async function runFetchAndBundle() {
     return;
   }
 
-  await savePrefs();
+  if (!IS_BACKGROUND_RUNNER) await savePrefs();
   state.title = $("titleInput").value.trim() || state.title || "Untitled Series";
   state.author = $("authorInput").value.trim() || state.author || "Unknown Author";
 
@@ -950,6 +1165,7 @@ async function runFetchAndBundle() {
     const pct = Math.min(100, Math.round((done / denom) * 100));
     $("progressBarFill").style.width = `${pct}%`;
     $("progressDetailText").textContent = detail;
+    publishRunnerStatus();
   };
 
   try {
@@ -1212,6 +1428,7 @@ async function runFetchAndBundle() {
     $("startRunBtn").disabled = false;
     $("stopRunBtn").hidden = true;
     await refreshCacheBadges();
+    publishRunnerStatus();
   }
 }
 
@@ -1323,6 +1540,7 @@ async function handleRepackCached() {
   );
 }
 
+if (!IS_BACKGROUND_RUNNER) {
 // Wire Event Listeners
 $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonScribble: false }));
 
@@ -1518,10 +1736,10 @@ $("authorInput").addEventListener("input", () => {
   $("storyAuthorText").textContent = state.author || "Unknown Author";
 });
 
-$("startRunBtn").addEventListener("click", runFetchAndBundle);
+$("startRunBtn").addEventListener("click", launchBackgroundRun);
 
 $("stopRunBtn").addEventListener("click", () => {
-  state.abortController?.abort();
+  postContextMessage({ type: "STOP_RUN" });
 });
 
 $("repackCachedBtn").addEventListener("click", handleRepackCached);
@@ -1599,3 +1817,4 @@ checkLatestRelease()
   .catch(() => {
     // Silent when offline or signed out of GitHub
   });
+}

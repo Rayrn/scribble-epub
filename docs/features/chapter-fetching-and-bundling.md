@@ -47,9 +47,13 @@ Each chapter is sanitised into strict XHTML (`OEBPS/chapters/ch-NNNN.xhtml`) wit
 - Set **Start Ch. #**, **Chapters to grab** (`100`, `200`, `300`, `500`, or `All remaining`), and **Per EPUB** (default `100`).
 - Click **Fetch & Download EPUBs**.
 
+The run continues if you close the Side Panel. The toolbar icon shows `RUN` while it is active; click the icon again to reopen the panel and see its current progress or stop it.
+
+Closing Chrome or reloading the extension ends the active run, but chapters already fetched remain in the local cache for a later resume.
+
 ## Dependencies
 
-- Chrome 120+ (`sidePanel`, `declarativeNetRequest`, `scripting`, `downloads`, `CompressionStream`).
+- Chrome 120+ (`sidePanel`, `offscreen`, `declarativeNetRequest`, `scripting`, `downloads`, `CompressionStream`).
 - Active browser access to `www.scribblehub.com`.
 
 ---
