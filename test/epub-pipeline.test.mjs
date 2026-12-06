@@ -13,9 +13,11 @@ import { buildEpubBytes, chunkChaptersIntoVolumes } from "../extension/lib/epub.
 import { compareVersions } from "../extension/lib/updater.js";
 import { ZipArchive, unzipEntries } from "../extension/lib/zip.js";
 import {
+  ScribbleFetcher,
   classifyScribbleUrl,
   extractChapterNumberFromTitle,
   normalizeTocOldestFirst,
+  parseSeriesDocument,
 } from "../extension/lib/scribblehub.js";
 
 /**
@@ -103,13 +105,29 @@ class MiniNode {
 
   matchesSingle(sel) {
     if (this.nodeType !== 1) return false;
-    const s = sel.trim();
+    let s = sel.trim();
+    const attrContainMatch = s.match(/\[([a-zA-Z0-9_-]+)\*=['"]?([^'"\]]+)['"]?\]/);
+    if (attrContainMatch) {
+      const [, attrName, needle] = attrContainMatch;
+      if (!(this.attrs[attrName] || "").includes(needle)) return false;
+      s = s.replace(attrContainMatch[0], "");
+    }
+    if (!s) return true;
     if (s.startsWith("#")) return this.attrs.id === s.slice(1);
     if (s.startsWith(".")) return this.classList.contains(s.slice(1));
     const [tagPart, classPart] = s.split(".");
     if (tagPart && this.tagName.toLowerCase() !== tagPart.toLowerCase()) return false;
     if (classPart && !this.classList.contains(classPart)) return false;
     return true;
+  }
+
+  closest(sel) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (cur.matches(sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
   }
 
   matches(selectorGroup) {
@@ -424,4 +442,58 @@ test("unzipEntries and compareVersions handle release zip extraction and version
   assert.equal(files.length, 2);
   const mf = JSON.parse(new TextDecoder().decode(files.find((f) => f.path === "manifest.json").bytes));
   assert.equal(mf.version, "0.1.5");
+});
+
+test("parseSeriesDocument and resolveSeriesChapterByIndex jump to true Chapter 1 instead of page 1 bottom", async () => {
+  // Simulate a 32-chapter series where page 1 only lists the 15 newest chapters (32 down to 18)
+  // and the logged-in button says "Reading" rather than "Read".
+  const page1Links = Array.from({ length: 15 }, (_, i) => {
+    const chNum = 32 - i;
+    return `<li class="toc_w" order="${chNum}"><a class="toc_a" href="https://www.scribblehub.com/read/411747-rebirth/chapter/${1000 + chNum}/">Chapter ${chNum}</a></li>`;
+  }).join("");
+
+  const seriesHtml = `
+    <div class="fic_title">Rebirth of the Nephilim</div>
+    <span class="auth_name_fic">Author</span>
+    <span class="cnt_toc">32</span>
+    <div class="read_buttons">
+      <a href="https://www.scribblehub.com/read/411747-rebirth/chapter/1025/">Reading</a>
+    </div>
+    <ol class="toc_ol">${page1Links}</ol>
+  `;
+
+  const page1Doc = parseMiniHtml(seriesHtml);
+  const parsed = parseSeriesDocument(page1Doc, "https://www.scribblehub.com/series/411747/rebirth/");
+
+  // Must NOT mistake Chapter 18 (bottom of page 1) or "Reading" bookmark for firstChapterUrl!
+  assert.equal(parsed.firstChapterUrl, null);
+  assert.equal(
+    parsed.continueChapterUrl,
+    "https://www.scribblehub.com/read/411747-rebirth/chapter/1025/"
+  );
+
+  // Stub fetchDocument on ScribbleFetcher to verify it jumps directly to ?toc=3 (single request!) for Chapter 1
+  const requestedUrls = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requestedUrls.push(url);
+    assert.equal(url, "https://www.scribblehub.com/series/411747/rebirth/?toc=3");
+    return parseMiniHtml(`
+      <ol class="toc_ol">
+        <li class="toc_w" order="2"><a class="toc_a" href="https://www.scribblehub.com/read/411747-rebirth/chapter/1002/">Chapter 2</a></li>
+        <li class="toc_w" order="1"><a class="toc_a" href="https://www.scribblehub.com/read/411747-rebirth/chapter/1001/">Chapter 1: Beginning</a></li>
+      </ol>
+    `);
+  };
+
+  const ch1 = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: "https://www.scribblehub.com/series/411747/rebirth/",
+    totalChapters: 32,
+    targetIndex: 1,
+    initialDoc: page1Doc,
+  });
+
+  assert.equal(requestedUrls.length, 1);
+  assert.equal(ch1.url, "https://www.scribblehub.com/read/411747-rebirth/chapter/1001/");
+  assert.equal(ch1.title, "Chapter 1: Beginning");
 });

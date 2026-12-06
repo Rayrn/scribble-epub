@@ -248,13 +248,13 @@ export function parseSeriesDocument(doc, pageUrl) {
   let continueChapterUrl = null;
   let continueChapterLabel = null;
 
-  for (const btn of doc.querySelectorAll("a.read_buttons[href*='/read/']")) {
+  for (const btn of doc.querySelectorAll("a.read_buttons[href*='/read/'], .read_buttons a[href*='/read/']")) {
     const href = btn.getAttribute("href");
     if (!href) continue;
     const classified = classifyScribbleUrl(new URL(href, pageUrl).href);
     if (classified.kind !== "chapter") continue;
     const label = (btn.textContent || "").replace(/\s+/g, " ").trim();
-    if (/continue/i.test(label)) {
+    if (/continue|reading\b/i.test(label) && !/^start\s+reading$/i.test(label)) {
       continueChapterUrl = classified.canonicalUrl;
       continueChapterLabel = label;
     } else if (!firstChapterUrl) {
@@ -263,6 +263,19 @@ export function parseSeriesDocument(doc, pageUrl) {
   }
 
   const pageTocEntries = parseTocEntriesFromDoc(doc, pageUrl);
+  // Check if Chapter 1 is genuinely visible in page 1's TOC (either order="1" or single-page story)
+  const orderOneEntry = pageTocEntries.find((e) => e.order === 1);
+  if (!firstChapterUrl && orderOneEntry) {
+    firstChapterUrl = orderOneEntry.url;
+  } else if (
+    !firstChapterUrl &&
+    pageTocEntries.length > 0 &&
+    totalChapters &&
+    pageTocEntries.length >= totalChapters
+  ) {
+    const normalized = normalizeTocOldestFirst(pageTocEntries, null);
+    firstChapterUrl = normalized[0]?.url || null;
+  }
 
   return {
     seriesId,
@@ -534,6 +547,120 @@ export class ScribbleFetcher {
     const contentType = response.headers.get("content-type")?.split(";")[0]?.trim() || "image/jpeg";
     const bytes = new Uint8Array(await response.arrayBuffer());
     return { bytes, contentType };
+  }
+
+  /**
+   * Resolve a specific 1-based chronological chapter (e.g. 1 = oldest Chapter 1, or 201 = Chapter 201)
+   * directly from Scribble Hub's paginated TOC in a SINGLE page request instead of crawling all pages.
+   */
+  async resolveSeriesChapterByIndex({
+    seriesUrl,
+    totalChapters = null,
+    targetIndex = 1,
+    initialDoc = null,
+    signal = null,
+  }) {
+    let page1Doc = initialDoc;
+    if (!page1Doc) {
+      page1Doc = await this.fetchDocument(seriesUrl, {
+        referer: "https://www.scribblehub.com/",
+        signal,
+      });
+    }
+
+    const page1Entries = parseTocEntriesFromDoc(page1Doc, seriesUrl);
+    if (page1Entries.length === 0) {
+      throw new Error("Could not find any Table of Contents entries on this Series page.");
+    }
+
+    const total =
+      totalChapters ||
+      parseInt(page1Doc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "0", 10) ||
+      page1Entries.length;
+
+    const clampedTarget = Math.max(1, Math.min(total, Math.floor(Number(targetIndex) || 1)));
+
+    // Exact match on page 1 by explicit <li order="N">
+    const directOnPage1 = page1Entries.find((e) => e.order === clampedTarget);
+    if (directOnPage1) {
+      return { ...directOnPage1, index: clampedTarget };
+    }
+
+    // If all chapters fit on page 1, normalize oldest-first and index directly
+    if (page1Entries.length >= total) {
+      const sorted = normalizeTocOldestFirst(page1Entries, null);
+      return sorted[clampedTarget - 1] || sorted[0];
+    }
+
+    const pageSize = page1Entries.length || 15;
+
+    // Determine whether Scribble Hub's TOC is descending (default: newest first) or ascending (toc_order=asc)
+    let isDescending = true;
+    if (page1Entries.length >= 2) {
+      const first = page1Entries[0];
+      const last = page1Entries[page1Entries.length - 1];
+      if (Number.isFinite(first.order) && Number.isFinite(last.order)) {
+        isDescending = first.order > last.order;
+      } else {
+        const n1 = extractChapterNumberFromTitle(first.title);
+        const n2 = extractChapterNumberFromTitle(last.title);
+        if (n1 !== null && n2 !== null && n1 !== n2) {
+          isDescending = n1 > n2;
+        } else {
+          isDescending = Number(first.chapterId) > Number(last.chapterId);
+        }
+      }
+    }
+
+    const offsetFromTop = isDescending ? total - clampedTarget : clampedTarget - 1;
+    const targetPage = Math.floor(offsetFromTop / pageSize) + 1;
+    const indexInPage = offsetFromTop % pageSize;
+
+    if (targetPage === 1 && page1Entries[indexInPage]) {
+      return { ...page1Entries[indexInPage], index: clampedTarget };
+    }
+
+    const targetTocUrl = `${seriesUrl}?toc=${targetPage}`;
+    const targetDoc = await this.fetchDocument(targetTocUrl, {
+      referer: seriesUrl,
+      signal,
+    });
+    const entries = parseTocEntriesFromDoc(targetDoc, targetTocUrl);
+    if (entries.length === 0) {
+      throw new Error(`TOC page ${targetPage} returned no chapters.`);
+    }
+
+    const byOrder = entries.find((e) => e.order === clampedTarget);
+    if (byOrder) {
+      return { ...byOrder, index: clampedTarget };
+    }
+
+    // If explicit order attributes exist but shifted by 1 page (e.g. draft count mismatch), check neighbour page
+    if (Number.isFinite(entries[0]?.order)) {
+      const minOrder = Math.min(...entries.map((e) => e.order));
+      const maxOrder = Math.max(...entries.map((e) => e.order));
+      let adjPage = null;
+      if (clampedTarget < minOrder) {
+        adjPage = isDescending ? targetPage + 1 : targetPage - 1;
+      } else if (clampedTarget > maxOrder) {
+        adjPage = isDescending ? targetPage - 1 : targetPage + 1;
+      }
+      if (adjPage && adjPage >= 1) {
+        const adjUrl = `${seriesUrl}?toc=${adjPage}`;
+        const adjDoc = await this.fetchDocument(adjUrl, {
+          referer: targetTocUrl,
+          signal,
+        });
+        const adjEntries = parseTocEntriesFromDoc(adjDoc, adjUrl);
+        const exactAdj = adjEntries.find((e) => e.order === clampedTarget);
+        if (exactAdj) {
+          return { ...exactAdj, index: clampedTarget };
+        }
+      }
+    }
+
+    const picked = entries[Math.min(indexInPage, entries.length - 1)];
+    return { ...picked, index: clampedTarget };
   }
 
   /**

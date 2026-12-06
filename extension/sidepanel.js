@@ -126,6 +126,7 @@ const state = {
   continueChapterUrl: null,
   continueChapterLabel: null,
   tocEntries: [], // Sorted Oldest -> Newest when loaded
+  startBySeriesIndex: false,
   startUrl: null,
   startLabel: "",
   grabAllRemaining: false,
@@ -258,7 +259,7 @@ function setStartPoint({ url, label, startNumber = null }) {
 }
 
 function renderStoryState() {
-  const hasStory = Boolean(state.seriesId || state.startUrl);
+  const hasStory = Boolean(state.seriesId || state.startUrl || state.startBySeriesIndex);
   $("emptyStateCard").hidden = hasStory;
   $("storyCard").hidden = !hasStory;
   $("rangeCard").hidden = !hasStory;
@@ -290,7 +291,7 @@ function renderStoryState() {
 
   $("seriesStartBox").hidden = state.mode !== "series";
   if (state.mode === "series") {
-    $("useFirstChBtn").disabled = !state.firstChapterUrl && state.tocEntries.length === 0;
+    $("useFirstChBtn").disabled = false;
     if (state.continueChapterUrl) {
       $("useContinueChBtn").hidden = false;
       $("useContinueChBtn").textContent = state.continueChapterLabel || "Continue Reading";
@@ -366,6 +367,7 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
 
   showBanner("");
   state.activeTabId = tabId;
+  state.activeTabRawUrl = url;
   state.activeTabUrl = info.canonicalUrl;
   state.activeTabHtml = rawHtml;
   state.tocEntries = [];
@@ -403,25 +405,26 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
       renderTocDropdown();
     }
 
+    $("useFirstChBtn").classList.add("active");
+    $("useContinueChBtn").classList.remove("active");
+    state.startBySeriesIndex = true;
     if (state.firstChapterUrl) {
-      $("useFirstChBtn").classList.add("active");
-      $("useContinueChBtn").classList.remove("active");
       setStartPoint({
         url: state.firstChapterUrl,
         label: "Chapter 1 (First Chapter)",
         startNumber: 1,
       });
-    } else if (parsed.pageTocEntries.length > 0) {
-      const normalized = normalizeTocOldestFirst(parsed.pageTocEntries, null);
+    } else {
       setStartPoint({
-        url: normalized[0].url,
-        label: normalized[0].title,
+        url: null,
+        label: "Chapter #1 (resolved from TOC on start)",
         startNumber: 1,
       });
     }
   } else if (info.kind === "chapter") {
     const parsedCh = parseChapterDocument(doc, info.canonicalUrl);
     state.mode = "chapter";
+    state.startBySeriesIndex = false;
     state.seriesId = parsedCh.seriesId;
     state.seriesUrl = parsedCh.seriesUrl || info.inferredSeriesUrl || "";
     state.title = parsedCh.seriesTitle || "";
@@ -606,7 +609,7 @@ async function emitVolume(volumeDescriptor, coverAsset) {
 
 async function runFetchAndBundle() {
   if (state.running) return;
-  if (!state.startUrl) {
+  if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
   }
@@ -646,8 +649,63 @@ async function runFetchAndBundle() {
     await maybeFetchSeriesMetadata(ac.signal);
     coverAsset = await maybeFetchCoverBytes(ac.signal);
 
+    // When on a Series page in index mode (e.g. Ch 1 or user-typed Start Ch. #), resolve exact starting chapter URL in 1 request
+    let effectiveStartUrl = state.startUrl;
+    if (
+      state.mode === "series" &&
+      state.startBySeriesIndex &&
+      (startNumber > 1 || !effectiveStartUrl)
+    ) {
+      if (state.tocEntries.length >= startNumber) {
+        const picked = state.tocEntries[startNumber - 1];
+        effectiveStartUrl = picked.url;
+        setStartPoint({
+          url: picked.url,
+          label: `#${picked.index} — ${picked.title}`,
+          startNumber,
+        });
+      } else {
+        setProgress(
+          0,
+          state.grabAllRemaining ? "All" : maxChapters,
+          `Locating Chapter #${startNumber} in Series TOC…`
+        );
+        const rawTabTocParam = (() => {
+          try {
+            return new URL(state.activeTabRawUrl || "").searchParams.get("toc");
+          } catch {
+            return null;
+          }
+        })();
+        const isPageOneTab =
+          state.activeTabUrl === state.seriesUrl &&
+          state.activeTabHtml &&
+          (!rawTabTocParam || rawTabTocParam === "1");
+        const initialDoc = isPageOneTab
+          ? new DOMParser().parseFromString(state.activeTabHtml, "text/html")
+          : null;
+        const resolved = await fetcher.resolveSeriesChapterByIndex({
+          seriesUrl: state.seriesUrl,
+          totalChapters: state.totalChapters,
+          targetIndex: startNumber,
+          initialDoc,
+          signal: ac.signal,
+        });
+        effectiveStartUrl = resolved.url;
+        setStartPoint({
+          url: resolved.url,
+          label: `#${startNumber} — ${resolved.title}`,
+          startNumber,
+        });
+      }
+    }
+
+    if (!effectiveStartUrl) {
+      throw new Error("Could not resolve starting chapter URL.");
+    }
+
     // Determine whether we can slice directly from loaded TOC or walk sequentially via Next links.
-    const tocStartIdx = state.tocEntries.findIndex((e) => e.url === state.startUrl);
+    const tocStartIdx = state.tocEntries.findIndex((e) => e.url === effectiveStartUrl);
     const plannedTocSlice =
       tocStartIdx >= 0
         ? state.tocEntries.slice(tocStartIdx, tocStartIdx + maxChapters)
@@ -675,7 +733,7 @@ async function runFetchAndBundle() {
     };
     renderLiveEta();
 
-    let currentUrl = state.startUrl;
+    let currentUrl = effectiveStartUrl;
     let refererUrl = state.seriesUrl || "https://www.scribblehub.com/";
 
     for (let step = 0; step < maxChapters && currentUrl; step++) {
@@ -790,8 +848,8 @@ async function runFetchAndBundle() {
       "success"
     );
   } catch (err) {
-    // If stopped or blocked mid-run with unflushed chapters, pack what we already gathered!
-    if (collected.length > flushedCount) {
+    // Only auto-export partial volumes on unexpected network/security pauses, not manual Stop clicks
+    if (err?.name !== "AbortError" && collected.length > flushedCount) {
       try {
         const [partialVol] = chunkChaptersIntoVolumes(collected.slice(flushedCount), {
           chunkSize,
@@ -808,9 +866,7 @@ async function runFetchAndBundle() {
 
     if (err?.name === "AbortError") {
       showBanner(
-        `Stopped cleanly. ${collected.length} chapter(s) cached${
-          collected.length > 0 ? " and exported" : ""
-        }.`,
+        `Stopped cleanly. ${collected.length} chapter(s) cached locally.`,
         "info"
       );
     } else if (err instanceof ChallengeBlockedError) {
@@ -998,16 +1054,20 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
 $("useFirstChBtn").addEventListener("click", () => {
   $("useFirstChBtn").classList.add("active");
   $("useContinueChBtn").classList.remove("active");
-  const firstUrl = state.firstChapterUrl || state.tocEntries[0]?.url;
-  if (firstUrl) {
-    setStartPoint({ url: firstUrl, label: "Chapter 1 (First Chapter)", startNumber: 1 });
-  }
+  state.startBySeriesIndex = true;
+  const firstUrl = state.firstChapterUrl || state.tocEntries[0]?.url || null;
+  setStartPoint({
+    url: firstUrl,
+    label: firstUrl ? "Chapter 1 (First Chapter)" : "Chapter #1 (resolved from TOC on start)",
+    startNumber: 1,
+  });
 });
 
 $("useContinueChBtn").addEventListener("click", () => {
   if (!state.continueChapterUrl) return;
   $("useContinueChBtn").classList.add("active");
   $("useFirstChBtn").classList.remove("active");
+  state.startBySeriesIndex = false;
   setStartPoint({
     url: state.continueChapterUrl,
     label: state.continueChapterLabel || "Continue Reading",
@@ -1024,6 +1084,7 @@ $("tocStartSelect").addEventListener("change", (e) => {
   const idx = parseInt(e.target.value, 10);
   const entry = state.tocEntries[idx];
   if (entry) {
+    state.startBySeriesIndex = false;
     setStartPoint({
       url: entry.url,
       label: `#${entry.index} — ${entry.title}`,
@@ -1045,6 +1106,7 @@ $("applyCustomStartBtn").addEventListener("click", () => {
     return;
   }
   showBanner("");
+  state.startBySeriesIndex = false;
   setStartPoint({
     url: info.canonicalUrl,
     label: `Custom chapter (${info.chapterId})`,
@@ -1083,6 +1145,20 @@ for (const id of [
     if (id === "totalToGrabInput") {
       state.grabAllRemaining = false;
       document.querySelectorAll("[data-grab]").forEach((c) => c.classList.remove("active"));
+    }
+    if (id === "startNumberInput" && state.mode === "series" && state.startBySeriesIndex) {
+      const targetNum = Math.max(1, parseInt($("startNumberInput").value, 10) || 1);
+      if (targetNum === 1 && state.firstChapterUrl) {
+        $("startChapterLabel").textContent = "Chapter 1 (First Chapter)";
+        state.startUrl = state.firstChapterUrl;
+      } else if (state.tocEntries.length >= targetNum) {
+        const picked = state.tocEntries[targetNum - 1];
+        $("startChapterLabel").textContent = `#${picked.index} — ${picked.title}`;
+        state.startUrl = picked.url;
+      } else {
+        $("startChapterLabel").textContent = `Chapter #${targetNum} (resolved from TOC on start)`;
+        state.startUrl = null;
+      }
     }
     updateVolumePreviewHint();
     savePrefs();
