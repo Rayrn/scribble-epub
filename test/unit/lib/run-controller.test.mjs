@@ -78,3 +78,57 @@ test("download orchestration reuses cached chapters and fetches only the missing
   }]);
   assert.match(statuses.at(-1).banner, /Packed 2 chapter/);
 });
+
+test("cancellation keeps the cached chapter and always clears navigation headers", async () => {
+  const abort = new AbortController();
+  const emitted = [];
+  const statuses = [];
+  let clearedHeaders = 0;
+  const cachedChapter = {
+    seriesId: "series-a", chapterId: "1", title: "Chapter 1", url: "/chapter/1",
+    nextUrl: "/chapter/2", rawContentHtml: "cached body",
+  };
+  class CacheMock {
+    async getNextUrlMapForSeries() { return new Map(); }
+    async getChapterByUrl(url) {
+      if (url === cachedChapter.url) {
+        abort.abort();
+        return cachedChapter;
+      }
+      return null;
+    }
+    async getChapterById() { return null; }
+    async saveSeries() {}
+  }
+  class FetcherMock {
+    constructor() { this.delayMs = 0; }
+    async clearNavigationHeaders() { clearedHeaders += 1; }
+  }
+
+  await assert.rejects(runDownloadJob({
+    state: {
+      mode: "chapter", seriesId: "series-a", title: "Example", author: "Author",
+      startUrl: cachedChapter.url, tocEntries: [], grabAllRemaining: false,
+    },
+    options: { includeCover: false },
+    startNumber: 1, totalToGrab: 2, chunkSize: 10, delaySeconds: 0,
+  }, {
+    signal: abort.signal,
+    dependencies: {
+      ChapterCache: CacheMock,
+      ScribbleFetcher: FetcherMock,
+      classifyScribbleUrl: () => ({ kind: "chapter", seriesId: "series-a", chapterId: "2" }),
+      chunkChaptersIntoVolumes: (chapters) => [{
+        bookTitle: "Example", filename: "Example - Ch 0001-0001.epub", volumeIndex: 1, chapters,
+      }],
+      buildEpubBytes: async () => new Uint8Array([1]),
+      sanitizeFilename: (filename) => filename,
+    },
+    onStatus: (status) => statuses.push(status),
+    onVolume: async (_bytes, filename) => emitted.push(filename),
+  }), { name: "AbortError" });
+
+  assert.deepEqual(emitted, []);
+  assert.match(statuses.at(-1).banner, /Stopped cleanly\. 1 chapter/);
+  assert.equal(clearedHeaders, 1);
+});

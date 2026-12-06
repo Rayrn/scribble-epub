@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { fileURLToPath } from "node:url";
 
 function event() {
   const listeners = [];
@@ -34,7 +35,8 @@ test("offscreen entry point runs a job, brokers browser downloads, and clears ge
     assert.equal(name, "background-runner");
     return port;
   } } };
-  const source = fs.readFileSync(new URL("../../extension/offscreen.js", import.meta.url), "utf8")
+  const sourceUrl = new URL("../../extension/offscreen.js", import.meta.url);
+  const source = fs.readFileSync(sourceUrl, "utf8")
     .replace(/^import .*;\s*$/gm, "");
   const sandbox = {
     chrome,
@@ -56,7 +58,7 @@ test("offscreen entry point runs a job, brokers browser downloads, and clears ge
       await runGate;
     },
   };
-  vm.runInNewContext(source, sandbox, { filename: "extension/offscreen.js" });
+  vm.runInNewContext(source, sandbox, { filename: fileURLToPath(sourceUrl) });
 
   const context = { state: { seriesId: "123", title: "Example" }, startNumber: 1 };
   port.send({ type: "START_RUN", config: { seriesId: "123" }, context });

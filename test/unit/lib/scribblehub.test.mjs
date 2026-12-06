@@ -220,3 +220,56 @@ test("parseSeriesDocument and resolveSeriesChapterByIndex jump to true Chapter 1
   assert.equal(ch1.url, "https://www.scribblehub.com/read/411747-rebirth/chapter/1001/");
   assert.equal(ch1.title, "Chapter 1: Beginning");
 });
+
+test("full TOC pagination follows chained referers and reports completion", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/rebirth/";
+  const requested = [];
+  const progress = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url, options) => {
+    requested.push({ url, referer: options.referer });
+    if (url.endsWith("?toc=2")) {
+      return parseMiniHtml(`<ol class="toc_ol">
+        <li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/1002/">Chapter 2: Start</a></li>
+        <li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter 1: Beginning</a></li>
+      </ol>`);
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  const initialDoc = parseMiniHtml(`<span class="cnt_toc">4</span><ol class="toc_ol">
+    <li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter 4: End</a></li>
+    <li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter 3: Middle</a></li>
+  </ol>`);
+
+  const entries = await fetcher.fetchSeriesTocOldestFirst({
+    seriesMeta: { seriesUrl: baseUrl, seriesId: "411747", totalChapters: 4 },
+    initialDoc,
+    onProgress: (item) => progress.push(item),
+  });
+
+  assert.deepEqual(requested, [{ url: `${baseUrl}?toc=2`, referer: baseUrl }]);
+  assert.deepEqual(entries.map(({ title, index }) => [title, index]), [
+    ["Chapter 1: Beginning", 1],
+    ["Chapter 2: Start", 2],
+    ["Chapter 3: Middle", 3],
+    ["Chapter 4: End", 4],
+  ]);
+  assert.equal(progress.at(-1).phase, "done");
+  assert.equal(progress.at(-1).loaded, 4);
+});
+
+test("full TOC pagination stops when aborted before fetching the next page", async () => {
+  const abort = new AbortController();
+  abort.abort();
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async () => assert.fail("Aborted pagination must not fetch another page");
+  const initialDoc = parseMiniHtml(`<span class="cnt_toc">2</span><ol class="toc_ol">
+    <li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter 1</a></li>
+  </ol>`);
+
+  await assert.rejects(fetcher.fetchSeriesTocOldestFirst({
+    seriesMeta: { seriesUrl: "https://www.scribblehub.com/series/411747/rebirth/", totalChapters: 2 },
+    initialDoc,
+    signal: abort.signal,
+  }), { name: "AbortError" });
+});

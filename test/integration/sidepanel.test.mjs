@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { fileURLToPath } from "node:url";
 import { createReconnectingPort } from "../../extension/lib/reconnecting-port.js";
 import * as panelState from "../../extension/lib/runner-panel-state.js";
 
@@ -56,7 +57,7 @@ function makePort() {
   };
 }
 
-test("side panel entry point connects to the worker and renders background progress", async () => {
+async function loadSidePanel() {
   const port = makePort();
   const nodes = new Map();
   const byId = (id) => {
@@ -81,7 +82,8 @@ test("side panel entry point connects to the worker and renders background progr
     querySelectorAll: () => [],
     createElement: makeElement,
   };
-  const source = fs.readFileSync(new URL("../../extension/sidepanel.js", import.meta.url), "utf8")
+  const sourceUrl = new URL("../../extension/sidepanel.js", import.meta.url);
+  const source = fs.readFileSync(sourceUrl, "utf8")
     .replace(/^import[\s\S]*?;\s*/gm, "");
   class ChapterCache {}
   class ScribbleFetcher {
@@ -120,7 +122,12 @@ test("side panel entry point connects to the worker and renders background progr
     ...panelState,
   };
 
-  await vm.runInNewContext(`(async () => { ${source}\n })()`, sandbox, { filename: "extension/sidepanel.js" });
+  await vm.runInNewContext(`(async () => { ${source}\n })()`, sandbox, { filename: fileURLToPath(sourceUrl) });
+  return { port, byId, chrome };
+}
+
+test("side panel entry point connects to the worker and renders background progress", async () => {
+  const { port, byId, chrome } = await loadSidePanel();
   assert.equal(byId("extVersionLabel").textContent, "v0.1.20");
   assert.equal(chrome.tabs.onActivated.listeners.length, 1);
 
@@ -146,4 +153,28 @@ test("side panel entry point connects to the worker and renders background progr
   assert.equal(byId("etaText").textContent, "~8m");
   assert.equal(byId("wait-time").textContent, "4.5s");
   assert.equal(byId("startRunBtn").disabled, true);
+});
+
+test("side panel honors the shared update lock and releases it on a no-update result", async () => {
+  const { port, byId } = await loadSidePanel();
+  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: true });
+  assert.equal(byId("startRunBtn").disabled, true);
+  assert.equal(byId("updateExtBtn").disabled, true);
+
+  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: false });
+  assert.equal(byId("startRunBtn").disabled, false);
+
+  const clickUpdate = byId("updateExtBtn").listeners.get("click")[0];
+  const update = clickUpdate({ shiftKey: false });
+  const lockRequest = port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
+  assert.ok(lockRequest);
+  port.send({
+    type: "UPDATE_LOCK_RESULT",
+    requestId: lockRequest.requestId,
+    acquired: true,
+  });
+  await update;
+
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
+  assert.equal(byId("startRunBtn").disabled, false);
 });
