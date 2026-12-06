@@ -122,10 +122,17 @@ const state = {
   generatedBlobs: [], // [{ filename, url }]
 };
 
+let updateInProgress = false;
+
+function syncUpdateButtonDisabledState() {
+  $("updateExtBtn").disabled = state.running || updateInProgress;
+}
+
 function applyRemoteRunStatus(status) {
   if (!status) return;
   runnerStatus = status;
   state.running = Boolean(status.running);
+  syncUpdateButtonDisabledState();
   $("startRunBtn").disabled = state.running;
   $("stopRunBtn").hidden = !state.running;
   $("progressPanel").hidden = !state.running && !status.detail;
@@ -943,6 +950,7 @@ async function launchBackgroundRun() {
   }
   await savePrefs();
   $("startRunBtn").disabled = true;
+  $("updateExtBtn").disabled = true;
   showBanner("Starting background download…", "info");
   postContextMessage({ type: "START_RUN", config: buildBackgroundRunConfig() });
 }
@@ -951,6 +959,7 @@ async function handleLoadFullToc() {
   if (state.running || !state.seriesUrl) return;
   const ac = new AbortController();
   state.running = true;
+  syncUpdateButtonDisabledState();
   state.abortController = ac;
   $("loadFullTocBtn").disabled = true;
   $("stopRunBtn").hidden = false;
@@ -1010,6 +1019,7 @@ async function handleLoadFullToc() {
     await fetcher.clearNavigationHeaders();
     $("waitCountdownText").hidden = true;
     state.running = false;
+    syncUpdateButtonDisabledState();
     state.abortController = null;
     $("loadFullTocBtn").disabled = false;
     $("stopRunBtn").hidden = true;
@@ -1059,8 +1069,8 @@ $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonS
 
 $("updateExtBtn").addEventListener("click", async (event) => {
   if (state.running) return;
-  const btn = $("updateExtBtn");
-  btn.disabled = true;
+  updateInProgress = true;
+  syncUpdateButtonDisabledState();
   try {
     showBanner("Checking Rayrn/scribble-epub for updates…", "info");
     const info = await checkLatestRelease();
@@ -1086,7 +1096,8 @@ $("updateExtBtn").addEventListener("click", async (event) => {
       showBanner(`Update failed: ${err.message}`, "error");
     }
   } finally {
-    btn.disabled = false;
+    updateInProgress = false;
+    syncUpdateButtonDisabledState();
   }
 });
 
