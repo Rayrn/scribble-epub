@@ -13,6 +13,8 @@ let startingRunnerRequestToken = null;
 let runnerStartToken = 0;
 let runnerLifecycleQueue = Promise.resolve();
 let restoringRunnerStatus = null;
+let updateLockState = null;
+let restoringUpdateLock = null;
 let hasFreshRunnerStatus = false;
 let lastStatusPersistAt = 0;
 let actionBadgeKey = null;
@@ -36,6 +38,7 @@ async function clearSessionRules() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  clearExtensionUpdateLock();
   enableSidePanelOnActionClick();
   clearSessionRules();
   updateActionBadge({ running: false });
@@ -131,22 +134,30 @@ chrome.runtime.onConnect.addListener((port) => {
       port.postMessage({ type: "RUNNER_STATUS", status: runnerStatus });
       runnerPort?.postMessage({ type: "GET_RUNNER_STATUS" });
     });
+    restoreUpdateLock().then(() => {
+      port.postMessage({ type: "UPDATE_LOCK_STATUS", inProgress: Boolean(updateLockState) });
+    });
     port.onMessage.addListener(async (message) => {
       let ownsPendingRunnerStart = false;
       let startRequestToken = null;
       try {
         if (message?.type === "START_RUN") {
+          await restoreUpdateLock();
           if (startingRunnerRequestToken !== null || runnerStatus.running || pendingRunnerStart) {
             throw new Error("A background download is already running.");
           }
+          if (updateLockState) throw new Error("An extension update is in progress.");
           const startToken = ++runnerStartToken;
           startRequestToken = startToken;
           startingRunnerRequestToken = startToken;
           await restoreRunnerStatus();
+          await restoreUpdateLock();
           if (startingRunnerRequestToken !== startToken) return;
-          if (runnerStatus.running || pendingRunnerStart) {
+          if (runnerStatus.running || pendingRunnerStart || updateLockState) {
             startingRunnerRequestToken = null;
-            throw new Error("A background download is already running.");
+            throw new Error(updateLockState
+              ? "An extension update is in progress."
+              : "A background download is already running.");
           }
           startingRunnerRequestToken = null;
           pendingRunnerStart = true;
@@ -168,7 +179,11 @@ chrome.runtime.onConnect.addListener((port) => {
           await waitForRunner();
           if (pendingRunnerStartToken !== startToken || !pendingRunnerStart) return;
           pendingRunnerStartDispatched = true;
-          runnerPort.postMessage({ type: "START_RUN", config: message.config });
+          runnerPort.postMessage({
+            type: "START_RUN",
+            config: message.config,
+            context: runnerStatus.context,
+          });
         } else if (message?.type === "STOP_RUN") {
           if (startingRunnerRequestToken !== null) {
             startingRunnerRequestToken = null;
@@ -186,12 +201,25 @@ chrome.runtime.onConnect.addListener((port) => {
           await downloadBlob(message, port);
         } else if (message?.type === "CLEAR_VOLUMES") {
           runnerPort?.postMessage({ type: "CLEAR_VOLUMES" });
+        } else if (message?.type === "UPDATE_LOCK_START") {
+          const result = await acquireExtensionUpdateLock(message.lockId);
+          port.postMessage({
+            type: "UPDATE_LOCK_RESULT",
+            requestId: message.requestId,
+            ...result,
+          });
+        } else if (message?.type === "UPDATE_LOCK_END") {
+          await releaseExtensionUpdateLock(message.lockId);
         }
       } catch (err) {
         if (startRequestToken !== null && startingRunnerRequestToken === startRequestToken) {
           startingRunnerRequestToken = null;
         }
-        if (ownsPendingRunnerStart && pendingRunnerStart) {
+        if (
+          ownsPendingRunnerStart &&
+          pendingRunnerStart &&
+          pendingRunnerStartToken === startRequestToken
+        ) {
           pendingRunnerStart = false;
           pendingRunnerStartDispatched = false;
           pendingRunnerStartToken = null;
@@ -314,6 +342,61 @@ async function restoreRunnerStatus() {
       });
   }
   await restoringRunnerStatus;
+}
+
+async function restoreUpdateLock() {
+  if (!restoringUpdateLock) {
+    restoringUpdateLock = chrome.storage.session.get("extensionUpdateLock")
+      .then((stored) => {
+        const lock = stored.extensionUpdateLock;
+        updateLockState = lock?.expiresAt > Date.now() ? lock : null;
+        if (!updateLockState && lock) {
+          return chrome.storage.session.set({ extensionUpdateLock: null });
+        }
+      })
+      .finally(() => {
+        restoringUpdateLock = null;
+      });
+  }
+  await restoringUpdateLock;
+}
+
+async function acquireExtensionUpdateLock(lockId) {
+  try {
+    await Promise.all([restoreRunnerStatus(), restoreUpdateLock()]);
+    if (updateLockState?.expiresAt <= Date.now()) updateLockState = null;
+    if (updateLockState && updateLockState.id !== lockId) {
+      return { acquired: false, message: "An extension update is already in progress." };
+    }
+    if (runnerStatus.running || pendingRunnerStart || startingRunnerRequestToken !== null) {
+      return { acquired: false, message: "Wait for the current download to finish before updating." };
+    }
+    updateLockState = { id: lockId, expiresAt: Date.now() + 10 * 60 * 1000 };
+    await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
+    broadcastUpdateLockStatus();
+    return { acquired: true };
+  } catch (err) {
+    updateLockState = null;
+    return { acquired: false, message: err?.message || "Could not reserve the extension for updating." };
+  }
+}
+
+async function releaseExtensionUpdateLock(lockId) {
+  if (!updateLockState || updateLockState.id !== lockId) return;
+  updateLockState = null;
+  await chrome.storage.session.set({ extensionUpdateLock: null });
+  broadcastUpdateLockStatus();
+}
+
+function clearExtensionUpdateLock() {
+  updateLockState = null;
+  chrome.storage.session.set({ extensionUpdateLock: null });
+}
+
+function broadcastUpdateLockStatus() {
+  for (const panelPort of sidePanelPorts) {
+    panelPort.postMessage({ type: "UPDATE_LOCK_STATUS", inProgress: Boolean(updateLockState) });
+  }
 }
 
 function persistRunnerStatus(force = false) {

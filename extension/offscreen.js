@@ -24,7 +24,7 @@ function connect() {
     } else if (message?.type === "GET_RUNNER_STATUS") {
       publishStatus();
     } else if (message?.type === "START_RUN") {
-      start(message.config);
+      start(message.config, message.context);
     } else if (message?.type === "STOP_RUN") {
       activeController?.abort();
     } else if (message?.type === "CLEAR_VOLUMES") {
@@ -70,7 +70,7 @@ async function download(url, filename, saveAs = false) {
   });
 }
 
-async function start(config) {
+async function start(config, context) {
   if (activeController) return;
   activeController = new AbortController();
   activeStatus = {
@@ -84,6 +84,7 @@ async function start(config) {
     banner: "",
     bannerKind: "info",
     volumes: activeStatus.volumes || [],
+    context,
   };
   publishStatus();
   try {

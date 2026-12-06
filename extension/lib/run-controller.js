@@ -31,7 +31,17 @@ export async function runDownloadJob(config, {
   signal,
   onStatus = () => {},
   onVolume = async () => {},
+  dependencies = {},
 } = {}) {
+  const Cache = dependencies.ChapterCache || ChapterCache;
+  const Fetcher = dependencies.ScribbleFetcher || ScribbleFetcher;
+  const buildEpub = dependencies.buildEpubBytes || buildEpubBytes;
+  const chunkChapters = dependencies.chunkChaptersIntoVolumes || chunkChaptersIntoVolumes;
+  const parseSeries = dependencies.parseSeriesDocument || parseSeriesDocument;
+  const parseChapter = dependencies.parseChapterDocument || parseChapterDocument;
+  const classifyUrl = dependencies.classifyScribbleUrl || classifyScribbleUrl;
+  const cleanFilename = dependencies.sanitizeFilename || sanitizeFilename;
+  const ChallengeError = dependencies.ChallengeBlockedError || ChallengeBlockedError;
   const state = { ...config.state };
   const options = config.options;
   const chunkSize = Math.max(1, Number(config.chunkSize) || 100);
@@ -39,10 +49,10 @@ export async function runDownloadJob(config, {
   const maxChapters = state.grabAllRemaining
     ? 5000
     : Math.max(1, Number(config.totalToGrab) || 100);
-  const cache = new ChapterCache();
+  const cache = new Cache();
   let etaTracker = null;
   const publish = (status) => onStatus(status);
-  const fetcher = new ScribbleFetcher({
+  const fetcher = new Fetcher({
     delayMs: Math.max(2, Number(config.delaySeconds) || 7.5) * 1000,
     onWaitTick: (ms) => {
       if (!etaTracker) return;
@@ -72,7 +82,7 @@ export async function runDownloadJob(config, {
     if (!state.seriesUrl || (state.title && state.author !== "Unknown Author" && (!options.includeCover || state.coverUrl))) return;
     try {
       const doc = await fetcher.fetchDocument(state.seriesUrl, { referer: state.startUrl || "https://www.scribblehub.com/", signal });
-      const meta = parseSeriesDocument(doc, state.seriesUrl);
+      const meta = parseSeries(doc, state.seriesUrl);
       if (!state.title && meta.title) state.title = meta.title;
       if ((!state.author || state.author === "Unknown Author") && meta.author) state.author = meta.author;
       if (!state.coverUrl && meta.coverUrl) state.coverUrl = meta.coverUrl;
@@ -96,7 +106,7 @@ export async function runDownloadJob(config, {
 
   const emitVolume = async (volume, cover) => {
     const metadata = resolveEpubMetadata(state, config);
-    const bytes = await buildEpubBytes({
+    const bytes = await buildEpub({
       title: volume.bookTitle,
       seriesTitle: metadata.seriesTitle,
       volumeIndex: volume.volumeIndex,
@@ -114,7 +124,7 @@ export async function runDownloadJob(config, {
         unwrapSpoilers: true,
       },
     });
-    const filename = `${sanitizeFilename(volume.filename.replace(/\.epub$/i, ""))}.epub`;
+    const filename = `${cleanFilename(volume.filename.replace(/\.epub$/i, ""))}.epub`;
     await onVolume(bytes, filename);
   };
 
@@ -176,7 +186,7 @@ export async function runDownloadJob(config, {
       if (!targetUrl) break;
       let chapter = await cache.getChapterByUrl(targetUrl);
       if (!chapter) {
-        const info = classifyScribbleUrl(targetUrl);
+        const info = classifyUrl(targetUrl);
         if (info.kind === "chapter") chapter = await cache.getChapterById(info.seriesId, info.chapterId);
       }
       const cachedNextUrl = cachedNextByUrl.get(targetUrl) || null;
@@ -193,7 +203,7 @@ export async function runDownloadJob(config, {
           networkCount += 1;
           etaTracker.avgStepMs = Math.round(0.3 * baseline + 0.7 * (networkElapsed / networkCount));
         } else networkCount += 1;
-        chapter = parseChapterDocument(doc, targetUrl);
+        chapter = parseChapter(doc, targetUrl);
         if (!chapter.seriesId && state.seriesId) chapter.seriesId = state.seriesId;
         if (!state.seriesId && chapter.seriesId) state.seriesId = chapter.seriesId;
         if (!state.title && chapter.seriesTitle) state.title = chapter.seriesTitle;
@@ -207,7 +217,7 @@ export async function runDownloadJob(config, {
       reportProgress(collectedCount, targetTotal, `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapter.title}`);
 
       if (collected.length >= chunkSize) {
-        const [volume] = chunkChaptersIntoVolumes(collected.slice(0, chunkSize), {
+        const [volume] = chunkChapters(collected.slice(0, chunkSize), {
           chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
         });
         volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
@@ -221,7 +231,7 @@ export async function runDownloadJob(config, {
     }
 
     if (collected.length) {
-      const [volume] = chunkChaptersIntoVolumes(collected, {
+      const [volume] = chunkChapters(collected, {
         chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
       });
       volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
@@ -235,7 +245,7 @@ export async function runDownloadJob(config, {
   } catch (error) {
     if (error?.name !== "AbortError" && collected.length) {
       try {
-        const [volume] = chunkChaptersIntoVolumes(collected, {
+        const [volume] = chunkChapters(collected, {
           chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
         });
         volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
@@ -244,7 +254,7 @@ export async function runDownloadJob(config, {
     }
     const message = error?.name === "AbortError"
       ? `Stopped cleanly. ${collectedCount} chapter(s) cached locally.`
-      : error instanceof ChallengeBlockedError ? error.message : `Error: ${error?.message || error}`;
+      : error instanceof ChallengeError ? error.message : `Error: ${error?.message || error}`;
     publish({ banner: message, bannerKind: error?.name === "AbortError" ? "info" : "error" });
     throw error;
   } finally {

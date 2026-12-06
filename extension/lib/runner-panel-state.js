@@ -1,3 +1,5 @@
+import { extractChapterNumberFromTitle } from "./scribblehub.js";
+
 export function restoreContextForNewRunnerRun(previousStatus, nextStatus, restoreContext) {
   if (!nextStatus?.running || previousStatus?.running || !nextStatus.context?.state?.seriesId) {
     return false;
@@ -89,9 +91,4 @@ export function compareCachedChapterOrder(a, b) {
   const bId = Number(b.chapterId);
   if (Number.isFinite(aId) && Number.isFinite(bId) && aId !== bId) return aId - bId;
   return (Number(a.fetchedAt) || 0) - (Number(b.fetchedAt) || 0);
-}
-
-function extractChapterNumberFromTitle(title = "") {
-  const match = String(title).match(/\bchapter\s+(\d+(?:\.\d+)?)/i);
-  return match ? Number(match[1]) : null;
 }

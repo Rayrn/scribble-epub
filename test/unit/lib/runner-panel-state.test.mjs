@@ -124,3 +124,32 @@ test("newest cached chapter refresh is scoped to the still-selected story", () =
   assert.equal(currentResult.applied, true);
   assert.equal(state.newestCachedChapter.url, "/series-b/10");
 });
+
+test("newest cached ordering uses the shared parser's supported title formats", () => {
+  const state = { newestCachedChapter: null };
+  const result = applyNewestCachedChapterIfCurrent(state, "series-a", "series-a", [
+    { title: "Chapter 12: Later", chapterId: "2", url: "/chapter/12" },
+    { title: "Ch. 10: Earlier", chapterId: "99", url: "/chapter/10" },
+    { title: "11: Middle", chapterId: "1", url: "/chapter/11" },
+    { title: "Chapter10: Alternate", chapterId: "3", url: "/chapter/10-alt" },
+  ]);
+
+  assert.equal(result.chapter.url, "/chapter/12");
+  assert.equal(state.newestCachedChapter.url, "/chapter/12");
+});
+
+test("cache hydration refreshes chapters when a chapter-tab series has no metadata record", async () => {
+  const state = { seriesId: "series-a", title: "Known title", author: "Known author", tocEntries: [] };
+  const result = await hydrateCachedSeriesState(state, "series-a", {
+    getSelectedSeriesId: () => state.seriesId,
+    getSeries: async () => null,
+    getChapters: async () => [
+      { title: "Chapter 1", chapterId: "1", url: "/series-a/1" },
+      { title: "Chapter 2", chapterId: "2", url: "/series-a/2" },
+    ],
+  });
+
+  assert.equal(result.applied, true);
+  assert.equal(result.chapter.url, "/series-a/2");
+  assert.equal(state.newestCachedChapter.url, "/series-a/2");
+});

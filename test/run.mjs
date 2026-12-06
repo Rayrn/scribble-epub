@@ -49,7 +49,11 @@ if (testFiles.length === 0) {
 
 const nodeArgs = [];
 if (coverage) {
-  nodeArgs.push("--experimental-test-coverage", "--test-coverage-include=extension/**/*.js");
+  nodeArgs.push(
+    "--experimental-test-coverage",
+    "--test-coverage-include=extension/**/*.js",
+    "--test-coverage-include=extension/**/*.mjs",
+  );
 }
 nodeArgs.push("--test", ...testFiles);
 

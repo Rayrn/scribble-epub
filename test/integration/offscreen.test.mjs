@@ -58,10 +58,13 @@ test("offscreen entry point runs a job, brokers browser downloads, and clears ge
   };
   vm.runInNewContext(source, sandbox, { filename: "extension/offscreen.js" });
 
-  port.send({ type: "START_RUN", config: { seriesId: "123" } });
+  const context = { state: { seriesId: "123", title: "Example" }, startNumber: 1 };
+  port.send({ type: "START_RUN", config: { seriesId: "123" }, context });
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(runCalls, [{ seriesId: "123" }]);
-  assert.equal(port.messages.find((message) => message.type === "RUNNER_STATUS").status.running, true);
+  const activeStatus = port.messages.find((message) => message.type === "RUNNER_STATUS").status;
+  assert.equal(activeStatus.running, true);
+  assert.deepEqual(activeStatus.context, context);
 
   const download = port.messages.find((message) => message.type === "DOWNLOAD");
   assert.equal(download.url, "blob:generated-epub");

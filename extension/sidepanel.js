@@ -31,11 +31,23 @@ const pendingDownloads = new Map();
 let downloadRequestId = 0;
 let runnerStatus = null;
 let backgroundVolumeSignature = null;
+let remoteUpdateInProgress = false;
+let extensionUpdateLockId = null;
+let updateLockRequestId = 0;
+const pendingUpdateLockRequests = new Map();
 
 function rejectPendingDownloads(reason) {
   for (const [requestId, pending] of pendingDownloads) {
     clearTimeout(pending.timeoutId);
     pendingDownloads.delete(requestId);
+    pending.reject(new Error(reason));
+  }
+}
+
+function rejectPendingUpdateLockRequests(reason) {
+  for (const [requestId, pending] of pendingUpdateLockRequests) {
+    clearTimeout(pending.timeoutId);
+    pendingUpdateLockRequests.delete(requestId);
     pending.reject(new Error(reason));
   }
 }
@@ -52,10 +64,27 @@ const contextConnection = createReconnectingPort({
       else pending.resolve(message.downloadId);
       return;
     }
+    if (message?.type === "UPDATE_LOCK_RESULT") {
+      const pending = pendingUpdateLockRequests.get(message.requestId);
+      if (!pending) return;
+      pendingUpdateLockRequests.delete(message.requestId);
+      clearTimeout(pending.timeoutId);
+      if (message.acquired) extensionUpdateLockId = pending.lockId;
+      pending.resolve(message);
+      return;
+    }
+    if (message?.type === "UPDATE_LOCK_STATUS") {
+      remoteUpdateInProgress = Boolean(message.inProgress);
+      syncUpdateButtonDisabledState();
+      return;
+    }
     if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
     if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
   },
-  onDisconnect: () => rejectPendingDownloads("The background connection closed. Try saving the EPUB again."),
+  onDisconnect: () => {
+    rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
+    rejectPendingUpdateLockRequests("The background connection closed. Try updating again.");
+  },
 });
 
 function connectContextPort() {
@@ -131,9 +160,28 @@ const state = {
 let updateInProgress = false;
 
 function syncUpdateButtonDisabledState() {
-  const canStart = canStartBackgroundRun(state.running, updateInProgress);
+  const canStart = canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress);
   $("updateExtBtn").disabled = !canStart;
   $("startRunBtn").disabled = !canStart;
+}
+
+function requestExtensionUpdateLock() {
+  const requestId = ++updateLockRequestId;
+  const lockId = `${Date.now()}-${Math.random().toString(36).slice(2)}-${requestId}`;
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      pendingUpdateLockRequests.delete(requestId);
+      reject(new Error("Timed out while reserving the extension for updating."));
+    }, 10000);
+    pendingUpdateLockRequests.set(requestId, { resolve, reject, timeoutId, lockId });
+    postContextMessage({ type: "UPDATE_LOCK_START", requestId, lockId }, { queueWhenDisconnected: true });
+  });
+}
+
+function releaseExtensionUpdateLock() {
+  if (!extensionUpdateLockId) return;
+  postContextMessage({ type: "UPDATE_LOCK_END", lockId: extensionUpdateLockId });
+  extensionUpdateLockId = null;
 }
 
 function applyRemoteRunStatus(status) {
@@ -1127,11 +1175,17 @@ async function handleRepackCached() {
 $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonScribble: false }));
 
 $("updateExtBtn").addEventListener("click", async (event) => {
-  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
+  if (!canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress)) return;
   const btn = $("updateExtBtn");
   updateInProgress = true;
   syncUpdateButtonDisabledState();
+  let installationScheduled = false;
   try {
+    const lock = await requestExtensionUpdateLock();
+    if (!lock.acquired) {
+      showBanner(lock.message || "The extension cannot be updated while another operation is active.", "info");
+      return;
+    }
     showBanner("Checking Rayrn/scribble-epub for updates…", "info");
     const info = await checkLatestRelease();
     if (!info.latestVersion) {
@@ -1151,13 +1205,17 @@ $("updateExtBtn").addEventListener("click", async (event) => {
       forcePickFolder: event.shiftKey,
       onStatus: (msg) => showBanner(msg, "info"),
     });
+    installationScheduled = true;
   } catch (err) {
     if (err?.name !== "AbortError") {
       showBanner(`Update failed: ${err.message}`, "error");
     }
   } finally {
-    updateInProgress = false;
-    syncUpdateButtonDisabledState();
+    if (!installationScheduled) {
+      releaseExtensionUpdateLock();
+      updateInProgress = false;
+      syncUpdateButtonDisabledState();
+    }
   }
 });
 
