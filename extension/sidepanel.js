@@ -529,13 +529,13 @@ function renderVolumesList() {
     btn.type = "button";
     btn.className = "btn btn-secondary btn-sm";
     btn.textContent = "Save again";
-    btn.onclick = () => {
+    btn.addEventListener("click", () => {
       chrome.downloads.download({
         url: item.blobUrl,
         filename: item.filename,
         saveAs: true,
       });
-    };
+    });
 
     li.append(span, btn);
     list.appendChild(li);
