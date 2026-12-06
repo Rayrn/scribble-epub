@@ -31,6 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
 
@@ -59,6 +60,11 @@ jobs:
 
           The release workflow stamps the manifest's major and minor version with its run number. The latest release workflow run is #$LAST_RELEASE_RUN, so the next run is expected to be #$NEXT_RELEASE_RUN. Another release run before this PR is merged will change the preview.
           EOF
+
+          if [[ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]]; then
+            echo "Skipping preview comment for fork PR; its GITHUB_TOKEN is read-only."
+            exit 0
+          fi
 
           COMMENT_ID="$(gh api \
             "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \

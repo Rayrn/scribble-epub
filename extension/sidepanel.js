@@ -1144,6 +1144,7 @@ $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonS
 
 $("updateExtBtn").addEventListener("click", async (event) => {
   if (state.running) return;
+  const btn = $("updateExtBtn");
   updateInProgress = true;
   syncUpdateButtonDisabledState();
   try {
