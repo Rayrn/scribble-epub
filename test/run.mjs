@@ -48,7 +48,10 @@ if (testFiles.length === 0) {
 }
 
 const nodeArgs = [];
-nodeArgs.push("--test-timeout=100");
+// The CLI timeout applies to each test file's worker process. Keep runaway
+// tests bounded while allowing the strict, multi-volume EPUB validation test
+// to finish its Python XML check (normally just over 100 ms on CI).
+nodeArgs.push("--test-timeout=200");
 if (coverage) {
   nodeArgs.push(
     "--experimental-test-coverage",

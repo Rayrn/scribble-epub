@@ -92,3 +92,49 @@ test("reconnect delay backs off and caps at five seconds", () => {
 
   assert.deepEqual(timers.timers.map(({ delay }) => delay), [250, 500, 1000, 2000, 4000, 5000, 5000]);
 });
+
+test("a failed send queues once, disconnects, and clears a pending reconnect when connected manually", () => {
+  const timers = fakeTimers();
+  const firstPort = port();
+  const recoveredPort = port();
+  firstPort.postMessage = () => { throw new Error("Port disconnected"); };
+  let attempts = 0;
+  const connection = createReconnectingPort({
+    connectPort: () => (++attempts === 1 ? firstPort : recoveredPort),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  assert.equal(connection.connect(), true);
+  assert.equal(connection.post({ type: "RETRY_ME" }, { queueWhenDisconnected: true }), false);
+  assert.equal(connection.ready, false);
+  assert.equal(connection.queuedCount, 1);
+  assert.equal(connection.connect(), true);
+  assert.equal(timers.timers[0].cancelled, true);
+  assert.deepEqual(recoveredPort.messages, [{ type: "RETRY_ME" }]);
+});
+
+test("a queued send that fails during reconnect stays queued for the next port", () => {
+  const timers = fakeTimers();
+  const firstPort = port();
+  const secondPort = port();
+  const thirdPort = port();
+  firstPort.postMessage = () => { throw new Error("Initial send failed"); };
+  secondPort.postMessage = () => { throw new Error("Queued send failed"); };
+  let attempts = 0;
+  const connection = createReconnectingPort({
+    connectPort: () => [firstPort, secondPort, thirdPort][attempts++],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  connection.connect();
+  assert.equal(connection.post({ type: "RETRY_ME" }, { queueWhenDisconnected: true }), false);
+  timers.run(timers.timers[0]);
+  assert.equal(connection.ready, false);
+  assert.equal(connection.queuedCount, 1);
+  timers.run(timers.timers[1]);
+  assert.equal(connection.ready, true);
+  assert.equal(connection.queuedCount, 0);
+  assert.deepEqual(thirdPort.messages, [{ type: "RETRY_ME" }]);
+});

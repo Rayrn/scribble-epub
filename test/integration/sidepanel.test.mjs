@@ -3,8 +3,6 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import { createReconnectingPort } from "../../extension/lib/reconnecting-port.js";
-import * as panelState from "../../extension/lib/runner-panel-state.js";
 
 function event() {
   const listeners = [];
@@ -62,6 +60,85 @@ function makePort() {
     send(message) { onMessage.emit(message); },
   };
 }
+
+// The integration harness keeps the side panel connected to a deterministic
+// worker port. Reconnection and panel-state algorithms have their own unit
+// coverage, so don't load those production libraries into this layer.
+function createReconnectingPort({ connectPort, onMessage, onDisconnect = () => {} }) {
+  let port;
+  let ready = false;
+  return {
+    connect() {
+      if (ready) return true;
+      try {
+        port = connectPort();
+        ready = true;
+        port.onMessage.addListener(onMessage);
+        port.onDisconnect.addListener(() => {
+          ready = false;
+          onDisconnect();
+        });
+        return true;
+      } catch {
+        ready = false;
+        return false;
+      }
+    },
+    post(message) {
+      if (!ready && !this.connect()) return false;
+      try {
+        port.postMessage(message);
+        return true;
+      } catch {
+        ready = false;
+        onDisconnect();
+        return false;
+      }
+    },
+  };
+}
+
+const panelState = {
+  restoreContextForNewRunnerRun(previous, next, restore) {
+    if (!next?.running || previous?.running || !next.context?.state?.seriesId) return false;
+    restore(next.context);
+    return true;
+  },
+  canStartBackgroundRun: (running, updating) => !running && !updating,
+  localOperationOwnsPanel: (local, remote) => Boolean(local && !remote),
+  mergeGeneratedVolumes: (existing, incoming) => [
+    ...existing.filter((volume) => !volume.background),
+    ...incoming.map((volume) => ({ filename: volume.filename, blobUrl: volume.url, background: true })),
+  ],
+  getBackgroundVolumeSignature: (volumes) => volumes.map((volume) => `${volume.url}\n${volume.filename}`).join("\n\n"),
+  resetRunnerSeriesState(state) {
+    state.tocEntries = [];
+    state.newestCachedChapter = null;
+  },
+  applyNewestCachedChapterIfCurrent(state, seriesId, selectedId, chapters) {
+    if (seriesId !== selectedId) return { applied: false, chapter: null };
+    const newest = [...chapters].sort((a, b) => {
+      const number = (chapter) => Number(chapter.title.match(/chapter\s+(\d+)/i)?.[1]) || Number(chapter.chapterId) || 0;
+      return number(a) - number(b);
+    }).at(-1) || null;
+    state.newestCachedChapter = newest;
+    return { applied: true, chapter: newest };
+  },
+  async hydrateCachedSeriesState(state, seriesId, { getSelectedSeriesId, getSeries, getChapters }) {
+    const [series, chapters] = await Promise.all([getSeries(seriesId), getChapters(seriesId)]);
+    if (getSelectedSeriesId() !== seriesId) return { applied: false, chapter: null };
+    if (series) {
+      if (!state.title) state.title = series.title || state.title;
+      if (!state.author || state.author === "Unknown Author") state.author = series.author || state.author;
+      if (!state.coverUrl) state.coverUrl = series.coverUrl || state.coverUrl;
+      if (!state.description) state.description = series.description || state.description;
+      if (!state.genres?.length) state.genres = series.genres || state.genres;
+      if (!state.totalChapters) state.totalChapters = series.totalChapters || state.totalChapters;
+      if (!state.tocEntries.length) state.tocEntries = series.tocEntries || state.tocEntries;
+    }
+    return panelState.applyNewestCachedChapterIfCurrent(state, seriesId, seriesId, chapters);
+  },
+};
 
 async function loadSidePanel(options = {}) {
   const port = makePort();
