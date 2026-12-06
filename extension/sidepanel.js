@@ -1,0 +1,976 @@
+import { ChapterCache } from "./lib/cache.js";
+import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "./lib/epub.js";
+import {
+  ChallengeBlockedError,
+  DEFAULT_DELAY_MS,
+  ScribbleFetcher,
+  classifyScribbleUrl,
+  extractChapterNumberFromTitle,
+  normalizeTocOldestFirst,
+  parseChapterDocument,
+  parseSeriesDocument,
+} from "./lib/scribblehub.js";
+
+// Keep lifecycle port open so background worker cleans up DNR rules when Side Panel closes.
+const lifecyclePort = chrome.runtime.connect({ name: "sidepanel-lifecycle" });
+void lifecyclePort;
+
+const cache = new ChapterCache();
+const fetcher = new ScribbleFetcher({
+  delayMs: DEFAULT_DELAY_MS,
+  onWaitTick: (ms) => {
+    const el = document.getElementById("waitCountdownText");
+    if (!el) return;
+    if (ms > 0) {
+      el.hidden = false;
+      el.textContent = `Polite wait ${(ms / 1000).toFixed(1)}s`;
+    } else {
+      el.hidden = true;
+    }
+  },
+});
+
+const state = {
+  activeTabId: null,
+  activeTabUrl: null,
+  activeTabHtml: null,
+  mode: null, // "series" | "chapter"
+  seriesId: "",
+  seriesUrl: "",
+  title: "",
+  author: "",
+  coverUrl: null,
+  description: "",
+  genres: [],
+  totalChapters: null,
+  firstChapterUrl: null,
+  continueChapterUrl: null,
+  continueChapterLabel: null,
+  tocEntries: [], // Sorted Oldest -> Newest when loaded
+  startUrl: null,
+  startLabel: "",
+  grabAllRemaining: false,
+  running: false,
+  abortController: null,
+  generatedBlobs: [], // [{ filename, url }]
+};
+
+const $ = (id) => document.getElementById(id);
+
+const PREF_DEFAULTS = {
+  chunkSize: 100,
+  totalToGrab: 100,
+  delaySeconds: 7.5,
+  removeAuthorNotes: true,
+  cleanDividers: true,
+  flattenTables: true,
+  includeCover: true,
+};
+
+async function loadPrefs() {
+  try {
+    const saved = await chrome.storage.local.get(PREF_DEFAULTS);
+    $("chunkSizeInput").value = saved.chunkSize;
+    $("totalToGrabInput").value = saved.totalToGrab;
+    $("delaySecondsInput").value = saved.delaySeconds;
+    $("optRemoveAuthorNotes").checked = saved.removeAuthorNotes;
+    $("optCleanDividers").checked = saved.cleanDividers;
+    $("optFlattenTables").checked = saved.flattenTables;
+    $("optIncludeCover").checked = saved.includeCover;
+    fetcher.setDelayMs(Number(saved.delaySeconds) * 1000);
+  } catch {
+    // Use HTML defaults
+  }
+}
+
+async function savePrefs() {
+  const prefs = {
+    chunkSize: Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100),
+    totalToGrab: Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100),
+    delaySeconds: Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5),
+    removeAuthorNotes: $("optRemoveAuthorNotes").checked,
+    cleanDividers: $("optCleanDividers").checked,
+    flattenTables: $("optFlattenTables").checked,
+    includeCover: $("optIncludeCover").checked,
+  };
+  fetcher.setDelayMs(prefs.delaySeconds * 1000);
+  try {
+    await chrome.storage.local.set(prefs);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function getCleanerOptions() {
+  return {
+    removeAuthorNotes: $("optRemoveAuthorNotes").checked,
+    cleanDividersForTts: $("optCleanDividers").checked,
+    flattenTablesForTts: $("optFlattenTables").checked,
+    dedupeTitleHeading: true,
+    unwrapSpoilers: true,
+  };
+}
+
+function showBanner(message, kind = "info") {
+  const el = $("statusBanner");
+  if (!message) {
+    el.hidden = true;
+    el.textContent = "";
+    el.className = "status-banner";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = message;
+  el.className = `status-banner ${kind}`;
+}
+
+function updateVolumePreviewHint() {
+  const startNum = Math.max(1, parseInt($("startNumberInput").value, 10) || 1);
+  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const grabCount = state.grabAllRemaining
+    ? state.totalChapters
+      ? Math.max(1, state.totalChapters - startNum + 1)
+      : null
+    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+
+  if (grabCount == null) {
+    $("volumePreviewHint").textContent = `Will fetch all remaining chapters from Ch. ${startNum} onwards in ${chunkSize}-chapter EPUBs`;
+    return;
+  }
+
+  const volCount = Math.ceil(grabCount / chunkSize);
+  const endNum = startNum + grabCount - 1;
+  $("volumePreviewHint").textContent = `Will output ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, up to ${chunkSize} per book)`;
+}
+
+async function refreshCacheBadges() {
+  if (!state.seriesId) {
+    $("cachedCountBadge").hidden = true;
+    $("cacheCard").hidden = true;
+    return;
+  }
+  const count = await cache.countChaptersForSeries(state.seriesId);
+  if (count > 0) {
+    $("cachedCountBadge").hidden = false;
+    $("cachedCountBadge").textContent = `${count} cached`;
+    $("cacheCard").hidden = false;
+    $("cacheSummaryLabel").textContent = `${count} chapter${count === 1 ? "" : "s"} stored`;
+  } else {
+    $("cachedCountBadge").hidden = true;
+    $("cacheCard").hidden = true;
+  }
+}
+
+function setStartPoint({ url, label, startNumber = null }) {
+  state.startUrl = url;
+  state.startLabel = label || url || "—";
+  $("startChapterLabel").textContent = state.startLabel;
+  if (startNumber != null && Number.isFinite(startNumber) && startNumber >= 1) {
+    $("startNumberInput").value = Math.floor(startNumber);
+  } else {
+    const inferred = extractChapterNumberFromTitle(label);
+    if (inferred != null && inferred >= 1) {
+      $("startNumberInput").value = Math.floor(inferred);
+    }
+  }
+  updateVolumePreviewHint();
+}
+
+function renderStoryState() {
+  const hasStory = Boolean(state.seriesId || state.startUrl);
+  $("emptyStateCard").hidden = hasStory;
+  $("storyCard").hidden = !hasStory;
+  $("rangeCard").hidden = !hasStory;
+  $("optionsCard").hidden = !hasStory;
+  $("actionCard").hidden = !hasStory;
+  if (!hasStory) return;
+
+  $("pageModeBadge").textContent = state.mode === "chapter" ? "Chapter Tab" : "Series Page";
+  if (state.totalChapters) {
+    $("totalChaptersBadge").hidden = false;
+    $("totalChaptersBadge").textContent = `${state.totalChapters} ch`;
+  } else {
+    $("totalChaptersBadge").hidden = true;
+  }
+
+  $("storyTitleText").textContent = state.title || "Untitled Series";
+  $("storyAuthorText").textContent = state.author || "Unknown Author";
+  $("titleInput").value = state.title || "";
+  $("authorInput").value = state.author || "";
+
+  if (state.coverUrl) {
+    $("coverPreview").src = state.coverUrl;
+    $("coverPreview").hidden = false;
+    $("coverFallback").hidden = true;
+  } else {
+    $("coverPreview").hidden = true;
+    $("coverFallback").hidden = false;
+  }
+
+  $("seriesStartBox").hidden = state.mode !== "series";
+  if (state.mode === "series") {
+    $("useFirstChBtn").disabled = !state.firstChapterUrl && state.tocEntries.length === 0;
+    if (state.continueChapterUrl) {
+      $("useContinueChBtn").hidden = false;
+      $("useContinueChBtn").textContent = state.continueChapterLabel || "Continue Reading";
+    } else {
+      $("useContinueChBtn").hidden = true;
+    }
+  }
+
+  updateVolumePreviewHint();
+  refreshCacheBadges();
+}
+
+function renderTocDropdown(filterText = "") {
+  const select = $("tocStartSelect");
+  select.innerHTML = "";
+  const needle = filterText.trim().toLowerCase();
+
+  const filtered = state.tocEntries.filter((entry) => {
+    if (!needle) return true;
+    return (
+      entry.title.toLowerCase().includes(needle) ||
+      String(entry.index).includes(needle)
+    );
+  });
+
+  for (const entry of filtered) {
+    const opt = document.createElement("option");
+    opt.value = String(entry.index - 1);
+    opt.textContent = `#${entry.index} — ${entry.title}`;
+    if (entry.url === state.startUrl) {
+      opt.selected = true;
+    }
+    select.appendChild(opt);
+  }
+
+  if (filtered.length > 0 && !filtered.some((e) => e.url === state.startUrl)) {
+    const firstMatch = filtered[0];
+    select.value = String(firstMatch.index - 1);
+    setStartPoint({
+      url: firstMatch.url,
+      label: `#${firstMatch.index} — ${firstMatch.title}`,
+      startNumber: firstMatch.index,
+    });
+  }
+}
+
+async function hydrateFromCachedSeries(seriesId) {
+  const cachedSeries = await cache.getSeries(seriesId);
+  if (!cachedSeries) return;
+  if (!state.title && cachedSeries.title) state.title = cachedSeries.title;
+  if ((!state.author || state.author === "Unknown Author") && cachedSeries.author) {
+    state.author = cachedSeries.author;
+  }
+  if (!state.coverUrl && cachedSeries.coverUrl) state.coverUrl = cachedSeries.coverUrl;
+  if (!state.description && cachedSeries.description) state.description = cachedSeries.description;
+  if ((!state.genres || state.genres.length === 0) && cachedSeries.genres) {
+    state.genres = cachedSeries.genres;
+  }
+  if (!state.totalChapters && cachedSeries.totalChapters) {
+    state.totalChapters = cachedSeries.totalChapters;
+  }
+  if (state.tocEntries.length === 0 && cachedSeries.tocEntries?.length > 0) {
+    state.tocEntries = cachedSeries.tocEntries;
+  }
+}
+
+async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
+  const info = classifyScribbleUrl(url);
+  if (info.kind === "other") {
+    showBanner("Open a Scribble Hub series or chapter page first.", "error");
+    return;
+  }
+
+  showBanner("");
+  state.activeTabId = tabId;
+  state.activeTabUrl = info.canonicalUrl;
+  state.activeTabHtml = rawHtml;
+  state.tocEntries = [];
+  $("tocPickerWrap").hidden = true;
+
+  if (info.kind === "series") {
+    const parsed = parseSeriesDocument(doc, info.canonicalUrl);
+    state.mode = "series";
+    state.seriesId = parsed.seriesId;
+    state.seriesUrl = parsed.seriesUrl;
+    state.title = parsed.title;
+    state.author = parsed.author;
+    state.coverUrl = parsed.coverUrl;
+    state.description = parsed.description;
+    state.genres = parsed.genres;
+    state.totalChapters = parsed.totalChapters;
+    state.firstChapterUrl = parsed.firstChapterUrl;
+    state.continueChapterUrl = parsed.continueChapterUrl;
+    state.continueChapterLabel = parsed.continueChapterLabel;
+
+    await hydrateFromCachedSeries(state.seriesId);
+    await cache.saveSeries({
+      seriesId: state.seriesId,
+      seriesUrl: state.seriesUrl,
+      title: state.title,
+      author: state.author,
+      coverUrl: state.coverUrl,
+      description: state.description,
+      genres: state.genres,
+      totalChapters: state.totalChapters,
+    });
+
+    if (state.tocEntries.length > 0) {
+      $("tocPickerWrap").hidden = false;
+      renderTocDropdown();
+    }
+
+    if (state.firstChapterUrl) {
+      $("useFirstChBtn").classList.add("active");
+      $("useContinueChBtn").classList.remove("active");
+      setStartPoint({
+        url: state.firstChapterUrl,
+        label: "Chapter 1 (First Chapter)",
+        startNumber: 1,
+      });
+    } else if (parsed.pageTocEntries.length > 0) {
+      const normalized = normalizeTocOldestFirst(parsed.pageTocEntries, null);
+      setStartPoint({
+        url: normalized[0].url,
+        label: normalized[0].title,
+        startNumber: 1,
+      });
+    }
+  } else if (info.kind === "chapter") {
+    const parsedCh = parseChapterDocument(doc, info.canonicalUrl);
+    state.mode = "chapter";
+    state.seriesId = parsedCh.seriesId;
+    state.seriesUrl = parsedCh.seriesUrl || info.inferredSeriesUrl || "";
+    state.title = parsedCh.seriesTitle || "";
+    state.author = parsedCh.author || "Unknown Author";
+    state.coverUrl = null;
+    state.description = "";
+    state.genres = [];
+    state.totalChapters = null;
+
+    // Immediately cache the already-open chapter for free (zero network cost)!
+    if (parsedCh.rawContentHtml) {
+      await cache.saveChapter(parsedCh);
+    }
+
+    await hydrateFromCachedSeries(state.seriesId);
+
+    const chNum = extractChapterNumberFromTitle(parsedCh.title) || 1;
+    setStartPoint({
+      url: parsedCh.url,
+      label: parsedCh.title,
+      startNumber: chNum,
+    });
+  }
+
+  renderStoryState();
+}
+
+async function detectActiveTab({ silentIfNonScribble = false } = {}) {
+  if (state.running) return;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab?.id || !tab.url) {
+      if (!silentIfNonScribble) {
+        showBanner("No active browser tab found.", "error");
+      }
+      return;
+    }
+
+    const info = classifyScribbleUrl(tab.url);
+    if (info.kind === "other") {
+      if (!silentIfNonScribble) {
+        $("emptyStateCard").hidden = false;
+        showBanner("Active tab isn't on scribblehub.com — open a story or paste a URL.", "error");
+      }
+      return;
+    }
+
+    const [inj] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => ({
+        href: window.location.href,
+        html: document.documentElement.outerHTML,
+      }),
+    });
+
+    if (!inj?.result?.html) {
+      throw new Error("Could not read active tab HTML.");
+    }
+
+    const doc = new DOMParser().parseFromString(inj.result.html, "text/html");
+    await applyParsedDocument(doc, inj.result.href, inj.result.html, tab.id);
+  } catch (err) {
+    if (!silentIfNonScribble) {
+      showBanner(`Could not inspect tab: ${err.message}`, "error");
+    }
+  }
+}
+
+async function triggerBrowserDownload(epubBytes, filename) {
+  const blob = new Blob([epubBytes], { type: "application/epub+zip" });
+  const blobUrl = URL.createObjectURL(blob);
+  const safeName = sanitizeFilename(filename.replace(/\.epub$/i, "")) + ".epub";
+
+  state.generatedBlobs.push({ filename: safeName, blobUrl });
+  renderVolumesList();
+
+  await chrome.downloads.download({
+    url: blobUrl,
+    filename: safeName,
+    saveAs: false,
+  });
+}
+
+function renderVolumesList() {
+  const wrap = $("volumesListWrap");
+  const list = $("volumesList");
+  if (state.generatedBlobs.length === 0) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  list.innerHTML = "";
+  for (const item of state.generatedBlobs) {
+    const li = document.createElement("li");
+    li.className = "volume-row";
+
+    const span = document.createElement("span");
+    span.className = "volume-name";
+    span.textContent = item.filename;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-secondary btn-sm";
+    btn.textContent = "Save again";
+    btn.onclick = () => {
+      chrome.downloads.download({
+        url: item.blobUrl,
+        filename: item.filename,
+        saveAs: true,
+      });
+    };
+
+    li.append(span, btn);
+    list.appendChild(li);
+  }
+}
+
+async function maybeFetchSeriesMetadata(signal) {
+  if (
+    state.seriesUrl &&
+    (!state.title || state.author === "Unknown Author" || ($("optIncludeCover").checked && !state.coverUrl))
+  ) {
+    try {
+      const seriesDoc = await fetcher.fetchDocument(state.seriesUrl, {
+        referer: state.startUrl || "https://www.scribblehub.com/",
+        signal,
+      });
+      const meta = parseSeriesDocument(seriesDoc, state.seriesUrl);
+      if (!state.title && meta.title) state.title = meta.title;
+      if ((!state.author || state.author === "Unknown Author") && meta.author) {
+        state.author = meta.author;
+      }
+      if (!state.coverUrl && meta.coverUrl) state.coverUrl = meta.coverUrl;
+      if (!state.description && meta.description) state.description = meta.description;
+      if (state.genres.length === 0 && meta.genres.length > 0) state.genres = meta.genres;
+      if (!state.totalChapters && meta.totalChapters) state.totalChapters = meta.totalChapters;
+
+      await cache.saveSeries({
+        seriesId: state.seriesId,
+        seriesUrl: state.seriesUrl,
+        title: state.title,
+        author: state.author,
+        coverUrl: state.coverUrl,
+        description: state.description,
+        genres: state.genres,
+        totalChapters: state.totalChapters,
+      });
+      renderStoryState();
+    } catch {
+      // Non-fatal; chapter fetch can still proceed with user/inferred title.
+    }
+  }
+}
+
+async function maybeFetchCoverBytes(signal) {
+  if (!$("optIncludeCover").checked || !state.coverUrl) return null;
+  try {
+    return await fetcher.fetchBinary(state.coverUrl, {
+      referer: state.seriesUrl || "https://www.scribblehub.com/",
+      signal,
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function emitVolume(volumeDescriptor, coverAsset) {
+  const epubBytes = await buildEpubBytes({
+    title: volumeDescriptor.bookTitle,
+    seriesTitle: $("titleInput").value.trim() || state.title || "Untitled Series",
+    volumeIndex: volumeDescriptor.volumeIndex,
+    author: $("authorInput").value.trim() || state.author || "Unknown Author",
+    description: state.description,
+    genres: state.genres,
+    language: "en",
+    cover: coverAsset,
+    chapters: volumeDescriptor.chapters,
+    cleanerOptions: getCleanerOptions(),
+  });
+  await triggerBrowserDownload(epubBytes, volumeDescriptor.filename);
+}
+
+async function runFetchAndBundle() {
+  if (state.running) return;
+  if (!state.startUrl) {
+    showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
+    return;
+  }
+
+  await savePrefs();
+  state.title = $("titleInput").value.trim() || state.title || "Untitled Series";
+  state.author = $("authorInput").value.trim() || state.author || "Unknown Author";
+
+  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const startNumber = Math.max(1, parseInt($("startNumberInput").value, 10) || 1);
+  const maxChapters = state.grabAllRemaining
+    ? 5000
+    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+
+  const ac = new AbortController();
+  state.running = true;
+  state.abortController = ac;
+  $("startRunBtn").disabled = true;
+  $("stopRunBtn").hidden = false;
+  $("progressPanel").hidden = false;
+  showBanner("");
+
+  const collected = [];
+  let flushedCount = 0;
+  let coverAsset = null;
+
+  const setProgress = (done, totalLabel, detail) => {
+    $("progressCountText").textContent = `${done} / ${totalLabel}`;
+    const denom = typeof totalLabel === "number" && totalLabel > 0 ? totalLabel : Math.max(done, 1);
+    const pct = Math.min(100, Math.round((done / denom) * 100));
+    $("progressBarFill").style.width = `${pct}%`;
+    $("progressDetailText").textContent = detail;
+  };
+
+  try {
+    setProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
+    await maybeFetchSeriesMetadata(ac.signal);
+    coverAsset = await maybeFetchCoverBytes(ac.signal);
+
+    // Determine whether we can slice directly from loaded TOC or walk sequentially via Next links.
+    const tocStartIdx = state.tocEntries.findIndex((e) => e.url === state.startUrl);
+    const plannedTocSlice =
+      tocStartIdx >= 0
+        ? state.tocEntries.slice(tocStartIdx, tocStartIdx + maxChapters)
+        : null;
+
+    const targetTotalLabel = plannedTocSlice
+      ? plannedTocSlice.length
+      : state.grabAllRemaining
+      ? "All"
+      : maxChapters;
+
+    let currentUrl = state.startUrl;
+    let refererUrl = state.seriesUrl || "https://www.scribblehub.com/";
+
+    for (let step = 0; step < maxChapters && currentUrl; step++) {
+      if (ac.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      const targetUrl = plannedTocSlice ? plannedTocSlice[step]?.url : currentUrl;
+      if (!targetUrl) break;
+
+      let chapterRecord = await cache.getChapterByUrl(targetUrl);
+      const needsNextUrlRefresh =
+        !plannedTocSlice &&
+        chapterRecord &&
+        !chapterRecord.nextUrl &&
+        step + 1 < maxChapters;
+
+      let fromCache = false;
+      if (chapterRecord?.rawContentHtml && !needsNextUrlRefresh) {
+        fromCache = true;
+      } else {
+        setProgress(
+          collected.length,
+          targetTotalLabel,
+          `Fetching chapter ${startNumber + step}…`
+        );
+        const doc = await fetcher.fetchDocument(targetUrl, {
+          referer: refererUrl,
+          signal: ac.signal,
+        });
+        const parsed = parseChapterDocument(doc, targetUrl);
+        if (!parsed.seriesId && state.seriesId) parsed.seriesId = state.seriesId;
+        if (!state.seriesId && parsed.seriesId) state.seriesId = parsed.seriesId;
+        if (!state.title && parsed.seriesTitle) {
+          state.title = parsed.seriesTitle;
+          $("titleInput").value = state.title;
+          $("storyTitleText").textContent = state.title;
+        }
+        chapterRecord = await cache.saveChapter(parsed);
+      }
+
+      refererUrl = targetUrl;
+      collected.push(chapterRecord);
+
+      setProgress(
+        collected.length,
+        targetTotalLabel,
+        `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapterRecord.title}`
+      );
+      await refreshCacheBadges();
+
+      // Emit completed N-chapter volume immediately so the user can import Vol 1 right away!
+      const unflushed = collected.length - flushedCount;
+      if (unflushed >= chunkSize) {
+        const [vol] = chunkChaptersIntoVolumes(
+          collected.slice(flushedCount, flushedCount + chunkSize),
+          {
+            chunkSize,
+            startNumber: startNumber + flushedCount,
+            seriesTitle: $("titleInput").value.trim() || state.title || "Series",
+          }
+        );
+        vol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+        setProgress(collected.length, targetTotalLabel, `Packing ${vol.filename}…`);
+        await emitVolume(vol, coverAsset);
+        flushedCount += chunkSize;
+      }
+
+      if (plannedTocSlice) {
+        currentUrl = plannedTocSlice[step + 1]?.url || null;
+      } else {
+        currentUrl = chapterRecord.nextUrl || null;
+      }
+    }
+
+    // Flush any remaining chapters (< chunkSize) into the final volume
+    if (collected.length > flushedCount) {
+      const [vol] = chunkChaptersIntoVolumes(collected.slice(flushedCount), {
+        chunkSize,
+        startNumber: startNumber + flushedCount,
+        seriesTitle: $("titleInput").value.trim() || state.title || "Series",
+      });
+      vol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+      setProgress(collected.length, collected.length, `Packing ${vol.filename}…`);
+      await emitVolume(vol, coverAsset);
+      flushedCount = collected.length;
+    }
+
+    setProgress(collected.length, collected.length, `Finished ${collected.length} chapter(s).`);
+    showBanner(
+      `Done! Packed ${collected.length} chapter(s) oldest-to-newest into EPUB.`,
+      "success"
+    );
+  } catch (err) {
+    // If stopped or blocked mid-run with unflushed chapters, pack what we already gathered!
+    if (collected.length > flushedCount) {
+      try {
+        const [partialVol] = chunkChaptersIntoVolumes(collected.slice(flushedCount), {
+          chunkSize,
+          startNumber: startNumber + flushedCount,
+          seriesTitle: $("titleInput").value.trim() || state.title || "Series",
+        });
+        partialVol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+        await emitVolume(partialVol, coverAsset);
+        flushedCount = collected.length;
+      } catch {
+        // Ignore partial pack failure
+      }
+    }
+
+    if (err?.name === "AbortError") {
+      showBanner(
+        `Stopped cleanly. ${collected.length} chapter(s) cached${
+          collected.length > 0 ? " and exported" : ""
+        }.`,
+        "info"
+      );
+    } else if (err instanceof ChallengeBlockedError) {
+      showBanner(err.message, "error");
+    } else {
+      showBanner(`Error: ${err?.message || err}`, "error");
+    }
+  } finally {
+    await fetcher.clearNavigationHeaders();
+    $("waitCountdownText").hidden = true;
+    state.running = false;
+    state.abortController = null;
+    $("startRunBtn").disabled = false;
+    $("stopRunBtn").hidden = true;
+    await refreshCacheBadges();
+  }
+}
+
+async function handleLoadFullToc() {
+  if (state.running || !state.seriesUrl) return;
+  const ac = new AbortController();
+  state.running = true;
+  state.abortController = ac;
+  $("loadFullTocBtn").disabled = true;
+  $("stopRunBtn").hidden = false;
+  $("progressPanel").hidden = false;
+  showBanner("");
+
+  try {
+    const initialDoc =
+      state.activeTabUrl === state.seriesUrl && state.activeTabHtml
+        ? new DOMParser().parseFromString(state.activeTabHtml, "text/html")
+        : null;
+
+    const entries = await fetcher.fetchSeriesTocOldestFirst({
+      seriesMeta: state,
+      initialDoc,
+      tabId: state.activeTabId,
+      signal: ac.signal,
+      onProgress: ({ phase, loaded, total }) => {
+        const label = total || "?";
+        $("progressCountText").textContent = `${loaded} / ${label}`;
+        const pct = total ? Math.min(100, Math.round((loaded / total) * 100)) : 30;
+        $("progressBarFill").style.width = `${pct}%`;
+        $("progressDetailText").textContent =
+          phase === "ajax"
+            ? "Loading full chapter list…"
+            : `Loading TOC pages (${loaded} of ${label} chapters)…`;
+      },
+    });
+
+    state.tocEntries = entries;
+    state.totalChapters = entries.length || state.totalChapters;
+    await cache.saveSeries({
+      seriesId: state.seriesId,
+      tocEntries: entries,
+      totalChapters: state.totalChapters,
+    });
+
+    $("tocPickerWrap").hidden = false;
+    renderTocDropdown($("tocFilterInput").value);
+    if (entries.length > 0) {
+      setStartPoint({
+        url: entries[0].url,
+        label: `#1 — ${entries[0].title}`,
+        startNumber: 1,
+      });
+    }
+    renderStoryState();
+    showBanner(`Loaded ${entries.length} chapters sorted Oldest → Newest.`, "success");
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      showBanner("TOC loading stopped.", "info");
+    } else {
+      showBanner(`TOC load failed: ${err.message}`, "error");
+    }
+  } finally {
+    await fetcher.clearNavigationHeaders();
+    $("waitCountdownText").hidden = true;
+    state.running = false;
+    state.abortController = null;
+    $("loadFullTocBtn").disabled = false;
+    $("stopRunBtn").hidden = true;
+  }
+}
+
+async function handleRepackCached() {
+  if (!state.seriesId || state.running) return;
+  const cachedChapters = await cache.getChaptersForSeries(state.seriesId);
+  if (cachedChapters.length === 0) {
+    showBanner("No cached chapters found for this series yet.", "error");
+    return;
+  }
+
+  // Order cached chapters chronologically: prefer TOC order if loaded, else chain prevUrl->nextUrl, else chapterId ascending
+  let ordered = [];
+  if (state.tocEntries.length > 0) {
+    const byUrl = new Map(cachedChapters.map((c) => [c.url, c]));
+    ordered = state.tocEntries.map((e) => byUrl.get(e.url)).filter(Boolean);
+  }
+  if (ordered.length < cachedChapters.length) {
+    ordered = [...cachedChapters].sort(
+      (a, b) => (Number(a.chapterId) || 0) - (Number(b.chapterId) || 0)
+    );
+  }
+
+  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const firstNum = extractChapterNumberFromTitle(ordered[0]?.title) || 1;
+  const volumes = chunkChaptersIntoVolumes(ordered, {
+    chunkSize,
+    startNumber: firstNum,
+    seriesTitle: $("titleInput").value.trim() || state.title || "Series",
+  });
+
+  const coverAsset = await maybeFetchCoverBytes(null);
+  for (const vol of volumes) {
+    await emitVolume(vol, coverAsset);
+  }
+  showBanner(
+    `Re-packed ${ordered.length} cached chapter(s) into ${volumes.length} EPUB volume(s)!`,
+    "success"
+  );
+}
+
+// Wire Event Listeners
+$("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonScribble: false }));
+
+$("loadManualUrlBtn").addEventListener("click", async () => {
+  const url = $("manualUrlInput").value.trim();
+  const info = classifyScribbleUrl(url);
+  if (info.kind === "other") {
+    showBanner("Please enter a valid scribblehub.com series or chapter URL.", "error");
+    return;
+  }
+  try {
+    showBanner("Loading page…", "info");
+    const doc = await fetcher.fetchDocument(info.canonicalUrl, { skipRateLimit: true });
+    await applyParsedDocument(doc, info.canonicalUrl, null, null);
+  } catch (err) {
+    showBanner(`Failed to load URL: ${err.message}`, "error");
+  } finally {
+    await fetcher.clearNavigationHeaders();
+  }
+});
+
+$("useFirstChBtn").addEventListener("click", () => {
+  $("useFirstChBtn").classList.add("active");
+  $("useContinueChBtn").classList.remove("active");
+  const firstUrl = state.firstChapterUrl || state.tocEntries[0]?.url;
+  if (firstUrl) {
+    setStartPoint({ url: firstUrl, label: "Chapter 1 (First Chapter)", startNumber: 1 });
+  }
+});
+
+$("useContinueChBtn").addEventListener("click", () => {
+  if (!state.continueChapterUrl) return;
+  $("useContinueChBtn").classList.add("active");
+  $("useFirstChBtn").classList.remove("active");
+  setStartPoint({
+    url: state.continueChapterUrl,
+    label: state.continueChapterLabel || "Continue Reading",
+  });
+});
+
+$("loadFullTocBtn").addEventListener("click", handleLoadFullToc);
+
+$("tocFilterInput").addEventListener("input", (e) => {
+  renderTocDropdown(e.target.value);
+});
+
+$("tocStartSelect").addEventListener("change", (e) => {
+  const idx = parseInt(e.target.value, 10);
+  const entry = state.tocEntries[idx];
+  if (entry) {
+    setStartPoint({
+      url: entry.url,
+      label: `#${entry.index} — ${entry.title}`,
+      startNumber: entry.index,
+    });
+  }
+});
+
+$("toggleCustomUrlBtn").addEventListener("click", () => {
+  const wrap = $("customStartUrlWrap");
+  wrap.hidden = !wrap.hidden;
+});
+
+$("applyCustomStartBtn").addEventListener("click", () => {
+  const raw = $("customStartUrlInput").value.trim();
+  const info = classifyScribbleUrl(raw);
+  if (info.kind !== "chapter") {
+    showBanner("Paste a Scribble Hub chapter URL (/read/.../chapter/.../).", "error");
+    return;
+  }
+  showBanner("");
+  setStartPoint({
+    url: info.canonicalUrl,
+    label: `Custom chapter (${info.chapterId})`,
+  });
+  $("customStartUrlWrap").hidden = true;
+});
+
+for (const chip of document.querySelectorAll("[data-grab]")) {
+  chip.addEventListener("click", () => {
+    const val = chip.getAttribute("data-grab");
+    document.querySelectorAll("[data-grab]").forEach((c) => c.classList.remove("active"));
+    chip.classList.add("active");
+    if (val === "all") {
+      state.grabAllRemaining = true;
+      $("totalToGrabInput").disabled = true;
+    } else {
+      state.grabAllRemaining = false;
+      $("totalToGrabInput").disabled = false;
+      $("totalToGrabInput").value = val;
+    }
+    updateVolumePreviewHint();
+  });
+}
+
+for (const id of [
+  "startNumberInput",
+  "totalToGrabInput",
+  "chunkSizeInput",
+  "delaySecondsInput",
+  "optRemoveAuthorNotes",
+  "optCleanDividers",
+  "optFlattenTables",
+  "optIncludeCover",
+]) {
+  $(id).addEventListener("change", () => {
+    if (id === "totalToGrabInput") {
+      state.grabAllRemaining = false;
+      document.querySelectorAll("[data-grab]").forEach((c) => c.classList.remove("active"));
+    }
+    updateVolumePreviewHint();
+    savePrefs();
+  });
+}
+
+$("titleInput").addEventListener("input", () => {
+  state.title = $("titleInput").value.trim();
+  $("storyTitleText").textContent = state.title || "Untitled Series";
+  updateVolumePreviewHint();
+});
+
+$("authorInput").addEventListener("input", () => {
+  state.author = $("authorInput").value.trim();
+  $("storyAuthorText").textContent = state.author || "Unknown Author";
+});
+
+$("startRunBtn").addEventListener("click", runFetchAndBundle);
+
+$("stopRunBtn").addEventListener("click", () => {
+  state.abortController?.abort();
+});
+
+$("repackCachedBtn").addEventListener("click", handleRepackCached);
+
+$("clearCacheBtn").addEventListener("click", async () => {
+  if (!state.seriesId) return;
+  if (!confirm(`Clear locally cached chapters for "${state.title || "this series"}"?`)) return;
+  await cache.clearSeriesCache(state.seriesId);
+  await refreshCacheBadges();
+  showBanner("Cleared local chapter cache for this series.", "info");
+});
+
+// Auto-sync when user switches tabs or navigates on Scribble Hub while idle
+chrome.tabs.onActivated.addListener(() => {
+  detectActiveTab({ silentIfNonScribble: true });
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo.status === "complete" && tab.active && tab.url?.includes("scribblehub.com")) {
+    detectActiveTab({ silentIfNonScribble: true });
+  }
+});
+
+// Boot
+await loadPrefs();
+await detectActiveTab({ silentIfNonScribble: true });

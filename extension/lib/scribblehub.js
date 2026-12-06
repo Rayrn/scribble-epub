@@ -1,0 +1,644 @@
+/**
+ * Scribble Hub URL classification, DOM extraction, and polite network fetcher.
+ */
+
+export const DNR_RULE_ID = 7701;
+export const DEFAULT_DELAY_MS = 7500;
+
+export class ChallengeBlockedError extends Error {
+  constructor(message, url, status = 403) {
+    super(message);
+    this.name = "ChallengeBlockedError";
+    this.url = url;
+    this.status = status;
+  }
+}
+
+/**
+ * Classify a URL as a Scribble Hub series page, chapter page, or unsupported URL.
+ */
+export function classifyScribbleUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return { kind: "other", rawUrl: "" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { kind: "other", rawUrl };
+  }
+
+  if (!/^(?:www\.)?scribblehub\.com$/i.test(parsed.hostname)) {
+    return { kind: "other", rawUrl };
+  }
+
+  const seriesMatch = parsed.pathname.match(/^\/series\/(\d+)\/([^/?#]+)\/?/i);
+  if (seriesMatch) {
+    const [, seriesId, slug] = seriesMatch;
+    return {
+      kind: "series",
+      seriesId,
+      slug,
+      canonicalUrl: `https://www.scribblehub.com/series/${seriesId}/${slug}/`,
+    };
+  }
+
+  const chapterMatch = parsed.pathname.match(
+    /^\/read\/(\d+)(?:-([^/?#]+))?\/chapter\/(\d+)\/?/i
+  );
+  if (chapterMatch) {
+    const [, seriesId, slug = "", chapterId] = chapterMatch;
+    const seriesPart = slug ? `${seriesId}-${slug}` : seriesId;
+    return {
+      kind: "chapter",
+      seriesId,
+      slug,
+      chapterId,
+      canonicalUrl: `https://www.scribblehub.com/read/${seriesPart}/chapter/${chapterId}/`,
+      inferredSeriesUrl: slug
+        ? `https://www.scribblehub.com/series/${seriesId}/${slug}/`
+        : null,
+    };
+  }
+
+  return { kind: "other", rawUrl };
+}
+
+/**
+ * Extract a numeric chapter number from a chapter title if present (e.g. "Chapter 510: Meet" -> 510).
+ */
+export function extractChapterNumberFromTitle(title) {
+  if (!title) return null;
+  const chMatch = title.match(/\b(?:chapter|ch\.?)\s*(\d+(?:\.\d+)?)\b/i);
+  if (chMatch) return Number(chMatch[1]);
+  const leadingMatch = title.trim().match(/^#?(\d+)(?:\s*[-:.)]|\s+)/);
+  if (leadingMatch) return Number(leadingMatch[1]);
+  return null;
+}
+
+/**
+ * Check whether an HTTP response or parsed HTML page is gated by a security challenge.
+ * Never attempt to bypass challenges; surface cleanly so the user can view in their tab.
+ */
+export function detectSecurityChallenge(doc, status = 200) {
+  if (status === 403 || status === 429 || status === 503) {
+    return true;
+  }
+  if (!doc) return false;
+  const hasStoryMarker = Boolean(
+    doc.querySelector(
+      "#chp_raw, div.fic_row, div.fic_title, ol.toc_ol, a.toc_a, div.chapter-title"
+    )
+  );
+  if (hasStoryMarker) return false;
+
+  const title = (doc.querySelector("title")?.textContent || "").trim().toLowerCase();
+  if (
+    title.includes("just a moment") ||
+    title.includes("attention required") ||
+    title.includes("security check") ||
+    title.includes("access denied")
+  ) {
+    return true;
+  }
+  return Boolean(
+    doc.querySelector(
+      "#challenge-running, #cf-challenge-running, form#challenge-form, #challenge-error-text"
+    )
+  );
+}
+
+/**
+ * Extract TOC chapter links from a Series page or AJAX fragment document.
+ */
+export function parseTocEntriesFromDoc(doc, baseUrl = "https://www.scribblehub.com/") {
+  const anchors = [...doc.querySelectorAll("a.toc_a")];
+  const entries = [];
+  for (const a of anchors) {
+    const rawHref = a.getAttribute("href");
+    if (!rawHref) continue;
+    let absUrl;
+    try {
+      absUrl = new URL(rawHref, baseUrl).href;
+    } catch {
+      continue;
+    }
+    const info = classifyScribbleUrl(absUrl);
+    if (info.kind !== "chapter") continue;
+
+    const li = a.closest("li");
+    const orderAttr = li?.getAttribute("order");
+    const order = orderAttr != null && orderAttr !== "" ? Number(orderAttr) : null;
+
+    entries.push({
+      url: info.canonicalUrl,
+      chapterId: info.chapterId,
+      seriesId: info.seriesId,
+      title: (a.textContent || "").replace(/\s+/g, " ").trim() || `Chapter ${info.chapterId}`,
+      order: Number.isFinite(order) ? order : null,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Deduplicate and normalize TOC entries so index 0 is ALWAYS the oldest chapter (Chapter 1)
+ * and the last index is the newest chapter.
+ */
+export function normalizeTocOldestFirst(entries, firstChapterUrl = null) {
+  const seen = new Set();
+  const deduped = [];
+  for (const item of entries) {
+    if (!item?.url || seen.has(item.url)) continue;
+    seen.add(item.url);
+    deduped.push({ ...item });
+  }
+
+  if (deduped.length <= 1) {
+    return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+  }
+
+  // 1. Scribble Hub <li class="toc_w" order="N"> carries explicit 1-based chronological order.
+  const allHaveOrder = deduped.every((e) => Number.isFinite(e.order));
+  if (allHaveOrder) {
+    const uniqueOrders = new Set(deduped.map((e) => e.order));
+    if (uniqueOrders.size === deduped.length) {
+      deduped.sort((a, b) => a.order - b.order);
+      return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+    }
+  }
+
+  // 2. If we know the canonical First Chapter URL and it sits at the end, reverse.
+  if (firstChapterUrl) {
+    const canonicalFirst = classifyScribbleUrl(firstChapterUrl).canonicalUrl || firstChapterUrl;
+    if (deduped[deduped.length - 1].url === canonicalFirst && deduped[0].url !== canonicalFirst) {
+      deduped.reverse();
+      return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+    }
+    if (deduped[0].url === canonicalFirst) {
+      return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+    }
+  }
+
+  // 3. Compare chapter numbers in titles near the start vs end, or fallback to chapterId (WordPress post ID).
+  const firstNum = extractChapterNumberFromTitle(deduped[0].title);
+  const lastNum = extractChapterNumberFromTitle(deduped[deduped.length - 1].title);
+  if (firstNum !== null && lastNum !== null && firstNum !== lastNum) {
+    if (firstNum > lastNum) {
+      deduped.reverse();
+    }
+    return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+  }
+
+  const firstId = Number(deduped[0].chapterId);
+  const lastId = Number(deduped[deduped.length - 1].chapterId);
+  if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId > lastId) {
+    deduped.reverse();
+  }
+
+  return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+}
+
+/**
+ * Parse metadata and visible links from a Scribble Hub Series page DOM.
+ */
+export function parseSeriesDocument(doc, pageUrl) {
+  const urlInfo = classifyScribbleUrl(pageUrl);
+  const postIdInput = doc.querySelector("#mypostid")?.getAttribute("value");
+  const seriesId = urlInfo.seriesId || postIdInput || "";
+
+  let title = doc.querySelector("div.fic_title")?.textContent?.trim() || "";
+  if (!title) {
+    title = (doc.querySelector("title")?.textContent || "")
+      .replace(/\s*\|\s*Scribble Hub\s*$/i, "")
+      .trim();
+  }
+
+  const author = doc.querySelector("span.auth_name_fic")?.textContent?.trim() || "Unknown Author";
+
+  let coverUrl = null;
+  const coverImg = doc.querySelector("div.fic_image img");
+  if (coverImg?.getAttribute("src")) {
+    try {
+      coverUrl = new URL(coverImg.getAttribute("src"), pageUrl).href;
+    } catch {
+      coverUrl = null;
+    }
+  }
+
+  let description = "";
+  const descSource = doc.querySelector(".wi_fic_desc");
+  if (descSource) {
+    const clone = descSource.cloneNode(true);
+    clone.querySelectorAll(".dots, .morelink").forEach((el) => el.remove());
+    clone.querySelectorAll(".testhide").forEach((el) => el.replaceWith(...el.childNodes));
+    description = (clone.textContent || "").replace(/\s+\n/g, "\n").trim();
+  }
+
+  const genres = [...doc.querySelectorAll(".wi_fic_genre a.fic_genre")]
+    .map((el) => el.textContent.trim())
+    .filter(Boolean);
+
+  const cntText = doc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "";
+  const chpCounter = doc.querySelector("#chpcounter")?.getAttribute("value") || "";
+  const totalChapters =
+    parseInt(cntText, 10) || parseInt(chpCounter, 10) || null;
+
+  let firstChapterUrl = null;
+  let continueChapterUrl = null;
+  let continueChapterLabel = null;
+
+  for (const btn of doc.querySelectorAll("a.read_buttons[href*='/read/']")) {
+    const href = btn.getAttribute("href");
+    if (!href) continue;
+    const classified = classifyScribbleUrl(new URL(href, pageUrl).href);
+    if (classified.kind !== "chapter") continue;
+    const label = (btn.textContent || "").replace(/\s+/g, " ").trim();
+    if (/continue/i.test(label)) {
+      continueChapterUrl = classified.canonicalUrl;
+      continueChapterLabel = label;
+    } else if (!firstChapterUrl) {
+      firstChapterUrl = classified.canonicalUrl;
+    }
+  }
+
+  const pageTocEntries = parseTocEntriesFromDoc(doc, pageUrl);
+
+  return {
+    seriesId,
+    seriesUrl:
+      urlInfo.kind === "series"
+        ? urlInfo.canonicalUrl
+        : pageUrl,
+    title: title || "Untitled Series",
+    author,
+    coverUrl,
+    description,
+    genres,
+    totalChapters,
+    firstChapterUrl,
+    continueChapterUrl,
+    continueChapterLabel,
+    pageTocEntries,
+  };
+}
+
+/**
+ * Parse chapter content, title, series metadata, and Next/Previous links from a Chapter page DOM.
+ */
+export function parseChapterDocument(doc, pageUrl) {
+  const urlInfo = classifyScribbleUrl(pageUrl);
+
+  const chapterTitle =
+    doc.querySelector("div.chapter-title")?.textContent?.replace(/\s+/g, " ").trim() ||
+    doc.querySelector("h1")?.textContent?.replace(/\s+/g, " ").trim() ||
+    `Chapter ${urlInfo.chapterId || ""}`.trim();
+
+  const seriesAnchor =
+    doc.querySelector("div.chp_byauthor a[href*='/series/']") ||
+    doc.querySelector("a.chp-release[href*='/series/']") ||
+    doc.querySelector("a[href*='/series/']");
+
+  let seriesUrl = urlInfo.inferredSeriesUrl || null;
+  let seriesTitle = "";
+  if (seriesAnchor) {
+    seriesTitle = (seriesAnchor.textContent || "").replace(/\s+/g, " ").trim();
+    const rawSeriesHref = seriesAnchor.getAttribute("href");
+    if (rawSeriesHref) {
+      try {
+        const resolved = classifyScribbleUrl(new URL(rawSeriesHref, pageUrl).href);
+        if (resolved.kind === "series") {
+          seriesUrl = resolved.canonicalUrl;
+        }
+      } catch {
+        // keep inferredSeriesUrl
+      }
+    }
+  }
+
+  const authorAnchor =
+    doc.querySelector("div.chp_byauthor a[href*='/profile/']") ||
+    doc.querySelector("span.auth_name_fic");
+  const author = authorAnchor?.textContent?.replace(/\s+/g, " ").trim() || "";
+
+  const contentEl = doc.querySelector("div#chp_raw") || doc.querySelector("div.fic_row");
+  const rawContentHtml = contentEl ? contentEl.innerHTML : "";
+  const plainText = contentEl ? contentEl.textContent || "" : "";
+  const wordCount = plainText.trim() ? plainText.trim().split(/\s+/).length : 0;
+
+  const findNavChapterUrl = (selector, fallbackTextRegex) => {
+    const candidates = [...doc.querySelectorAll(selector)];
+    if (fallbackTextRegex) {
+      for (const a of doc.querySelectorAll(".prenext a, .nav_chp_fi a")) {
+        if (fallbackTextRegex.test((a.textContent || "").trim())) {
+          candidates.push(a);
+        }
+      }
+    }
+    for (const a of candidates) {
+      if (a.classList.contains("disabled") || a.getAttribute("aria-disabled") === "true") {
+        continue;
+      }
+      const rawHref = a.getAttribute("href");
+      if (!rawHref || rawHref === "#" || rawHref.startsWith("javascript:")) {
+        continue;
+      }
+      try {
+        const resolved = classifyScribbleUrl(new URL(rawHref, pageUrl).href);
+        if (resolved.kind === "chapter" && resolved.canonicalUrl !== urlInfo.canonicalUrl) {
+          return resolved.canonicalUrl;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  };
+
+  const nextUrl = findNavChapterUrl("a.btn-next, a[rel='next']", /^next$/i);
+  const prevUrl = findNavChapterUrl("a.btn-prev, a[rel='prev']", /^prev(?:ious)?$/i);
+
+  return {
+    seriesId: urlInfo.seriesId || classifyScribbleUrl(seriesUrl || "").seriesId || "",
+    chapterId: urlInfo.chapterId || "",
+    url: urlInfo.canonicalUrl || pageUrl,
+    title: chapterTitle,
+    seriesTitle,
+    seriesUrl,
+    author,
+    rawContentHtml,
+    wordCount,
+    nextUrl,
+    prevUrl,
+  };
+}
+
+/**
+ * Polite Chrome-extension fetcher that chains Referer + Sec-Fetch-* headers
+ * scoped strictly to this extension's initiator domain.
+ */
+export class ScribbleFetcher {
+  constructor({ delayMs = DEFAULT_DELAY_MS, onWaitTick = null } = {}) {
+    this.delayMs = Math.max(1500, Number(delayMs) || DEFAULT_DELAY_MS);
+    this.lastNetworkFetchAt = 0;
+    this.onWaitTick = onWaitTick;
+  }
+
+  setDelayMs(delayMs) {
+    this.delayMs = Math.max(1500, Number(delayMs) || DEFAULT_DELAY_MS);
+  }
+
+  async waitForPoliteSlot(signal) {
+    const jitter = Math.floor(Math.random() * 550);
+    const targetGap = this.delayMs + jitter;
+    const elapsed = Date.now() - this.lastNetworkFetchAt;
+    let remaining = targetGap - elapsed;
+    if (this.lastNetworkFetchAt === 0 || remaining <= 0) {
+      return;
+    }
+
+    while (remaining > 0) {
+      if (signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      this.onWaitTick?.(remaining);
+      const step = Math.min(250, remaining);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, step);
+        if (signal) {
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true }
+          );
+        }
+      });
+      remaining = targetGap - (Date.now() - this.lastNetworkFetchAt);
+    }
+    this.onWaitTick?.(0);
+  }
+
+  async setNavigationHeaders(refererUrl) {
+    if (!globalThis.chrome?.declarativeNetRequest) return;
+    const extHost = new URL(chrome.runtime.getURL("")).hostname;
+    const requestHeaders = [
+      { header: "sec-fetch-dest", operation: "set", value: "document" },
+      { header: "sec-fetch-mode", operation: "set", value: "navigate" },
+      { header: "sec-fetch-site", operation: "set", value: "same-origin" },
+    ];
+    if (refererUrl) {
+      requestHeaders.unshift({
+        header: "referer",
+        operation: "set",
+        value: refererUrl,
+      });
+    }
+
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [DNR_RULE_ID],
+      addRules: [
+        {
+          id: DNR_RULE_ID,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders,
+          },
+          condition: {
+            initiatorDomains: [extHost],
+            urlFilter: "*://*.scribblehub.com/*",
+          },
+        },
+      ],
+    });
+  }
+
+  async clearNavigationHeaders() {
+    if (!globalThis.chrome?.declarativeNetRequest) return;
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [DNR_RULE_ID],
+    });
+  }
+
+  async syncPartitionedCookies() {
+    if (!globalThis.chrome?.cookies) return;
+    try {
+      const partitioned = await chrome.cookies.getAll({
+        domain: "scribblehub.com",
+        partitionKey: {},
+      });
+      for (const c of partitioned) {
+        if (!c.partitionKey) continue;
+        const cleanDomain = c.domain.startsWith(".") ? c.domain.slice(1) : c.domain;
+        await chrome.cookies.set({
+          domain: c.domain,
+          url: `https://${cleanDomain}${c.path || "/"}`,
+          name: c.name,
+          value: c.value,
+          path: c.path,
+          secure: c.secure,
+          httpOnly: c.httpOnly,
+        });
+      }
+    } catch {
+      // Partitioned cookies API optional depending on Chrome flags/version.
+    }
+  }
+
+  async fetchDocument(url, { referer = null, signal = null, skipRateLimit = false } = {}) {
+    if (!skipRateLimit) {
+      await this.waitForPoliteSlot(signal);
+    }
+    await this.syncPartitionedCookies();
+    await this.setNavigationHeaders(referer || "https://www.scribblehub.com/");
+
+    this.lastNetworkFetchAt = Date.now();
+    const response = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      signal,
+    });
+
+    const html = await response.text();
+    const doc = new DOMParser().parseFromString(html, "text/html");
+
+    if (detectSecurityChallenge(doc, response.status)) {
+      throw new ChallengeBlockedError(
+        `Scribble Hub returned a security check (${response.status}). Open Scribble Hub in your browser tab to verify your session, then click Resume.`,
+        url,
+        response.status
+      );
+    }
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} fetching ${url}`);
+    }
+
+    return doc;
+  }
+
+  async fetchBinary(url, { referer = "https://www.scribblehub.com/", signal = null } = {}) {
+    await this.setNavigationHeaders(referer);
+    const response = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} fetching asset ${url}`);
+    }
+    const contentType = response.headers.get("content-type")?.split(";")[0]?.trim() || "image/jpeg";
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return { bytes, contentType };
+  }
+
+  /**
+   * Load full Series TOC sorted Oldest -> Newest.
+   * Tries fast same-origin WordPress TOC AJAX in the active Scribble Hub tab first,
+   * and falls back cleanly to chained ?toc= pagination if needed.
+   */
+  async fetchSeriesTocOldestFirst({
+    seriesMeta,
+    initialDoc = null,
+    tabId = null,
+    signal = null,
+    onProgress = null,
+  }) {
+    const baseUrl = seriesMeta.seriesUrl;
+    const expectedTotal = seriesMeta.totalChapters || 0;
+
+    // Fast path: ask the already-open Scribble Hub tab to query WordPress's TOC AJAX endpoint once.
+    if (tabId && seriesMeta.seriesId && globalThis.chrome?.scripting) {
+      try {
+        onProgress?.({ phase: "ajax", loaded: 0, total: expectedTotal });
+        const [injResult] = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: async (postId) => {
+            const body = new URLSearchParams({
+              action: "wi_getreleases_pagination",
+              pagenum: "-1",
+              mypostid: String(postId),
+            });
+            const res = await fetch("https://www.scribblehub.com/wp-admin/admin-ajax.php", {
+              method: "POST",
+              credentials: "include",
+              headers: {
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+              },
+              body: body.toString(),
+            });
+            if (!res.ok) return null;
+            return await res.text();
+          },
+          args: [seriesMeta.seriesId],
+        });
+
+        if (injResult?.result) {
+          const ajaxDoc = new DOMParser().parseFromString(injResult.result, "text/html");
+          const ajaxEntries = parseTocEntriesFromDoc(ajaxDoc, baseUrl);
+          if (
+            ajaxEntries.length > 0 &&
+            (!expectedTotal || ajaxEntries.length >= Math.min(expectedTotal, 16))
+          ) {
+            if (!expectedTotal || ajaxEntries.length >= expectedTotal) {
+              const sorted = normalizeTocOldestFirst(ajaxEntries, seriesMeta.firstChapterUrl);
+              onProgress?.({ phase: "done", loaded: sorted.length, total: sorted.length });
+              return sorted;
+            }
+          }
+        }
+      } catch {
+        // Fall through cleanly to ?toc= pagination.
+      }
+    }
+
+    // Fallback path: sequentially walk ?toc=1, ?toc=2, ... with chained Referer.
+    let firstDoc = initialDoc;
+    if (!firstDoc) {
+      firstDoc = await this.fetchDocument(baseUrl, {
+        referer: "https://www.scribblehub.com/",
+        signal,
+      });
+    }
+
+    let collected = parseTocEntriesFromDoc(firstDoc, baseUrl);
+    const totalCount =
+      expectedTotal ||
+      parseInt(firstDoc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "0", 10) ||
+      collected.length;
+
+    onProgress?.({ phase: "paginate", loaded: collected.length, total: totalCount });
+
+    let pageIndex = 1;
+    let referer = baseUrl;
+    let lastBatchCount = collected.length;
+
+    while (collected.length < totalCount && lastBatchCount > 0) {
+      if (signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      pageIndex += 1;
+      const nextTocUrl = `${baseUrl}?toc=${pageIndex}`;
+      const pageDoc = await this.fetchDocument(nextTocUrl, { referer, signal });
+      referer = nextTocUrl;
+      const batch = parseTocEntriesFromDoc(pageDoc, nextTocUrl);
+      lastBatchCount = batch.length;
+      collected = collected.concat(batch);
+      onProgress?.({
+        phase: "paginate",
+        loaded: Math.min(collected.length, totalCount),
+        total: totalCount,
+        page: pageIndex,
+      });
+    }
+
+    const sorted = normalizeTocOldestFirst(collected, seriesMeta.firstChapterUrl);
+    onProgress?.({ phase: "done", loaded: sorted.length, total: sorted.length });
+    return sorted;
+  }
+}

@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scribble to EPUB</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icons/icon-32.png" alt="" class="brand-icon" />
+      <div>
+        <h1>Scribble → EPUB</h1>
+        <p class="subtitle">Oldest-first bundler for ElevenReader</p>
+      </div>
+    </div>
+    <button id="detectTabBtn" class="btn btn-ghost btn-sm" title="Read active Scribble Hub tab">
+      Sync Tab
+    </button>
+  </header>
+
+  <main class="stack">
+    <!-- Empty / Non-ScribbleHub Prompt -->
+    <section id="emptyStateCard" class="card empty-card">
+      <p class="empty-title">Open a Scribble Hub story or chapter</p>
+      <p class="muted">
+        Navigate to any Scribble Hub <strong>Series page</strong> or the exact
+        <strong>Chapter page</strong> you want to start from, then click <strong>Sync Tab</strong>.
+      </p>
+      <div class="field-row" style="margin-top: 10px;">
+        <input
+          id="manualUrlInput"
+          type="url"
+          placeholder="Or paste a Scribble Hub chapter/series URL…"
+        />
+        <button id="loadManualUrlBtn" class="btn btn-secondary btn-sm">Load</button>
+      </div>
+    </section>
+
+    <!-- Story Header Card -->
+    <section id="storyCard" class="card" hidden>
+      <div class="story-header">
+        <div class="cover-box" id="coverBox">
+          <img id="coverPreview" alt="Cover" hidden />
+          <span id="coverFallback" class="cover-fallback">SH</span>
+        </div>
+        <div class="story-meta">
+          <div class="pill-row">
+            <span id="pageModeBadge" class="badge badge-indigo">Series</span>
+            <span id="totalChaptersBadge" class="badge" hidden>0 ch</span>
+            <span id="cachedCountBadge" class="badge badge-emerald" hidden>0 cached</span>
+          </div>
+          <h2 id="storyTitleText" class="story-title">Untitled Series</h2>
+          <p id="storyAuthorText" class="story-author">Unknown Author</p>
+        </div>
+      </div>
+
+      <details class="override-details">
+        <summary>Edit book title / author</summary>
+        <div class="form-grid" style="margin-top: 8px;">
+          <label class="field">
+            <span>Series Title</span>
+            <input id="titleInput" type="text" />
+          </label>
+          <label class="field">
+            <span>Author</span>
+            <input id="authorInput" type="text" />
+          </label>
+        </div>
+      </details>
+    </section>
+
+    <!-- Starting Point & Chunking Card -->
+    <section id="rangeCard" class="card" hidden>
+      <div class="section-head">
+        <h3>1. Start Point &amp; Batch Size</h3>
+        <span class="direction-pill">Oldest → Newest</span>
+      </div>
+
+      <!-- Shown when synced to a Series page -->
+      <div id="seriesStartBox" class="sub-box" hidden>
+        <div class="quick-start-group">
+          <span class="field-label">Quick start (no TOC wait):</span>
+          <div class="chip-row">
+            <button id="useFirstChBtn" class="chip active" type="button">Chapter 1</button>
+            <button id="useContinueChBtn" class="chip" type="button" hidden>Continue Reading</button>
+            <button id="loadFullTocBtn" class="chip chip-outline" type="button">
+              Load Full Chapter List…
+            </button>
+          </div>
+        </div>
+
+        <div id="tocPickerWrap" class="toc-picker-wrap" hidden>
+          <div class="field-row">
+            <input
+              id="tocFilterInput"
+              type="search"
+              placeholder="Filter chapters (e.g. 201 or Meet)…"
+            />
+          </div>
+          <label class="field" style="margin-top: 6px;">
+            <span>Start from chapter (1 = oldest)</span>
+            <select id="tocStartSelect"></select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Active start chapter display / custom URL -->
+      <div class="start-summary">
+        <div class="start-summary-top">
+          <span class="field-label">Starting chapter</span>
+          <button id="toggleCustomUrlBtn" class="link-btn" type="button">Paste URL</button>
+        </div>
+        <div id="startChapterLabel" class="start-chapter-name">—</div>
+        <div id="customStartUrlWrap" class="field-row" style="margin-top: 6px;" hidden>
+          <input
+            id="customStartUrlInput"
+            type="url"
+            placeholder="https://www.scribblehub.com/read/.../chapter/.../"
+          />
+          <button id="applyCustomStartBtn" class="btn btn-secondary btn-sm" type="button">Set</button>
+        </div>
+      </div>
+
+      <div class="form-grid-3">
+        <label class="field">
+          <span>Start Ch. #</span>
+          <input id="startNumberInput" type="number" min="1" step="1" value="1" />
+        </label>
+        <label class="field">
+          <span>Chapters to grab</span>
+          <input id="totalToGrabInput" type="number" min="1" max="5000" step="1" value="100" />
+        </label>
+        <label class="field">
+          <span>Per EPUB</span>
+          <input id="chunkSizeInput" type="number" min="1" max="1000" step="1" value="100" />
+        </label>
+      </div>
+
+      <div class="preset-row">
+        <span class="muted-xs">Grab presets:</span>
+        <button class="chip chip-sm" data-grab="100" type="button">100</button>
+        <button class="chip chip-sm" data-grab="200" type="button">200</button>
+        <button class="chip chip-sm" data-grab="300" type="button">300</button>
+        <button class="chip chip-sm" data-grab="500" type="button">500</button>
+        <button class="chip chip-sm" data-grab="all" type="button">All remaining</button>
+      </div>
+
+      <p id="volumePreviewHint" class="hint-line">
+        Will output 1 EPUB (Ch. 1–100)
+      </p>
+    </section>
+
+    <!-- ElevenReader / TTS Options -->
+    <section id="optionsCard" class="card" hidden>
+      <div class="section-head">
+        <h3>2. ElevenReader Cleanup</h3>
+      </div>
+
+      <div class="toggle-list">
+        <label class="toggle-item">
+          <input id="optRemoveAuthorNotes" type="checkbox" checked />
+          <span>Strip author's notes &amp; announcements</span>
+        </label>
+        <label class="toggle-item">
+          <input id="optCleanDividers" type="checkbox" checked />
+          <span>Replace <code>***</code> / <code>===</code> dividers with silent breaks</span>
+        </label>
+        <label class="toggle-item">
+          <input id="optFlattenTables" type="checkbox" checked />
+          <span>Flatten LitRPG stat tables into spoken lines</span>
+        </label>
+        <label class="toggle-item">
+          <input id="optIncludeCover" type="checkbox" checked />
+          <span>Include cover image</span>
+        </label>
+      </div>
+
+      <div class="throttle-row">
+        <label for="delaySecondsInput" class="muted-xs">
+          Polite delay between uncached pages (avoids 403 blocks):
+        </label>
+        <div class="throttle-input-wrap">
+          <input id="delaySecondsInput" type="number" min="2" max="30" step="0.5" value="7.5" />
+          <span class="muted-xs">sec</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Run & Progress Card -->
+    <section id="actionCard" class="card" hidden>
+      <div class="action-buttons">
+        <button id="startRunBtn" class="btn btn-primary btn-block" type="button">
+          Fetch &amp; Download EPUBs
+        </button>
+        <button id="stopRunBtn" class="btn btn-danger" type="button" hidden>
+          Stop
+        </button>
+      </div>
+
+      <div id="progressPanel" class="progress-panel" hidden>
+        <div class="progress-meta">
+          <span id="progressCountText" class="progress-count">0 / 100</span>
+          <span id="waitCountdownText" class="wait-pill" hidden>Next in 7.0s</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressBarFill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <p id="progressDetailText" class="progress-detail">Preparing…</p>
+      </div>
+
+      <div id="statusBanner" class="status-banner" hidden></div>
+
+      <div id="volumesListWrap" class="volumes-wrap" hidden>
+        <h4>Generated Volumes</h4>
+        <ul id="volumesList" class="volumes-list"></ul>
+      </div>
+    </section>
+
+    <!-- Local Cache Management Card -->
+    <section id="cacheCard" class="card" hidden>
+      <div class="section-head">
+        <h3>Local Chapter Cache</h3>
+        <span id="cacheSummaryLabel" class="muted-xs">0 chapters stored</span>
+      </div>
+      <p class="muted-xs">
+        Fetched chapters stay cached locally so interrupted runs resume instantly and re-packing costs zero requests.
+      </p>
+      <div class="field-row" style="margin-top: 8px;">
+        <button id="repackCachedBtn" class="btn btn-secondary btn-sm" type="button">
+          Re-pack All Cached Chapters
+        </button>
+        <button id="clearCacheBtn" class="btn btn-ghost btn-sm" type="button">
+          Clear Cache
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
