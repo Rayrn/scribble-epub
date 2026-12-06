@@ -1,0 +1,67 @@
+# Chapter Fetching And Bundling
+
+## Summary
+
+Fetches Scribble Hub chapters strictly **oldest to newest** from any starting point, cleans the HTML for text-to-speech playback, caches raw chapters locally, and emits **100-chapter EPUB 3** volumes as each block finishes.
+
+## Why it matters
+
+- Scribble Hub lists chapters newest-first (`15` per page), which makes scraping long series slow and error-prone.
+- Raw web-novel HTML includes author promos, ASCII dividers (`***`, `===`), and LitRPG `<table>` stat boxes that sound awkward in **ElevenReader**.
+- Streaming out each 100-chapter volume immediately lets you import Volume 1 and start listening while later volumes finish downloading.
+
+## How it works
+
+### Two ways to pick your starting chapter
+
+| Mode | Best when | Behaviour |
+| --- | --- | --- |
+| **Chapter Tab** | You are mid-series (e.g. Chapter 214) | Reads the open chapter tab immediately for free, then walks forward chronologically via each page's `a.btn-next` link without loading TOC pages. |
+| **Series Page** | Starting at Chapter 1 or browsing the full list | Offers instant **Chapter 1** / **Continue Reading** quick-start chips, or loads the full TOC normalised to `Chapter 1 → Latest`. |
+
+> [!TIP]
+> If you already know which chapter you want to start from on an 800-chapter story, open that chapter directly in Chrome and click **Sync Tab**.
+> Walking forward via `Next` skips crawling 50+ TOC pages altogether.
+
+### ElevenReader TTS cleanup
+
+Each chapter is sanitised into strict XHTML (`OEBPS/chapters/ch-NNNN.xhtml`) with configurable toggles:
+
+- **Strip author notes:** Removes `.wi_authornotes`, `.wi_news`, and avatar blocks.
+- **Silent scene breaks:** Converts decorative punctuation lines (`***`, `* * *`, `===`, `---`) into `<hr />` elements so TTS pauses naturally instead of reading symbol names aloud.
+- **Spoken stat tables:** Flattens LitRPG `<table>` rows into `<blockquote class="stat-block">` key-value lines (`Strength: 24`) so voices pause cleanly between stats.
+- **Heading deduplication:** Strips leading paragraphs inside `#chp_raw` when they repeat the chapter title verbatim, preventing ElevenReader from reading titles twice.
+
+### Resumable `IndexedDB` cache
+
+- Every fetched chapter is stored raw in `IndexedDB` (`scribble-to-epub-cache`) before cleaning.
+- Cached chapters load in `0ms` with zero network traffic if a run is stopped and resumed.
+- **Re-pack All Cached Chapters** rebuilds volumes in under a second when you change `Per EPUB` chunk size or toggle cleanup options.
+
+## Where to start
+
+- Click the toolbar icon to open `extension/sidepanel.html`.
+- Set **Start Ch. #**, **Chapters to grab** (`100`, `200`, `300`, `500`, or `All remaining`), and **Per EPUB** (default `100`).
+- Click **Fetch & Download EPUBs**.
+
+## Dependencies
+
+- Chrome 120+ (`sidePanel`, `declarativeNetRequest`, `scripting`, `downloads`, `CompressionStream`).
+- Active browser access to `www.scribblehub.com`.
+
+---
+
+<details>
+<summary>Source Map</summary>
+
+- [extension/sidepanel.js](../../extension/sidepanel.js) - Side Panel controller orchestrating tab sync, batch progress, volume downloads, and cache re-packing.
+- [extension/lib/scribblehub.js](../../extension/lib/scribblehub.js) - URL classifier, Series/Chapter DOM parsers, oldest-first TOC normaliser, and polite chained-`Referer` fetcher.
+- [extension/lib/cleaner.js](../../extension/lib/cleaner.js) - ElevenReader HTML cleaner and strict XHTML serialiser.
+- [extension/lib/epub.js](../../extension/lib/epub.js) - 100-chapter volume chunker and EPUB 3 + NCX builder.
+- [extension/lib/cache.js](../../extension/lib/cache.js) - `IndexedDB` persistence for series metadata and raw chapters.
+
+</details>
+
+---
+
+[Back to Features](README.md) | [Documentation Home](../README.md)

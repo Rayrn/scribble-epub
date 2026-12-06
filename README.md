@@ -1,32 +1,55 @@
 # Scribble Hub to EPUB
 
-A lightweight, zero-dependency Chrome Side Panel extension tailored for exporting **Scribble Hub** web novels into **ElevenReader**-friendly **100-chapter EPUB 3** volumes—always ordered **Oldest → Newest** from any starting chapter.
+A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **100-chapter EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
 
-## Key Features
+## Purpose
 
-- **Persistent Side Panel UI**: Stays open alongside Scribble Hub and never closes when switching tabs.
-- **Start Anywhere, Always Oldest → Newest**:
-  - **From any Chapter tab (fastest)**: Open the exact chapter you are up to on Scribble Hub, click **Sync Tab**, choose how many chapters to grab (`100`, `200`, `300`, or `All remaining`), and walk forward via each chapter's `Next` link—zero TOC pagination wait.
-  - **From a Series page**: Start immediately from Chapter 1 / your *Continue Reading* bookmark, or load the full chapter list sorted strictly `Chapter 1 → Latest` and filter/pick any starting chapter.
-- **Automatic 100-Chapter Bundling**: Emits each 100-chapter `.epub` volume as soon as that block finishes (`Series - Ch 0001-0100.epub`, `Ch 0101-0200.epub`, etc.) with proper EPUB 3 `nav.xhtml` + EPUB 2 `toc.ncx` chapter titles so ElevenReader recognises every chapter.
-- **ElevenReader TTS Cleanup**:
-  - Strips `.wi_authornotes` and `.wi_news` blocks.
-  - Converts `***` / `===` / `---` ASCII dividers into silent `<hr />` scene breaks so TTS voices do not read punctuation aloud.
-  - Flattens LitRPG HTML `<table>` stat boxes into natural spoken lines.
-  - Deduplicates repeated leading chapter headings so titles are not read twice.
-- **1-Click In-Place Self-Update**: Every push to `main` builds a versioned `scribble-hub-to-epub.zip` GitHub Release. Clicking **Update** in the Side Panel downloads the latest zip using your browser's GitHub session, writes updated files straight into your unpacked extension folder, and reloads the extension automatically.
-- **Local `IndexedDB` Chapter Cache**: Every fetched chapter is cached immediately. Interrupted runs resume instantly without re-fetching, and cached chapters can be re-bundled into new chunk sizes in under a second.
+Importing serialised web novels into ElevenReader one chapter at a time is tedious, while generic web-to-EPUB tools often scrape Scribble Hub backwards or trip Cloudflare rate limits.
 
-## Installing in Chrome
+This extension runs alongside your normal Chrome session to solve three things cleanly:
 
-1. Download `scribble-hub-to-epub.zip` from the [Latest Release](https://github.com/Rayrn/scribble-epub/releases/latest) and extract it to a dedicated subfolder on your machine (for example `Documents\scribble-hub-to-epub`—avoid placing loose files directly in the root of `Downloads` or `Documents` so Chrome allows future in-place updates).
-2. In Chrome, open `chrome://extensions` and enable **Developer mode** (top right).
-3. Click **Load unpacked** and select that extracted `scribble-hub-to-epub` folder.
-4. Click the **Scribble Hub to EPUB** icon in Chrome's toolbar to open the Side Panel.
-5. For future updates: click **Update** in the Side Panel header (the first update prompts once for your extracted extension folder and remembers it thereafter).
+- **Start anywhere, read chronologically:** Walk forward from whichever chapter tab you have open, or pick a starting chapter from an oldest-first table of contents.
+- **Ready for ElevenReader:** Emits 100-chapter `.epub` volumes with native chapter navigation, stripped author notes, silent scene breaks instead of `***` spam, and flattened LitRPG stat tables.
+- **Resumable by default:** Caches every fetched chapter locally in `IndexedDB` so interrupted runs resume instantly and re-packing costs zero network requests.
 
-## Running Tests
+## Quick Install (Chrome)
+
+1. Download `scribble-hub-to-epub.zip` from the [Latest Release](https://github.com/Rayrn/scribble-epub/releases/latest).
+2. Extract it into its own subfolder, such as `Documents\scribble-hub-to-epub`.
+3. Open `chrome://extensions`, toggle **Developer mode** on, click **Load unpacked**, and select that folder.
+4. Open any Scribble Hub story or chapter, click the **Scribble Hub to EPUB** toolbar icon, and click **Fetch & Download EPUBs**.
+
+> [!IMPORTANT]
+> Extract the archive into a dedicated subfolder rather than directly into the root of `Downloads` or `Documents`.
+> Chrome blocks write access to top-level system folders, which prevents the 1-click **Update** button from updating files in place.
+
+## Local Development
+
+No build step or `npm install` is required to hack on the extension locally—point **Load unpacked** directly at [extension/](extension).
+
+Run the automated test suite (Node.js 24+ and Python 3 required for ZIP CRC and strict XML verification):
 
 ```bash
 npm test
 ```
+
+Syntax-check the extension entrypoints without mutating any files:
+
+```bash
+node --check extension/background.js
+node --check extension/sidepanel.js
+node --check extension/lib/updater.js
+```
+
+## Documentation
+
+- [Documentation home](docs/README.md) — guided reading order and full page index.
+- [Features](docs/features/README.md) — chapter fetching, ElevenReader cleanup, 100-chapter bundling, and 1-click self-updates.
+- [Architecture](docs/architecture/README.md) — module data flow, zero-dependency ZIP/EPUB design, and Cloudflare header strategy.
+- [Limitations](docs/limitations/README.md) — rate-limiting pace, folder-picker restrictions, and private GitHub session requirements.
+- [Troubleshooting](docs/troubleshooting/README.md) — fixes for `403` security pauses, update permission errors, and TOC loading.
+
+## Useful Links
+
+- [Latest GitHub Release](https://github.com/Rayrn/scribble-epub/releases/latest)
+- [GitHub Actions Release Workflow](.github/workflows/release.yml)
