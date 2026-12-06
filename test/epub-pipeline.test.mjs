@@ -9,15 +9,18 @@ import {
   cleanChapterToXhtml,
   isDecorativeDividerText,
 } from "../extension/lib/cleaner.js";
-import { buildEpubBytes, chunkChaptersIntoVolumes } from "../extension/lib/epub.js";
+import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "../extension/lib/epub.js";
 import { compareVersions } from "../extension/lib/updater.js";
 import { ZipArchive, unzipEntries } from "../extension/lib/zip.js";
 import {
   ScribbleFetcher,
+  detectSecurityChallenge,
   classifyScribbleUrl,
   extractChapterNumberFromTitle,
   normalizeTocOldestFirst,
+  parseChapterDocument,
   parseSeriesDocument,
+  parseTocEntriesFromDoc,
 } from "../extension/lib/scribblehub.js";
 
 /**
@@ -47,6 +50,10 @@ class MiniNode {
   get textContent() {
     if (this.nodeType === 3) return this.nodeValue;
     return this.childNodes.map((c) => c.textContent).join("");
+  }
+
+  get innerHTML() {
+    return this.childNodes.map(serializeMiniNode).join("");
   }
 
   set textContent(val) {
@@ -175,6 +182,17 @@ class MiniNode {
   }
 }
 
+function serializeMiniNode(node) {
+  if (node.nodeType === 3) return node.nodeValue;
+  const tag = node.tagName.toLowerCase();
+  const attrs = Object.entries(node.attrs)
+    .map(([name, value]) => ` ${name}="${value}"`)
+    .join("");
+  const open = `<${tag}${attrs}>`;
+  if (["br", "hr", "img", "meta", "input", "link"].includes(tag)) return open;
+  return `${open}${node.childNodes.map(serializeMiniNode).join("")}</${tag}>`;
+}
+
 function decodeHtmlEntities(str) {
   return str
     .replace(/&nbsp;/gi, "\u00A0")
@@ -273,6 +291,81 @@ test("classifyScribbleUrl parses series and chapter URLs accurately", () => {
   );
 
   assert.equal(classifyScribbleUrl("https://example.com/foo").kind, "other");
+  assert.equal(classifyScribbleUrl("not a URL").kind, "other");
+  assert.equal(classifyScribbleUrl("https://scribblehub.com/account/").kind, "other");
+  assert.equal(extractChapterNumberFromTitle("Chapter 3.5: The Return"), 3.5);
+  assert.equal(extractChapterNumberFromTitle("Interlude: No number"), null);
+});
+
+test("parse chapter pages and TOC entries while ignoring unrelated or disabled links", () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const chapterUrl = "https://www.scribblehub.com/read/411747-story/chapter/1002/";
+  const doc = parseMiniHtml(`
+    <ol class="toc_ol">
+      <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1002/">Chapter 2: Second</a></li>
+      <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter 1: First</a></li>
+      <li><a class="toc_a" href="https://example.com/chapter/3/">Off-site</a></li>
+      <li><a class="toc_a">Missing URL</a></li>
+    </ol>
+    <div class="chapter-title"> Chapter 2: Second </div>
+    <div class="chp_byauthor">
+      <a href="/series/411747/story/">Example Story</a>
+      <a href="/profile/author/">Example Author</a>
+    </div>
+    <div class="fic_row"><p>First paragraph.</p><p>Second paragraph.</p></div>
+    <a class="btn-next" href="/read/411747-story/chapter/1003/">Next</a>
+    <a class="btn-prev disabled" href="/read/411747-story/chapter/1001/">Previous</a>
+  `);
+
+  const toc = parseTocEntriesFromDoc(doc, seriesUrl);
+  assert.deepEqual(toc.map(({ url, order }) => ({ url, order })), [
+    { url: "https://www.scribblehub.com/read/411747-story/chapter/1002/", order: 2 },
+    { url: "https://www.scribblehub.com/read/411747-story/chapter/1001/", order: 1 },
+  ]);
+
+  const chapter = parseChapterDocument(doc, chapterUrl);
+  assert.equal(chapter.title, "Chapter 2: Second");
+  assert.equal(chapter.seriesId, "411747");
+  assert.equal(chapter.seriesTitle, "Example Story");
+  assert.equal(chapter.seriesUrl, seriesUrl);
+  assert.equal(chapter.author, "Example Author");
+  assert.equal(chapter.wordCount, 3);
+  assert.match(chapter.rawContentHtml, /First paragraph/);
+  assert.equal(chapter.nextUrl, "https://www.scribblehub.com/read/411747-story/chapter/1003/");
+  assert.equal(chapter.prevUrl, null);
+});
+
+test("security challenge detection distinguishes story pages from challenge pages", () => {
+  assert.equal(detectSecurityChallenge(parseMiniHtml("<title>Just a moment...</title>")), true);
+  assert.equal(detectSecurityChallenge(parseMiniHtml('<div id="challenge-running"></div>')), true);
+  assert.equal(detectSecurityChallenge(parseMiniHtml('<div class="fic_title">A story</div>')), false);
+  assert.equal(detectSecurityChallenge(parseMiniHtml('<div id="chp_raw">Chapter text</div>'), 403), true);
+});
+
+test("parseSeriesDocument extracts cover, genres, chapter count, and reading links", () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const doc = parseMiniHtml(`
+    <div class="fic_title">Example Story</div>
+    <span class="auth_name_fic">Example Author</span>
+    <div class="fic_image"><img src="/images/cover.jpg"></div>
+    <span class="cnt_toc">1,234</span>
+    <div class="wi_fic_genre"><a class="fic_genre">Fantasy</a><a class="fic_genre">LitRPG</a></div>
+    <div class="read_buttons">
+      <a href="/read/411747-story/chapter/1001/">Start Reading</a>
+      <a href="/read/411747-story/chapter/1234/">Reading</a>
+    </div>
+  `);
+
+  const series = parseSeriesDocument(doc, seriesUrl);
+  assert.equal(series.seriesId, "411747");
+  assert.equal(series.seriesUrl, seriesUrl);
+  assert.equal(series.title, "Example Story");
+  assert.equal(series.author, "Example Author");
+  assert.equal(series.coverUrl, "https://www.scribblehub.com/images/cover.jpg");
+  assert.equal(series.totalChapters, 1234);
+  assert.deepEqual(series.genres, ["Fantasy", "LitRPG"]);
+  assert.equal(series.firstChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1001/");
+  assert.equal(series.continueChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1234/");
 });
 
 test("normalizeTocOldestFirst flips Scribble Hub reverse-chronological TOCs to oldest-first", () => {
@@ -317,6 +410,22 @@ test("normalizeTocOldestFirst flips Scribble Hub reverse-chronological TOCs to o
   assert.equal(sorted[0].index, 1);
   assert.equal(sorted[3].index, 4);
   assert.equal(extractChapterNumberFromTitle(sorted[0].title), 507);
+});
+
+test("normalizeTocOldestFirst uses explicit order and deduplicates chapter URLs", () => {
+  const newestFirst = [
+    { url: "chapter-3", title: "Chapter 3", order: 3 },
+    { url: "chapter-1", title: "Chapter 1", order: 1 },
+    { url: "chapter-2", title: "Chapter 2", order: 2 },
+    { url: "chapter-2", title: "Duplicate", order: 0 },
+  ];
+
+  const sorted = normalizeTocOldestFirst(newestFirst);
+  assert.deepEqual(sorted.map(({ url, index }) => [url, index]), [
+    ["chapter-1", 1],
+    ["chapter-2", 2],
+    ["chapter-3", 3],
+  ]);
 });
 
 test("ElevenReader cleaner strips author notes, silences dividers, flattens stat tables, and deduplicates title", () => {
@@ -382,9 +491,10 @@ test("chunkChaptersIntoVolumes and buildEpubBytes produce valid OCF/XML 100-chap
     title: volumes[0].bookTitle,
     seriesTitle: "Rebirth of the Nephilim",
     volumeIndex: volumes[0].volumeIndex,
-    author: "Test Author",
-    description: "A test LitRPG story.",
-    genres: ["Fantasy", "LitRPG"],
+    author: "Test & Author",
+    description: "A <test> LitRPG story.",
+    genres: ["Fantasy & Magic", "LitRPG"],
+    cover: { bytes: new Uint8Array([137, 80, 78, 71]), contentType: "image/png" },
     chapters: volumes[0].chapters,
     parseHtml: parseMiniHtml,
   });
@@ -392,6 +502,24 @@ test("chunkChaptersIntoVolumes and buildEpubBytes produce valid OCF/XML 100-chap
   // Verify OCF magic bytes: bytes 30..38 == "mimetype" and bytes 38..58 == "application/epub+zip"
   const magicSlice = new TextDecoder().decode(epubBytes.slice(30, 58));
   assert.equal(magicSlice, "mimetypeapplication/epub+zip");
+
+  const epubEntries = await unzipEntries(epubBytes);
+  const epubText = (entryPath) => {
+    const entry = epubEntries.find(({ path: entryName }) => entryName === entryPath);
+    assert.ok(entry, `Missing EPUB entry: ${entryPath}`);
+    return new TextDecoder().decode(entry.bytes);
+  };
+  const packageDocument = epubText("OEBPS/content.opf");
+  const navigationDocument = epubText("OEBPS/nav.xhtml");
+  const legacyNavigation = epubText("OEBPS/toc.ncx");
+  assert.match(packageDocument, /<dc:creator>Test &amp; Author<\/dc:creator>/);
+  assert.match(packageDocument, /<dc:description>A &lt;test&gt; LitRPG story\.<\/dc:description>/);
+  assert.match(packageDocument, /<dc:subject>Fantasy &amp; Magic<\/dc:subject>/);
+  assert.match(packageDocument, /properties="cover-image"/);
+  assert.match(epubText("OEBPS/cover.xhtml"), /<img src="images\/cover\.png"/);
+  assert.match(navigationDocument, /Chapter 201: Step 1/);
+  assert.match(navigationDocument, /Chapter 300: Step 100/);
+  assert.equal((legacyNavigation.match(/<navPoint /g) || []).length, 100);
 
   // Validate ZIP integrity and parse every single XML/XHTML document inside via Python's strict XML parser!
   const tmpFile = path.join(os.tmpdir(), `scribble-epub-test-${Date.now()}.epub`);
@@ -421,10 +549,29 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
       { encoding: "utf8" }
     ).trim();
 
-    assert.equal(pyCheck, "OK:106:104");
+    assert.equal(pyCheck, "OK:108:105");
   } finally {
     fs.unlinkSync(tmpFile);
   }
+});
+
+test("ZIP extraction rejects checksum corruption and path traversal", async () => {
+  const ordinary = new ZipArchive();
+  ordinary.add("chapter.txt", "x");
+  const corrupt = await ordinary.toUint8Array();
+  corrupt[30 + new TextEncoder().encode("chapter.txt").length] ^= 0xff;
+  await assert.rejects(unzipEntries(corrupt), /CRC32 checksum mismatch/);
+
+  const unsafe = new ZipArchive();
+  unsafe.add("../outside.txt", "x");
+  await assert.rejects(unzipEntries(await unsafe.toUint8Array()), /Unsafe path in ZIP archive/);
+});
+
+test("volume names are sanitised and empty EPUB builds are rejected", async () => {
+  assert.equal(sanitizeFilename('  Bad<>Name...?  '), "Bad Name");
+  assert.equal(sanitizeFilename(""), "Book");
+  assert.deepEqual(chunkChaptersIntoVolumes([]), []);
+  await assert.rejects(buildEpubBytes({ title: "Empty", chapters: [] }), /zero chapters/);
 });
 
 test("unzipEntries and compareVersions handle release zip extraction and version checks", async () => {

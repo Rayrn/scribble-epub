@@ -1,0 +1,37 @@
+name: Test
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pull request
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Syntax check extension modules
+        run: |
+          node --check extension/background.js
+          node --check extension/sidepanel.js
+          node --check extension/offscreen.js
+          node --check extension/lib/run-controller.js
+          node --check extension/lib/updater.js
+
+      - name: Run tests
+        run: npm test
