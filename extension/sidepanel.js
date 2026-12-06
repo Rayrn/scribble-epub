@@ -940,6 +940,7 @@ async function runFetchAndBundle() {
   showBanner("");
 
   const collected = [];
+  let collectedCount = 0;
   let flushedCount = 0;
   let coverAsset = null;
 
@@ -1027,15 +1028,9 @@ async function runFetchAndBundle() {
         : "All"
       : maxChapters;
 
-    const cachedNextUrlByPreviousUrl = new Map();
-    if (!plannedTocSlice && state.seriesId) {
-      const cachedChapters = await cache.getChaptersForSeries(state.seriesId);
-      for (const chapter of cachedChapters) {
-        if (chapter.prevUrl && chapter.url) {
-          cachedNextUrlByPreviousUrl.set(chapter.prevUrl, chapter.url);
-        }
-      }
-    }
+    const cachedNextUrlByPreviousUrl = !plannedTocSlice && state.seriesId
+      ? await cache.getNextUrlMapForSeries(state.seriesId)
+      : new Map();
 
     const baselineStepMs = fetcher.delayMs + 650;
     let networkFetchedCount = 0;
@@ -1087,7 +1082,7 @@ async function runFetchAndBundle() {
         liveEtaTracker.inFlightWaitTotalMs = 0;
         const fetchStartedAt = Date.now();
         setProgress(
-          collected.length,
+          collectedCount,
           targetTotalLabel,
           `Fetching chapter ${startNumber + step}…`
         );
@@ -1119,22 +1114,23 @@ async function runFetchAndBundle() {
 
       refererUrl = targetUrl;
       collected.push(chapterRecord);
-      liveEtaTracker.doneCount = collected.length;
+      collectedCount += 1;
+      liveEtaTracker.doneCount = collectedCount;
       liveEtaTracker.inFlightWaitTotalMs = 0;
       renderLiveEta();
 
       setProgress(
-        collected.length,
+        collectedCount,
         targetTotalLabel,
         `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapterRecord.title}`
       );
       await refreshCacheBadges();
 
       // Emit completed N-chapter volume immediately so the user can import Vol 1 right away!
-      const unflushed = collected.length - flushedCount;
+      const unflushed = collected.length;
       if (unflushed >= chunkSize) {
         const [vol] = chunkChaptersIntoVolumes(
-          collected.slice(flushedCount, flushedCount + chunkSize),
+          collected.slice(0, chunkSize),
           {
             chunkSize,
             startNumber: startNumber + flushedCount,
@@ -1142,8 +1138,9 @@ async function runFetchAndBundle() {
           }
         );
         vol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
-        setProgress(collected.length, targetTotalLabel, `Packing ${vol.filename}…`);
+        setProgress(collectedCount, targetTotalLabel, `Packing ${vol.filename}…`);
         await emitVolume(vol, coverAsset);
+        collected.splice(0, chunkSize);
         flushedCount += chunkSize;
         if (liveEtaTracker) {
           liveEtaTracker.flushedCount = flushedCount;
@@ -1159,35 +1156,37 @@ async function runFetchAndBundle() {
     }
 
     // Flush any remaining chapters (< chunkSize) into the final volume
-    if (collected.length > flushedCount) {
-      const [vol] = chunkChaptersIntoVolumes(collected.slice(flushedCount), {
+    if (collected.length > 0) {
+      const [vol] = chunkChaptersIntoVolumes(collected, {
         chunkSize,
         startNumber: startNumber + flushedCount,
         seriesTitle: $("titleInput").value.trim() || state.title || "Series",
       });
       vol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
-      setProgress(collected.length, collected.length, `Packing ${vol.filename}…`);
+      setProgress(collectedCount, collectedCount, `Packing ${vol.filename}…`);
       await emitVolume(vol, coverAsset);
-      flushedCount = collected.length;
+      flushedCount += collected.length;
+      collected.length = 0;
     }
 
-    setProgress(collected.length, collected.length, `Finished ${collected.length} chapter(s).`);
+    setProgress(collectedCount, collectedCount, `Finished ${collectedCount} chapter(s).`);
     showBanner(
-      `Done! Packed ${collected.length} chapter(s) oldest-to-newest into EPUB.`,
+      `Done! Packed ${collectedCount} chapter(s) oldest-to-newest into EPUB.`,
       "success"
     );
   } catch (err) {
     // Only auto-export partial volumes on unexpected network/security pauses, not manual Stop clicks
-    if (err?.name !== "AbortError" && collected.length > flushedCount) {
+    if (err?.name !== "AbortError" && collected.length > 0) {
       try {
-        const [partialVol] = chunkChaptersIntoVolumes(collected.slice(flushedCount), {
+        const [partialVol] = chunkChaptersIntoVolumes(collected, {
           chunkSize,
           startNumber: startNumber + flushedCount,
           seriesTitle: $("titleInput").value.trim() || state.title || "Series",
         });
         partialVol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
         await emitVolume(partialVol, coverAsset);
-        flushedCount = collected.length;
+        flushedCount += collected.length;
+        collected.length = 0;
       } catch {
         // Ignore partial pack failure
       }
@@ -1195,7 +1194,7 @@ async function runFetchAndBundle() {
 
     if (err?.name === "AbortError") {
       showBanner(
-        `Stopped cleanly. ${collected.length} chapter(s) cached locally.`,
+        `Stopped cleanly. ${collectedCount} chapter(s) cached locally.`,
         "info"
       );
     } else if (err instanceof ChallengeBlockedError) {

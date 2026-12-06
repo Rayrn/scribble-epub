@@ -134,6 +134,28 @@ export class ChapterCache {
     });
   }
 
+  async getNextUrlMapForSeries(seriesId) {
+    if (!seriesId) return new Map();
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const nextUrlByPreviousUrl = new Map();
+      const tx = db.transaction(CHAPTERS_STORE, "readonly");
+      const idx = tx.objectStore(CHAPTERS_STORE).index("bySeries");
+      const req = idx.openCursor(String(seriesId));
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve(nextUrlByPreviousUrl);
+          return;
+        }
+        const { prevUrl, url } = cursor.value;
+        if (prevUrl && url) nextUrlByPreviousUrl.set(prevUrl, url);
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   async countChaptersForSeries(seriesId) {
     if (!seriesId) return 0;
     const db = await this.open();
