@@ -1,7 +1,7 @@
 name: Version Preview
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -19,8 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # The workflow itself comes from the base branch. Only the PR manifest is read below;
-      # no scripts, workflows, or actions from the PR checkout are executed.
+      # The PR merge checkout is used only to read its manifest; no scripts from it are executed.
       - name: Checkout pull request merge result
         uses: actions/checkout@v4
         with:
