@@ -1,0 +1,255 @@
+import { ChapterCache } from "./cache.js";
+import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "./epub.js";
+import {
+  ChallengeBlockedError,
+  ScribbleFetcher,
+  classifyScribbleUrl,
+  parseChapterDocument,
+  parseSeriesDocument,
+} from "./scribblehub.js";
+
+function formatDuration(ms) {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainder = seconds % 60;
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  return minutes >= 10 || remainder === 0
+    ? `${minutes}m`
+    : `${minutes}m ${String(remainder).padStart(2, "0")}s`;
+}
+
+export async function runDownloadJob(config, {
+  signal,
+  onStatus = () => {},
+  onVolume = async () => {},
+} = {}) {
+  const state = { ...config.state, title: config.title, author: config.author };
+  const options = config.options;
+  const chunkSize = Math.max(1, Number(config.chunkSize) || 100);
+  const startNumber = Math.max(1, Number(config.startNumber) || 1);
+  const maxChapters = state.grabAllRemaining
+    ? 5000
+    : Math.max(1, Number(config.totalToGrab) || 100);
+  const cache = new ChapterCache();
+  let etaTracker = null;
+  const publish = (status) => onStatus(status);
+  const fetcher = new ScribbleFetcher({
+    delayMs: Math.max(2, Number(config.delaySeconds) || 7.5) * 1000,
+    onWaitTick: (ms) => {
+      if (!etaTracker) return;
+      if (ms > etaTracker.waitTotalMs) etaTracker.waitTotalMs = ms;
+      const elapsed = Math.max(0, etaTracker.waitTotalMs - ms);
+      const remaining = etaTracker.knownTotal == null
+        ? null
+        : Math.max(0, etaTracker.knownTotal * etaTracker.avgStepMs - etaTracker.doneCount * etaTracker.avgStepMs - elapsed);
+      publish({ wait: `${(ms / 1000).toFixed(1)}s`, waitVisible: ms > 0, eta: remaining == null ? "" : etaText(etaTracker, remaining) });
+    },
+  });
+
+  const reportProgress = (done, total, detail, banner) => {
+    const denominator = typeof total === "number" && total > 0 ? total : Math.max(done, 1);
+    publish({
+      countText: `${done} / ${total}`,
+      detail,
+      progressPercent: Math.min(100, Math.round((done / denominator) * 100)),
+      ...(etaTracker?.knownTotal != null
+        ? { eta: done < etaTracker.knownTotal ? etaText(etaTracker, Math.max(0, (etaTracker.knownTotal - done) * etaTracker.avgStepMs)) : "" }
+        : {}),
+      ...(banner !== undefined ? { banner, bannerKind: "info" } : {}),
+    });
+  };
+
+  const fetchMetadata = async () => {
+    if (!state.seriesUrl || (state.title && state.author !== "Unknown Author" && (!options.includeCover || state.coverUrl))) return;
+    try {
+      const doc = await fetcher.fetchDocument(state.seriesUrl, { referer: state.startUrl || "https://www.scribblehub.com/", signal });
+      const meta = parseSeriesDocument(doc, state.seriesUrl);
+      if (!state.title && meta.title) state.title = meta.title;
+      if ((!state.author || state.author === "Unknown Author") && meta.author) state.author = meta.author;
+      if (!state.coverUrl && meta.coverUrl) state.coverUrl = meta.coverUrl;
+      if (!state.description && meta.description) state.description = meta.description;
+      if (!state.genres?.length && meta.genres.length) state.genres = meta.genres;
+      if (!state.totalChapters && meta.totalChapters) state.totalChapters = meta.totalChapters;
+      await cache.saveSeries({
+        seriesId: state.seriesId, seriesUrl: state.seriesUrl, title: state.title,
+        author: state.author, coverUrl: state.coverUrl, description: state.description,
+        genres: state.genres, totalChapters: state.totalChapters,
+      });
+    } catch { /* Metadata is optional; continue with the supplied story details. */ }
+  };
+
+  const getCover = async () => {
+    if (!options.includeCover || !state.coverUrl) return null;
+    try {
+      return await fetcher.fetchBinary(state.coverUrl, { referer: state.seriesUrl || "https://www.scribblehub.com/", signal });
+    } catch { return null; }
+  };
+
+  const emitVolume = async (volume, cover) => {
+    const bytes = await buildEpubBytes({
+      title: volume.bookTitle,
+      seriesTitle: config.title || state.title || "Untitled Series",
+      volumeIndex: volume.volumeIndex,
+      author: config.author || state.author || "Unknown Author",
+      description: state.description,
+      genres: state.genres || [],
+      language: "en",
+      cover,
+      chapters: volume.chapters,
+      cleanerOptions: {
+        removeAuthorNotes: options.removeAuthorNotes,
+        cleanDividersForTts: options.cleanDividers,
+        flattenTablesForTts: options.flattenTables,
+        dedupeTitleHeading: true,
+        unwrapSpoilers: true,
+      },
+    });
+    const filename = `${sanitizeFilename(volume.filename.replace(/\.epub$/i, ""))}.epub`;
+    await onVolume(bytes, filename);
+  };
+
+  let collected = [];
+  let collectedCount = 0;
+  let flushedCount = 0;
+  let cover = null;
+  try {
+    reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
+    await fetchMetadata();
+    cover = await getCover();
+
+    let effectiveStartUrl = state.startUrl;
+    if (state.mode === "series" && state.startBySeriesIndex) {
+      const hasCompleteToc = state.totalChapters && state.tocEntries?.length >= state.totalChapters;
+      if (hasCompleteToc && state.tocEntries.length >= startNumber) {
+        effectiveStartUrl = state.tocEntries[startNumber - 1].url;
+      } else {
+        reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, `Locating Chapter #${startNumber} in Series TOC…`);
+        const resolved = await fetcher.resolveSeriesChapterByIndex({
+          seriesUrl: state.seriesUrl,
+          totalChapters: state.totalChapters,
+          targetIndex: startNumber,
+          signal,
+        });
+        effectiveStartUrl = resolved.url;
+      }
+    }
+    if (!effectiveStartUrl) throw new Error("Could not resolve starting chapter URL.");
+
+    const toc = state.tocEntries || [];
+    const tocStartIndex = toc.findIndex((entry) => entry.url === effectiveStartUrl);
+    const plannedTocSlice = tocStartIndex >= 0 ? toc.slice(tocStartIndex, tocStartIndex + maxChapters) : null;
+    const targetTotal = plannedTocSlice
+      ? plannedTocSlice.length
+      : state.grabAllRemaining
+        ? state.totalChapters ? Math.max(1, state.totalChapters - startNumber + 1) : "All"
+        : maxChapters;
+    const cachedNextByUrl = !plannedTocSlice && state.seriesId
+      ? await cache.getNextUrlMapForSeries(state.seriesId)
+      : new Map();
+    const baseline = fetcher.delayMs + 650;
+    let networkCount = 0;
+    let networkElapsed = 0;
+    etaTracker = {
+      doneCount: 0,
+      knownTotal: typeof targetTotal === "number" ? targetTotal : null,
+      flushedCount: 0,
+      chunkSize,
+      avgStepMs: baseline,
+      waitTotalMs: 0,
+    };
+
+    let currentUrl = effectiveStartUrl;
+    let refererUrl = state.seriesUrl || "https://www.scribblehub.com/";
+    for (let step = 0; step < maxChapters && currentUrl; step += 1) {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const targetUrl = plannedTocSlice ? plannedTocSlice[step]?.url : currentUrl;
+      if (!targetUrl) break;
+      let chapter = await cache.getChapterByUrl(targetUrl);
+      if (!chapter) {
+        const info = classifyScribbleUrl(targetUrl);
+        if (info.kind === "chapter") chapter = await cache.getChapterById(info.seriesId, info.chapterId);
+      }
+      const cachedNextUrl = cachedNextByUrl.get(targetUrl) || null;
+      const needsNextRefresh = !plannedTocSlice && chapter && !chapter.nextUrl && !cachedNextUrl && step + 1 < maxChapters;
+      const fromCache = Boolean(chapter?.rawContentHtml && !needsNextRefresh);
+      if (!fromCache) {
+        etaTracker.waitTotalMs = 0;
+        const startedAt = Date.now();
+        reportProgress(collectedCount, targetTotal, `Fetching chapter ${startNumber + step}…`);
+        const doc = await fetcher.fetchDocument(targetUrl, { referer: refererUrl, signal });
+        const elapsed = Date.now() - startedAt;
+        if (networkCount > 0 || elapsed >= fetcher.delayMs * 0.7) {
+          networkElapsed += elapsed;
+          networkCount += 1;
+          etaTracker.avgStepMs = Math.round(0.3 * baseline + 0.7 * (networkElapsed / networkCount));
+        } else networkCount += 1;
+        chapter = parseChapterDocument(doc, targetUrl);
+        if (!chapter.seriesId && state.seriesId) chapter.seriesId = state.seriesId;
+        if (!state.seriesId && chapter.seriesId) state.seriesId = chapter.seriesId;
+        if (!state.title && chapter.seriesTitle) state.title = chapter.seriesTitle;
+        chapter = await cache.saveChapter(chapter);
+      }
+      refererUrl = targetUrl;
+      collected.push(chapter);
+      collectedCount += 1;
+      etaTracker.doneCount = collectedCount;
+      etaTracker.waitTotalMs = 0;
+      reportProgress(collectedCount, targetTotal, `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapter.title}`);
+
+      if (collected.length >= chunkSize) {
+        const [volume] = chunkChaptersIntoVolumes(collected.slice(0, chunkSize), {
+          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.title || state.title || "Series",
+        });
+        volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+        reportProgress(collectedCount, targetTotal, `Packing ${volume.filename}…`);
+        await emitVolume(volume, cover);
+        collected.splice(0, chunkSize);
+        flushedCount += chunkSize;
+        etaTracker.flushedCount = flushedCount;
+      }
+      currentUrl = plannedTocSlice ? plannedTocSlice[step + 1]?.url || null : chapter.nextUrl || cachedNextUrl || null;
+    }
+
+    if (collected.length) {
+      const [volume] = chunkChaptersIntoVolumes(collected, {
+        chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.title || state.title || "Series",
+      });
+      volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+      reportProgress(collectedCount, collectedCount, `Packing ${volume.filename}…`);
+      await emitVolume(volume, cover);
+      flushedCount += collected.length;
+      collected = [];
+    }
+    reportProgress(collectedCount, collectedCount, `Finished ${collectedCount} chapter(s).`, `Done! Packed ${collectedCount} chapter(s) oldest-to-newest into EPUB.`);
+    return { collectedCount };
+  } catch (error) {
+    if (error?.name !== "AbortError" && collected.length) {
+      try {
+        const [volume] = chunkChaptersIntoVolumes(collected, {
+          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.title || state.title || "Series",
+        });
+        volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+        await emitVolume(volume, cover);
+      } catch { /* Preserve the original failure. */ }
+    }
+    const message = error?.name === "AbortError"
+      ? `Stopped cleanly. ${collectedCount} chapter(s) cached locally.`
+      : error instanceof ChallengeBlockedError ? error.message : `Error: ${error?.message || error}`;
+    publish({ banner: message, bannerKind: error?.name === "AbortError" ? "info" : "error" });
+    throw error;
+  } finally {
+    etaTracker = null;
+    await fetcher.clearNavigationHeaders();
+  }
+}
+
+function etaText(tracker, remainingMs) {
+  if (tracker.knownTotal == null) return "";
+  const nextVolumeChapters = Math.max(0, Math.min(tracker.knownTotal, tracker.flushedCount + tracker.chunkSize) - tracker.doneCount);
+  const nextVolumeMs = nextVolumeChapters * tracker.avgStepMs;
+  return tracker.flushedCount + tracker.chunkSize < tracker.knownTotal && nextVolumeChapters > 0
+    ? `· ETA ~${formatDuration(remainingMs)} (Next EPUB ~${formatDuration(nextVolumeMs)})`
+    : `· ETA ~${formatDuration(remainingMs)}`;
+}

@@ -6,7 +6,6 @@ import {
   downloadAndInstallLatestUpdate,
 } from "./lib/updater.js";
 import {
-  ChallengeBlockedError,
   DEFAULT_DELAY_MS,
   ScribbleFetcher,
   classifyScribbleUrl,
@@ -16,19 +15,16 @@ import {
   parseSeriesDocument,
 } from "./lib/scribblehub.js";
 
-const IS_BACKGROUND_RUNNER = new URLSearchParams(location.search).get("backgroundRunner") === "1";
 let contextPort = null;
 let contextPortReady = false;
 const queuedContextMessages = [];
 const pendingDownloads = new Map();
 let downloadRequestId = 0;
 let runnerStatus = null;
-let runnerClosing = false;
-let hasBackgroundRun = false;
 
 function connectContextPort() {
   contextPort = chrome.runtime.connect({
-    name: IS_BACKGROUND_RUNNER ? "background-runner" : "sidepanel-ui",
+    name: "sidepanel-ui",
   });
   contextPortReady = true;
   contextPort.onMessage.addListener((message) => {
@@ -41,30 +37,9 @@ function connectContextPort() {
       else pending.resolve(message.downloadId);
       return;
     }
-    if (IS_BACKGROUND_RUNNER) {
-      if (message?.type === "GET_RUNNER_STATUS") {
-        if (hasBackgroundRun) publishRunnerStatus();
-      } else if (message?.type === "START_RUN") {
-        applyBackgroundRunConfig(message.config);
-        runFetchAndBundle();
-      } else if (message?.type === "STOP_RUN") {
-        state.abortController?.abort();
-      } else if (message?.type === "CLEAR_VOLUMES") {
-        clearGeneratedVolumes();
-      } else if (message?.type === "CLOSE_RUNNER") {
-        runnerClosing = true;
-      }
-    } else {
-      if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
-      if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
-    }
+    if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
+    if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
   });
-  if (IS_BACKGROUND_RUNNER) {
-    contextPort.onDisconnect.addListener(() => {
-      contextPortReady = false;
-      if (!runnerClosing) setTimeout(connectContextPort, 250);
-    });
-  }
   while (contextPortReady && queuedContextMessages.length > 0) {
     contextPort.postMessage(queuedContextMessages.shift());
   }
@@ -85,15 +60,7 @@ function postContextMessage(message, { queueWhenDisconnected = false } = {}) {
   }
 }
 
-if (IS_BACKGROUND_RUNNER) document.body.hidden = true;
 connectContextPort();
-if (IS_BACKGROUND_RUNNER) {
-  window.addEventListener("pagehide", () => {
-    runnerClosing = true;
-  });
-}
-
-let liveEtaTracker = null;
 
 function formatEtaDuration(ms) {
   const totalSec = Math.max(0, Math.round(ms / 1000));
@@ -110,61 +77,6 @@ function formatEtaDuration(ms) {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
-function renderLiveEta(currentWaitRemainingMs = null) {
-  const el = document.getElementById("etaText");
-  if (!el || !liveEtaTracker || !liveEtaTracker.knownTotal) {
-    if (el) el.hidden = true;
-    return;
-  }
-
-  const {
-    doneCount,
-    knownTotal,
-    flushedCount,
-    chunkSize,
-    avgStepMs,
-    inFlightWaitTotalMs,
-  } = liveEtaTracker;
-
-  const remainingChapters = Math.max(0, knownTotal - doneCount);
-  if (remainingChapters === 0) {
-    el.hidden = true;
-    return;
-  }
-
-  // Account for portion of the current chapter's polite wait already elapsed
-  let elapsedCurrentStepMs = 0;
-  if (currentWaitRemainingMs != null && inFlightWaitTotalMs > 0) {
-    elapsedCurrentStepMs = Math.max(0, inFlightWaitTotalMs - currentWaitRemainingMs);
-  }
-
-  const totalRemainingMs = Math.max(
-    0,
-    remainingChapters * avgStepMs - elapsedCurrentStepMs
-  );
-
-  const nextVolumeTarget = Math.min(knownTotal, flushedCount + chunkSize);
-  const chaptersToNextVolume = Math.max(0, nextVolumeTarget - doneCount);
-  const nextVolumeMs = Math.max(
-    0,
-    chaptersToNextVolume * avgStepMs - elapsedCurrentStepMs
-  );
-
-  const finishTime = new Date(Date.now() + totalRemainingMs).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-
-  el.hidden = false;
-  el.title = `Estimated finish around ${finishTime}`;
-  if (nextVolumeTarget < knownTotal && chaptersToNextVolume > 0) {
-    el.textContent = `· ETA ~${formatEtaDuration(totalRemainingMs)} (Next EPUB ~${formatEtaDuration(nextVolumeMs)})`;
-  } else {
-    el.textContent = `· ETA ~${formatEtaDuration(totalRemainingMs)}`;
-  }
-  publishRunnerStatus();
-}
-
 const cache = new ChapterCache();
 const fetcher = new ScribbleFetcher({
   delayMs: DEFAULT_DELAY_MS,
@@ -174,14 +86,8 @@ const fetcher = new ScribbleFetcher({
     if (ms > 0) {
       el.hidden = false;
       el.querySelector(".wait-time").textContent = `${(ms / 1000).toFixed(1)}s`;
-      if (liveEtaTracker && ms > liveEtaTracker.inFlightWaitTotalMs) {
-        liveEtaTracker.inFlightWaitTotalMs = ms;
-      }
-      renderLiveEta(ms);
-      publishRunnerStatus();
     } else {
       el.hidden = true;
-      publishRunnerStatus();
     }
   },
 });
@@ -216,24 +122,6 @@ const state = {
   generatedBlobs: [], // [{ filename, url }]
 };
 
-function publishRunnerStatus(overrides = {}) {
-  if (!IS_BACKGROUND_RUNNER) return;
-  const status = {
-    running: state.running,
-    countText: $("progressCountText")?.textContent || "",
-    detail: $("progressDetailText")?.textContent || "",
-    progressPercent: parseFloat($("progressBarFill")?.style.width) || 0,
-    eta: $("etaText")?.textContent || "",
-    wait: document.querySelector("#waitCountdownText .wait-time")?.textContent || "",
-    waitVisible: Boolean($("waitCountdownText") && !$("waitCountdownText").hidden),
-    banner: $("statusBanner")?.textContent || "",
-    bannerKind: $("statusBanner")?.className?.replace("status-banner", "").trim() || "info",
-    volumes: state.generatedBlobs.map(({ filename, blobUrl }) => ({ filename, url: blobUrl })),
-    ...overrides,
-  };
-  postContextMessage({ type: "RUNNER_STATUS", status });
-}
-
 function applyRemoteRunStatus(status) {
   if (!status) return;
   runnerStatus = status;
@@ -260,35 +148,6 @@ function applyRemoteRunStatus(status) {
     background: true,
   }));
   renderVolumesList();
-}
-
-function applyBackgroundRunConfig(config) {
-  hasBackgroundRun = true;
-  Object.assign(state, config.state, {
-    activeTabId: null,
-    activeTabHtml: null,
-    activeTabRawUrl: null,
-    running: false,
-    abortController: null,
-  });
-  $("titleInput").value = config.title;
-  $("authorInput").value = config.author;
-  $("startNumberInput").value = config.startNumber;
-  $("totalToGrabInput").value = config.totalToGrab;
-  $("chunkSizeInput").value = config.chunkSize;
-  $("delaySecondsInput").value = config.delaySeconds;
-  $("optRemoveAuthorNotes").checked = config.options.removeAuthorNotes;
-  $("optCleanDividers").checked = config.options.cleanDividers;
-  $("optFlattenTables").checked = config.options.flattenTables;
-  $("optIncludeCover").checked = config.options.includeCover;
-  $("progressPanel").hidden = false;
-  $("progressCountText").textContent = "0 / Preparing…";
-  $("progressDetailText").textContent = "Preparing background download…";
-  $("progressBarFill").style.width = "0%";
-  $("etaText").hidden = true;
-  $("waitCountdownText").hidden = true;
-  showBanner("");
-  fetcher.setDelayMs(config.delaySeconds * 1000);
 }
 
 const $ = (id) => document.getElementById(id);
@@ -358,7 +217,6 @@ function showBanner(message, kind = "info") {
   el.hidden = false;
   el.textContent = message;
   el.className = `status-banner ${kind}`;
-  publishRunnerStatus();
 }
 
 function updateVolumePreviewHint() {
@@ -951,7 +809,6 @@ async function triggerBrowserDownload(epubBytes, filename) {
 
   state.generatedBlobs.push({ filename: safeName, blobUrl });
   renderVolumesList();
-  publishRunnerStatus();
   await requestBackgroundDownload(blobUrl, safeName, false);
 }
 
@@ -965,9 +822,8 @@ function requestBackgroundDownload(url, filename, saveAs) {
     pendingDownloads.set(requestId, { resolve, reject, timeoutId });
     const sent = postContextMessage(
       { type: "DOWNLOAD", requestId, url, filename, saveAs },
-      { queueWhenDisconnected: IS_BACKGROUND_RUNNER }
     );
-    if (!sent && !IS_BACKGROUND_RUNNER) {
+    if (!sent) {
       clearTimeout(timeoutId);
       pendingDownloads.delete(requestId);
       reject(new Error("The background download service is unavailable."));
@@ -1012,45 +868,7 @@ function clearGeneratedVolumes() {
   }
   state.generatedBlobs.length = 0;
   renderVolumesList();
-  if (!IS_BACKGROUND_RUNNER) postContextMessage({ type: "CLEAR_VOLUMES" });
-  publishRunnerStatus();
-}
-
-async function maybeFetchSeriesMetadata(signal) {
-  if (
-    state.seriesUrl &&
-    (!state.title || state.author === "Unknown Author" || ($("optIncludeCover").checked && !state.coverUrl))
-  ) {
-    try {
-      const seriesDoc = await fetcher.fetchDocument(state.seriesUrl, {
-        referer: state.startUrl || "https://www.scribblehub.com/",
-        signal,
-      });
-      const meta = parseSeriesDocument(seriesDoc, state.seriesUrl);
-      if (!state.title && meta.title) state.title = meta.title;
-      if ((!state.author || state.author === "Unknown Author") && meta.author) {
-        state.author = meta.author;
-      }
-      if (!state.coverUrl && meta.coverUrl) state.coverUrl = meta.coverUrl;
-      if (!state.description && meta.description) state.description = meta.description;
-      if (state.genres.length === 0 && meta.genres.length > 0) state.genres = meta.genres;
-      if (!state.totalChapters && meta.totalChapters) state.totalChapters = meta.totalChapters;
-
-      await cache.saveSeries({
-        seriesId: state.seriesId,
-        seriesUrl: state.seriesUrl,
-        title: state.title,
-        author: state.author,
-        coverUrl: state.coverUrl,
-        description: state.description,
-        genres: state.genres,
-        totalChapters: state.totalChapters,
-      });
-      renderStoryState();
-    } catch {
-      // Non-fatal; chapter fetch can still proceed with user/inferred title.
-    }
-  }
+  postContextMessage({ type: "CLEAR_VOLUMES" });
 }
 
 async function maybeFetchCoverBytes(signal) {
@@ -1123,313 +941,10 @@ async function launchBackgroundRun() {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
   }
-  if (!IS_BACKGROUND_RUNNER) await savePrefs();
+  await savePrefs();
   $("startRunBtn").disabled = true;
   showBanner("Starting background download…", "info");
   postContextMessage({ type: "START_RUN", config: buildBackgroundRunConfig() });
-}
-
-async function runFetchAndBundle() {
-  if (state.running) return;
-  if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
-    showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
-    return;
-  }
-
-  if (!IS_BACKGROUND_RUNNER) await savePrefs();
-  state.title = $("titleInput").value.trim() || state.title || "Untitled Series";
-  state.author = $("authorInput").value.trim() || state.author || "Unknown Author";
-
-  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
-  const startNumber = Math.max(1, parseInt($("startNumberInput").value, 10) || 1);
-  const maxChapters = state.grabAllRemaining
-    ? 5000
-    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
-
-  const ac = new AbortController();
-  state.running = true;
-  state.abortController = ac;
-  $("startRunBtn").disabled = true;
-  $("stopRunBtn").hidden = false;
-  $("progressPanel").hidden = false;
-  showBanner("");
-
-  const collected = [];
-  let collectedCount = 0;
-  let flushedCount = 0;
-  let coverAsset = null;
-
-  const setProgress = (done, totalLabel, detail) => {
-    $("progressCountText").textContent = `${done} / ${totalLabel}`;
-    const denom = typeof totalLabel === "number" && totalLabel > 0 ? totalLabel : Math.max(done, 1);
-    const pct = Math.min(100, Math.round((done / denom) * 100));
-    $("progressBarFill").style.width = `${pct}%`;
-    $("progressDetailText").textContent = detail;
-    publishRunnerStatus();
-  };
-
-  try {
-    setProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
-    await maybeFetchSeriesMetadata(ac.signal);
-    coverAsset = await maybeFetchCoverBytes(ac.signal);
-
-    // When on a Series page in index mode (e.g. Ch 1 or user-typed Start Ch. #), resolve exact starting chapter URL in 1 request
-    let effectiveStartUrl = state.startUrl;
-    if (
-      state.mode === "series" &&
-      state.startBySeriesIndex
-    ) {
-      const hasCompleteToc =
-        state.totalChapters && state.tocEntries.length >= state.totalChapters;
-      if (hasCompleteToc && state.tocEntries.length >= startNumber) {
-        const picked = state.tocEntries[startNumber - 1];
-        effectiveStartUrl = picked.url;
-        setStartPoint({
-          url: picked.url,
-          label: `#${picked.index} — ${picked.title}`,
-          startNumber,
-        });
-      } else {
-        setProgress(
-          0,
-          state.grabAllRemaining ? "All" : maxChapters,
-          `Locating Chapter #${startNumber} in Series TOC…`
-        );
-        const rawTabTocParam = (() => {
-          try {
-            return new URL(state.activeTabRawUrl || "").searchParams.get("toc");
-          } catch {
-            return null;
-          }
-        })();
-        const isPageOneTab =
-          state.activeTabUrl === state.seriesUrl &&
-          state.activeTabHtml &&
-          (!rawTabTocParam || rawTabTocParam === "1");
-        const initialDoc = isPageOneTab
-          ? parseSafeHtml(state.activeTabHtml)
-          : null;
-        const resolved = await fetcher.resolveSeriesChapterByIndex({
-          seriesUrl: state.seriesUrl,
-          totalChapters: state.totalChapters,
-          targetIndex: startNumber,
-          initialDoc,
-          signal: ac.signal,
-        });
-        effectiveStartUrl = resolved.url;
-        setStartPoint({
-          url: resolved.url,
-          label: `#${startNumber} — ${resolved.title}`,
-          startNumber,
-        });
-      }
-    }
-
-    if (!effectiveStartUrl) {
-      throw new Error("Could not resolve starting chapter URL.");
-    }
-
-    // Determine whether we can slice directly from loaded TOC or walk sequentially via Next links.
-    const tocStartIdx = state.tocEntries.findIndex((e) => e.url === effectiveStartUrl);
-    const plannedTocSlice =
-      tocStartIdx >= 0
-        ? state.tocEntries.slice(tocStartIdx, tocStartIdx + maxChapters)
-        : null;
-
-    const targetTotalLabel = plannedTocSlice
-      ? plannedTocSlice.length
-      : state.grabAllRemaining
-      ? state.totalChapters
-        ? Math.max(1, state.totalChapters - startNumber + 1)
-        : "All"
-      : maxChapters;
-
-    const cachedNextUrlByPreviousUrl = !plannedTocSlice && state.seriesId
-      ? await cache.getNextUrlMapForSeries(state.seriesId)
-      : new Map();
-
-    const baselineStepMs = fetcher.delayMs + 650;
-    let networkFetchedCount = 0;
-    let networkTotalElapsedMs = 0;
-
-    liveEtaTracker = {
-      doneCount: 0,
-      knownTotal: typeof targetTotalLabel === "number" ? targetTotalLabel : null,
-      flushedCount: 0,
-      chunkSize,
-      avgStepMs: baselineStepMs,
-      inFlightWaitTotalMs: 0,
-    };
-    renderLiveEta();
-
-    let currentUrl = effectiveStartUrl;
-    let refererUrl = state.seriesUrl || "https://www.scribblehub.com/";
-
-    for (let step = 0; step < maxChapters && currentUrl; step++) {
-      if (ac.signal.aborted) {
-        throw new DOMException("Aborted", "AbortError");
-      }
-
-      const targetUrl = plannedTocSlice ? plannedTocSlice[step]?.url : currentUrl;
-      if (!targetUrl) break;
-
-      let chapterRecord = await cache.getChapterByUrl(targetUrl);
-      if (!chapterRecord) {
-        const targetInfo = classifyScribbleUrl(targetUrl);
-        if (targetInfo.kind === "chapter") {
-          chapterRecord = await cache.getChapterById(
-            targetInfo.seriesId,
-            targetInfo.chapterId
-          );
-        }
-      }
-      const cachedNextUrl = cachedNextUrlByPreviousUrl.get(targetUrl) || null;
-      const needsNextUrlRefresh =
-        !plannedTocSlice &&
-        chapterRecord &&
-        !chapterRecord.nextUrl &&
-        !cachedNextUrl &&
-        step + 1 < maxChapters;
-
-      let fromCache = false;
-      if (chapterRecord?.rawContentHtml && !needsNextUrlRefresh) {
-        fromCache = true;
-      } else {
-        liveEtaTracker.inFlightWaitTotalMs = 0;
-        const fetchStartedAt = Date.now();
-        setProgress(
-          collectedCount,
-          targetTotalLabel,
-          `Fetching chapter ${startNumber + step}…`
-        );
-        const doc = await fetcher.fetchDocument(targetUrl, {
-          referer: refererUrl,
-          signal: ac.signal,
-        });
-        const stepDurationMs = Date.now() - fetchStartedAt;
-        // First network request skips polite delay, so measure steady-state step pace from subsequent fetches
-        if (networkFetchedCount > 0 || stepDurationMs >= fetcher.delayMs * 0.7) {
-          networkTotalElapsedMs += stepDurationMs;
-          networkFetchedCount += 1;
-          liveEtaTracker.avgStepMs = Math.round(
-            0.3 * baselineStepMs + 0.7 * (networkTotalElapsedMs / networkFetchedCount)
-          );
-        } else {
-          networkFetchedCount += 1;
-        }
-        const parsed = parseChapterDocument(doc, targetUrl);
-        if (!parsed.seriesId && state.seriesId) parsed.seriesId = state.seriesId;
-        if (!state.seriesId && parsed.seriesId) state.seriesId = parsed.seriesId;
-        if (!state.title && parsed.seriesTitle) {
-          state.title = parsed.seriesTitle;
-          $("titleInput").value = state.title;
-          $("storyTitleText").textContent = state.title;
-        }
-        chapterRecord = await cache.saveChapter(parsed);
-      }
-
-      refererUrl = targetUrl;
-      collected.push(chapterRecord);
-      collectedCount += 1;
-      liveEtaTracker.doneCount = collectedCount;
-      liveEtaTracker.inFlightWaitTotalMs = 0;
-      renderLiveEta();
-
-      setProgress(
-        collectedCount,
-        targetTotalLabel,
-        `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapterRecord.title}`
-      );
-      await refreshCacheBadges();
-
-      // Emit completed N-chapter volume immediately so the user can import Vol 1 right away!
-      const unflushed = collected.length;
-      if (unflushed >= chunkSize) {
-        const [vol] = chunkChaptersIntoVolumes(
-          collected.slice(0, chunkSize),
-          {
-            chunkSize,
-            startNumber: startNumber + flushedCount,
-            seriesTitle: $("titleInput").value.trim() || state.title || "Series",
-          }
-        );
-        vol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
-        setProgress(collectedCount, targetTotalLabel, `Packing ${vol.filename}…`);
-        await emitVolume(vol, coverAsset);
-        collected.splice(0, chunkSize);
-        flushedCount += chunkSize;
-        if (liveEtaTracker) {
-          liveEtaTracker.flushedCount = flushedCount;
-          renderLiveEta();
-        }
-      }
-
-      if (plannedTocSlice) {
-        currentUrl = plannedTocSlice[step + 1]?.url || null;
-      } else {
-        currentUrl = chapterRecord.nextUrl || cachedNextUrl || null;
-      }
-    }
-
-    // Flush any remaining chapters (< chunkSize) into the final volume
-    if (collected.length > 0) {
-      const [vol] = chunkChaptersIntoVolumes(collected, {
-        chunkSize,
-        startNumber: startNumber + flushedCount,
-        seriesTitle: $("titleInput").value.trim() || state.title || "Series",
-      });
-      vol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
-      setProgress(collectedCount, collectedCount, `Packing ${vol.filename}…`);
-      await emitVolume(vol, coverAsset);
-      flushedCount += collected.length;
-      collected.length = 0;
-    }
-
-    setProgress(collectedCount, collectedCount, `Finished ${collectedCount} chapter(s).`);
-    showBanner(
-      `Done! Packed ${collectedCount} chapter(s) oldest-to-newest into EPUB.`,
-      "success"
-    );
-  } catch (err) {
-    // Only auto-export partial volumes on unexpected network/security pauses, not manual Stop clicks
-    if (err?.name !== "AbortError" && collected.length > 0) {
-      try {
-        const [partialVol] = chunkChaptersIntoVolumes(collected, {
-          chunkSize,
-          startNumber: startNumber + flushedCount,
-          seriesTitle: $("titleInput").value.trim() || state.title || "Series",
-        });
-        partialVol.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
-        await emitVolume(partialVol, coverAsset);
-        flushedCount += collected.length;
-        collected.length = 0;
-      } catch {
-        // Ignore partial pack failure
-      }
-    }
-
-    if (err?.name === "AbortError") {
-      showBanner(
-        `Stopped cleanly. ${collectedCount} chapter(s) cached locally.`,
-        "info"
-      );
-    } else if (err instanceof ChallengeBlockedError) {
-      showBanner(err.message, "error");
-    } else {
-      showBanner(`Error: ${err?.message || err}`, "error");
-    }
-  } finally {
-    liveEtaTracker = null;
-    $("etaText").hidden = true;
-    await fetcher.clearNavigationHeaders();
-    $("waitCountdownText").hidden = true;
-    state.running = false;
-    state.abortController = null;
-    $("startRunBtn").disabled = false;
-    $("stopRunBtn").hidden = true;
-    await refreshCacheBadges();
-    publishRunnerStatus();
-  }
 }
 
 async function handleLoadFullToc() {
@@ -1491,7 +1006,6 @@ async function handleLoadFullToc() {
       showBanner(`TOC load failed: ${err.message}`, "error");
     }
   } finally {
-    liveEtaTracker = null;
     $("etaText").hidden = true;
     await fetcher.clearNavigationHeaders();
     $("waitCountdownText").hidden = true;
@@ -1540,7 +1054,6 @@ async function handleRepackCached() {
   );
 }
 
-if (!IS_BACKGROUND_RUNNER) {
 // Wire Event Listeners
 $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonScribble: false }));
 
@@ -1591,7 +1104,6 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
   } catch (err) {
     showBanner(`Failed to load URL: ${err.message}`, "error");
   } finally {
-    liveEtaTracker = null;
     $("etaText").hidden = true;
     await fetcher.clearNavigationHeaders();
   }
@@ -1739,7 +1251,8 @@ $("authorInput").addEventListener("input", () => {
 $("startRunBtn").addEventListener("click", launchBackgroundRun);
 
 $("stopRunBtn").addEventListener("click", () => {
-  postContextMessage({ type: "STOP_RUN" });
+  if (state.abortController) state.abortController.abort();
+  else postContextMessage({ type: "STOP_RUN" });
 });
 
 $("repackCachedBtn").addEventListener("click", handleRepackCached);
@@ -1817,4 +1330,3 @@ checkLatestRelease()
   .catch(() => {
     // Silent when offline or signed out of GitHub
   });
-}

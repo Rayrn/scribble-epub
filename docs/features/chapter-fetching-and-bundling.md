@@ -61,7 +61,9 @@ Closing Chrome or reloading the extension ends the active run, but chapters alre
 <details>
 <summary>Source Map</summary>
 
-- [extension/sidepanel.js](../../extension/sidepanel.js) - Side Panel controller orchestrating tab sync, batch progress, volume downloads, and cache re-packing.
+- [extension/sidepanel.js](../../extension/sidepanel.js) - Side Panel controls, story sync, status display, and cache re-packing.
+- [extension/lib/run-controller.js](../../extension/lib/run-controller.js) - Shared UI-independent chapter fetch and EPUB bundling pipeline.
+- [extension/offscreen.js](../../extension/offscreen.js) - Runs chapter jobs after the Side Panel closes.
 - [extension/lib/scribblehub.js](../../extension/lib/scribblehub.js) - URL classifier, Series/Chapter DOM parsers, oldest-first TOC normaliser, and polite chained-`Referer` fetcher.
 - [extension/lib/cleaner.js](../../extension/lib/cleaner.js) - ElevenReader HTML cleaner and strict XHTML serialiser.
 - [extension/lib/epub.js](../../extension/lib/epub.js) - 100-chapter volume chunker and EPUB 3 + NCX builder.
