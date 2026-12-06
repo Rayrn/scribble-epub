@@ -17,36 +17,79 @@ import {
 
 let contextPort = null;
 let contextPortReady = false;
+let contextReconnectTimer = null;
+let contextReconnectAttempts = 0;
 const queuedContextMessages = [];
 const pendingDownloads = new Map();
 let downloadRequestId = 0;
 let runnerStatus = null;
 
 function connectContextPort() {
-  contextPort = chrome.runtime.connect({
-    name: "sidepanel-ui",
-  });
-  contextPortReady = true;
-  contextPort.onMessage.addListener((message) => {
-    if (message?.type === "DOWNLOAD_RESULT") {
-      const pending = pendingDownloads.get(message.requestId);
-      if (!pending) return;
-      pendingDownloads.delete(message.requestId);
-      clearTimeout(pending.timeoutId);
-      if (message.error) pending.reject(new Error(message.error));
-      else pending.resolve(message.downloadId);
-      return;
+  if (contextPortReady) return true;
+  try {
+    const port = chrome.runtime.connect({ name: "sidepanel-ui" });
+    contextPort = port;
+    contextPortReady = true;
+    if (contextReconnectTimer !== null) {
+      clearTimeout(contextReconnectTimer);
+      contextReconnectTimer = null;
     }
-    if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
-    if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
-  });
+    contextReconnectAttempts = 0;
+    port.onMessage.addListener((message) => {
+      if (message?.type === "DOWNLOAD_RESULT") {
+        const pending = pendingDownloads.get(message.requestId);
+        if (!pending) return;
+        pendingDownloads.delete(message.requestId);
+        clearTimeout(pending.timeoutId);
+        if (message.error) pending.reject(new Error(message.error));
+        else pending.resolve(message.downloadId);
+        return;
+      }
+      if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
+      if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
+    });
+    port.onDisconnect.addListener(() => {
+      if (contextPort !== port) return;
+      contextPort = null;
+      contextPortReady = false;
+      scheduleContextReconnect();
+    });
+    flushQueuedContextMessages();
+    return true;
+  } catch {
+    contextPort = null;
+    contextPortReady = false;
+    scheduleContextReconnect();
+    return false;
+  }
+}
+
+function scheduleContextReconnect() {
+  if (contextReconnectTimer !== null) return;
+  const delay = Math.min(5000, 250 * (2 ** contextReconnectAttempts));
+  contextReconnectAttempts += 1;
+  contextReconnectTimer = setTimeout(() => {
+    contextReconnectTimer = null;
+    connectContextPort();
+  }, delay);
+}
+
+function flushQueuedContextMessages() {
   while (contextPortReady && queuedContextMessages.length > 0) {
-    contextPort.postMessage(queuedContextMessages.shift());
+    const message = queuedContextMessages.shift();
+    try {
+      contextPort.postMessage(message);
+    } catch {
+      queuedContextMessages.unshift(message);
+      contextPortReady = false;
+      contextPort = null;
+      scheduleContextReconnect();
+    }
   }
 }
 
 function postContextMessage(message, { queueWhenDisconnected = false } = {}) {
-  if (!contextPortReady || !contextPort) {
+  if ((!contextPortReady || !contextPort) && !connectContextPort()) {
     if (queueWhenDisconnected) queuedContextMessages.push(message);
     return false;
   }
@@ -55,7 +98,9 @@ function postContextMessage(message, { queueWhenDisconnected = false } = {}) {
     return true;
   } catch {
     contextPortReady = false;
+    contextPort = null;
     if (queueWhenDisconnected) queuedContextMessages.push(message);
+    scheduleContextReconnect();
     return false;
   }
 }
@@ -130,6 +175,7 @@ function syncUpdateButtonDisabledState() {
 
 function applyRemoteRunStatus(status) {
   if (!status) return;
+  const wasRunning = state.running;
   runnerStatus = status;
   state.running = Boolean(status.running);
   syncUpdateButtonDisabledState();
@@ -155,6 +201,9 @@ function applyRemoteRunStatus(status) {
     background: true,
   }));
   renderVolumesList();
+  if (wasRunning && !state.running) {
+    refreshCacheBadges().catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
+  }
 }
 
 const $ = (id) => document.getElementById(id);
@@ -907,6 +956,8 @@ async function emitVolume(volumeDescriptor, coverAsset) {
 }
 
 function buildBackgroundRunConfig() {
+  const enteredTitle = $("titleInput").value.trim();
+  const enteredAuthor = $("authorInput").value.trim();
   return {
     state: {
       mode: state.mode,
@@ -927,8 +978,8 @@ function buildBackgroundRunConfig() {
       startLabel: state.startLabel,
       grabAllRemaining: state.grabAllRemaining,
     },
-    title: $("titleInput").value.trim() || state.title || "Untitled Series",
-    author: $("authorInput").value.trim() || state.author || "Unknown Author",
+    titleOverride: enteredTitle && enteredTitle !== state.title ? enteredTitle : "",
+    authorOverride: enteredAuthor && enteredAuthor !== state.author ? enteredAuthor : "",
     startNumber: Math.max(1, parseInt($("startNumberInput").value, 10) || 1),
     totalToGrab: Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100),
     chunkSize: Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100),
@@ -952,7 +1003,7 @@ async function launchBackgroundRun() {
   $("startRunBtn").disabled = true;
   $("updateExtBtn").disabled = true;
   showBanner("Starting background download…", "info");
-  postContextMessage({ type: "START_RUN", config: buildBackgroundRunConfig() });
+  postContextMessage({ type: "START_RUN", config: buildBackgroundRunConfig() }, { queueWhenDisconnected: true });
 }
 
 async function handleLoadFullToc() {

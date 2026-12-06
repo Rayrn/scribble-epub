@@ -25,7 +25,7 @@ export async function runDownloadJob(config, {
   onStatus = () => {},
   onVolume = async () => {},
 } = {}) {
-  const state = { ...config.state, title: config.title, author: config.author };
+  const state = { ...config.state };
   const options = config.options;
   const chunkSize = Math.max(1, Number(config.chunkSize) || 100);
   const startNumber = Math.max(1, Number(config.startNumber) || 1);
@@ -90,9 +90,9 @@ export async function runDownloadJob(config, {
   const emitVolume = async (volume, cover) => {
     const bytes = await buildEpubBytes({
       title: volume.bookTitle,
-      seriesTitle: config.title || state.title || "Untitled Series",
+      seriesTitle: config.titleOverride || state.title || "Untitled Series",
       volumeIndex: volume.volumeIndex,
-      author: config.author || state.author || "Unknown Author",
+      author: config.authorOverride || state.author || "Unknown Author",
       description: state.description,
       genres: state.genres || [],
       language: "en",
@@ -200,7 +200,7 @@ export async function runDownloadJob(config, {
 
       if (collected.length >= chunkSize) {
         const [volume] = chunkChaptersIntoVolumes(collected.slice(0, chunkSize), {
-          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.title || state.title || "Series",
+          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
         });
         volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
         reportProgress(collectedCount, targetTotal, `Packing ${volume.filename}…`);
@@ -214,7 +214,7 @@ export async function runDownloadJob(config, {
 
     if (collected.length) {
       const [volume] = chunkChaptersIntoVolumes(collected, {
-        chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.title || state.title || "Series",
+        chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
       });
       volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
       reportProgress(collectedCount, collectedCount, `Packing ${volume.filename}…`);
@@ -228,7 +228,7 @@ export async function runDownloadJob(config, {
     if (error?.name !== "AbortError" && collected.length) {
       try {
         const [volume] = chunkChaptersIntoVolumes(collected, {
-          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.title || state.title || "Series",
+          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
         });
         volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
         await emitVolume(volume, cover);
