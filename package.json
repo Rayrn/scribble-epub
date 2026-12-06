@@ -7,6 +7,7 @@
   "scripts": {
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "node --test test/unit/lib/*.test.mjs",
-    "test:integration": "node --test test/integration/*.test.mjs test/integration/lib/*.test.mjs"
+    "test:integration": "node --test test/integration/*.test.mjs test/integration/lib/*.test.mjs",
+    "test:coverage": "node --experimental-test-coverage --test --test-coverage-include=\"extension/**/*.js\" test/unit/lib/*.test.mjs test/integration/*.test.mjs test/integration/lib/*.test.mjs"
   }
 }
