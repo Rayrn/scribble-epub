@@ -129,6 +129,7 @@ const state = {
   firstChapterUrl: null,
   continueChapterUrl: null,
   continueChapterLabel: null,
+  newestCachedChapter: null,
   tocEntries: [], // Sorted Oldest -> Newest when loaded
   startBySeriesIndex: false,
   startUrl: null,
@@ -331,6 +332,50 @@ async function refreshCacheChapterList() {
   renderCacheChapterList();
 }
 
+function compareCachedChapterOrder(a, b) {
+  const aNumber = extractChapterNumberFromTitle(a.title);
+  const bNumber = extractChapterNumberFromTitle(b.title);
+  if (aNumber != null && bNumber != null && aNumber !== bNumber) return aNumber - bNumber;
+
+  const aId = Number(a.chapterId);
+  const bId = Number(b.chapterId);
+  if (Number.isFinite(aId) && Number.isFinite(bId) && aId !== bId) return aId - bId;
+
+  return (Number(a.fetchedAt) || 0) - (Number(b.fetchedAt) || 0);
+}
+
+function getCachedChapterStartNumber(chapter) {
+  const titleNumber = extractChapterNumberFromTitle(chapter?.title);
+  if (titleNumber != null) return titleNumber;
+  return state.tocEntries.find((entry) => entry.url === chapter?.url)?.index ?? null;
+}
+
+function updateCachedStartButton() {
+  const chapter = state.newestCachedChapter;
+  const number = getCachedChapterStartNumber(chapter);
+  $("useCachedChBtn").hidden = state.mode !== "series" || !chapter;
+  $("useCachedChBtn").textContent = number != null ? `Newest cached · Ch. ${number}` : "Newest cached";
+}
+
+function setActiveStartMode(mode) {
+  $("useFirstChBtn").classList.toggle("active", mode === "first");
+  $("useContinueChBtn").classList.toggle("active", mode === "continue");
+  $("useCachedChBtn").classList.toggle("active", mode === "cached");
+}
+
+async function refreshNewestCachedChapter(seriesId = state.seriesId) {
+  if (!seriesId) {
+    state.newestCachedChapter = null;
+    updateCachedStartButton();
+    return null;
+  }
+  const chapters = await cache.getChaptersForSeries(seriesId);
+  chapters.sort(compareCachedChapterOrder);
+  state.newestCachedChapter = chapters.at(-1) || null;
+  updateCachedStartButton();
+  return state.newestCachedChapter;
+}
+
 function buildCacheArchiveSeriesRecord(series) {
   const seriesId = String(series.seriesId);
   const classified = classifyScribbleUrl(series.seriesUrl || "");
@@ -453,6 +498,7 @@ async function handleImportSeriesCache(event) {
     if (!confirm(`Import ${chapters.length} chapter(s) for "${series.title}"?${detail}`)) return;
     await cache.importSeriesArchive(series, chapters);
     await hydrateFromCachedSeries(state.seriesId);
+    await refreshNewestCachedChapter();
     await refreshCacheBadges();
     await refreshCacheChapterList();
     showBanner(`Imported ${chapters.length} cached chapter(s) for ${series.title}.`, "success");
@@ -470,6 +516,7 @@ async function handleClearSelectedCache() {
   }
   const removed = await cache.clearChaptersForSeries(state.seriesId, chapterIds);
   selectedCacheChapterIds.clear();
+  await refreshNewestCachedChapter();
   await refreshCacheBadges();
   await refreshCacheChapterList();
   showBanner(`Cleared ${removed} selected cached chapter(s).`, "info");
@@ -531,6 +578,7 @@ function renderStoryState() {
       $("useContinueChBtn").hidden = true;
     }
   }
+  updateCachedStartButton();
 
   updateVolumePreviewHint();
   refreshCacheBadges();
@@ -562,6 +610,8 @@ function renderTocDropdown(filterText = "") {
   if (filtered.length > 0 && !filtered.some((e) => e.url === state.startUrl)) {
     const firstMatch = filtered[0];
     select.value = String(firstMatch.index - 1);
+    setActiveStartMode(null);
+    state.startBySeriesIndex = false;
     setStartPoint({
       url: firstMatch.url,
       label: `#${firstMatch.index} — ${firstMatch.title}`,
@@ -632,27 +682,37 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
       genres: state.genres,
       totalChapters: state.totalChapters,
     });
+    const newestCachedChapter = await refreshNewestCachedChapter(state.seriesId);
 
     if (state.tocEntries.length > 0) {
       $("tocPickerWrap").hidden = false;
       renderTocDropdown();
     }
 
-    $("useFirstChBtn").classList.add("active");
-    $("useContinueChBtn").classList.remove("active");
-    state.startBySeriesIndex = true;
-    if (state.firstChapterUrl) {
+    if (newestCachedChapter) {
+      setActiveStartMode("cached");
+      state.startBySeriesIndex = false;
       setStartPoint({
-        url: state.firstChapterUrl,
-        label: "Chapter 1 (First Chapter)",
-        startNumber: 1,
+        url: newestCachedChapter.url,
+        label: newestCachedChapter.title || `Chapter ${newestCachedChapter.chapterId}`,
+        startNumber: getCachedChapterStartNumber(newestCachedChapter),
       });
     } else {
-      setStartPoint({
-        url: null,
-        label: "Chapter #1 (resolved from TOC on start)",
-        startNumber: 1,
-      });
+      setActiveStartMode("first");
+      state.startBySeriesIndex = true;
+      if (state.firstChapterUrl) {
+        setStartPoint({
+          url: state.firstChapterUrl,
+          label: "Chapter 1 (First Chapter)",
+          startNumber: 1,
+        });
+      } else {
+        setStartPoint({
+          url: null,
+          label: "Chapter #1 (resolved from TOC on start)",
+          startNumber: 1,
+        });
+      }
     }
   } else if (info.kind === "chapter") {
     const parsedCh = parseChapterDocument(doc, info.canonicalUrl);
@@ -671,6 +731,8 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
     if (parsedCh.rawContentHtml) {
       await cache.saveChapter(parsedCh);
     }
+
+    await refreshNewestCachedChapter(state.seriesId);
 
     await hydrateFromCachedSeries(state.seriesId);
 
@@ -1298,8 +1360,7 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
 });
 
 $("useFirstChBtn").addEventListener("click", () => {
-  $("useFirstChBtn").classList.add("active");
-  $("useContinueChBtn").classList.remove("active");
+  setActiveStartMode("first");
   state.startBySeriesIndex = true;
   const firstUrl = state.firstChapterUrl || state.tocEntries[0]?.url || null;
   setStartPoint({
@@ -1311,12 +1372,23 @@ $("useFirstChBtn").addEventListener("click", () => {
 
 $("useContinueChBtn").addEventListener("click", () => {
   if (!state.continueChapterUrl) return;
-  $("useContinueChBtn").classList.add("active");
-  $("useFirstChBtn").classList.remove("active");
+  setActiveStartMode("continue");
   state.startBySeriesIndex = false;
   setStartPoint({
     url: state.continueChapterUrl,
     label: state.continueChapterLabel || "Continue Reading",
+  });
+});
+
+$("useCachedChBtn").addEventListener("click", () => {
+  const chapter = state.newestCachedChapter;
+  if (!chapter) return;
+  setActiveStartMode("cached");
+  state.startBySeriesIndex = false;
+  setStartPoint({
+    url: chapter.url,
+    label: chapter.title || `Chapter ${chapter.chapterId}`,
+    startNumber: getCachedChapterStartNumber(chapter),
   });
 });
 
@@ -1330,6 +1402,7 @@ $("tocStartSelect").addEventListener("change", (e) => {
   const idx = parseInt(e.target.value, 10);
   const entry = state.tocEntries[idx];
   if (entry) {
+    setActiveStartMode(null);
     state.startBySeriesIndex = false;
     setStartPoint({
       url: entry.url,
@@ -1352,6 +1425,7 @@ $("applyCustomStartBtn").addEventListener("click", () => {
     return;
   }
   showBanner("");
+  setActiveStartMode(null);
   state.startBySeriesIndex = false;
   setStartPoint({
     url: info.canonicalUrl,
@@ -1468,6 +1542,7 @@ $("clearCacheBtn").addEventListener("click", async () => {
   if (!confirm(`Clear locally cached chapters for "${state.title || "this series"}"?`)) return;
   await cache.clearSeriesCache(state.seriesId);
   selectedCacheChapterIds.clear();
+  await refreshNewestCachedChapter();
   await refreshCacheBadges();
   await refreshCacheChapterList();
   showBanner("Cleared local chapter cache for this series.", "info");
