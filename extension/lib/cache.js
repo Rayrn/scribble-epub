@@ -148,4 +148,50 @@ export class ChapterCache {
       tx.onerror = () => reject(tx.error);
     });
   }
+
+  async clearChaptersForSeries(seriesId, chapterIds) {
+    if (!seriesId || !Array.isArray(chapterIds) || chapterIds.length === 0) return 0;
+    const db = await this.open();
+    const keys = [...new Set(chapterIds.map((id) => String(id)))].map((id) =>
+      ChapterCache.chapterKey(String(seriesId), id)
+    );
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(CHAPTERS_STORE, "readwrite");
+      const store = tx.objectStore(CHAPTERS_STORE);
+      for (const key of keys) store.delete(key);
+      tx.oncomplete = () => resolve(keys.length);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async importSeriesArchive(seriesData, chapters) {
+    if (!seriesData?.seriesId || !Array.isArray(chapters)) {
+      throw new Error("Invalid cache archive.");
+    }
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([SERIES_STORE, CHAPTERS_STORE], "readwrite");
+      const seriesStore = tx.objectStore(SERIES_STORE);
+      const getSeries = seriesStore.get(String(seriesData.seriesId));
+      getSeries.onsuccess = () => {
+        seriesStore.put({
+          ...(getSeries.result || {}),
+          ...seriesData,
+          updatedAt: Date.now(),
+        });
+        const chapterStore = tx.objectStore(CHAPTERS_STORE);
+        for (const chapter of chapters) {
+          chapterStore.put({
+            ...chapter,
+            key: ChapterCache.chapterKey(chapter.seriesId, chapter.chapterId),
+            fetchedAt: chapter.fetchedAt || Date.now(),
+          });
+        }
+      };
+      getSeries.onerror = () => tx.abort();
+      tx.oncomplete = () => resolve(chapters.length);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error("Cache import was cancelled."));
+    });
+  }
 }

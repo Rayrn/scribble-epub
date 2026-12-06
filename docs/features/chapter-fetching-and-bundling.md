@@ -37,6 +37,9 @@ Each chapter is sanitised into strict XHTML (`OEBPS/chapters/ch-NNNN.xhtml`) wit
 - Every fetched chapter is stored raw in `IndexedDB` (`scribble-to-epub-cache`) before cleaning.
 - Cached chapters load in `0ms` with zero network traffic if a run is stopped and resumed.
 - **Re-pack All Cached Chapters** rebuilds volumes in under a second when you change `Per EPUB` chunk size or toggle cleanup options.
+- **Export, import or clear specific chapters** manages the currently open series' cache; imports validate and merge chapter records, replacing matching chapter IDs after confirmation.
+- Cache exports are versioned JSON files that can move chapter data between extension installations.
+- **Clear All** deletes all cached chapters and metadata for the currently open series.
 
 ## Where to start
 

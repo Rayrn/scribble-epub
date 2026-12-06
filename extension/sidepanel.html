@@ -245,9 +245,31 @@
           Re-pack All Cached Chapters
         </button>
         <button id="clearCacheBtn" class="btn btn-ghost btn-sm" type="button">
-          Clear Cache
+          Clear All
         </button>
       </div>
+      <details id="cacheManagerDetails" class="cache-manager-details">
+        <summary>Export, import or clear specific chapters</summary>
+        <p class="muted-xs cache-manager-help">
+          Export saves this series' cached chapters as a JSON file. Import merges that file into this series.
+        </p>
+        <div class="field-row cache-manager-actions">
+          <button id="exportCacheBtn" class="btn btn-secondary btn-sm" type="button">Export</button>
+          <button id="importCacheBtn" class="btn btn-secondary btn-sm" type="button">Import</button>
+          <input id="importCacheFileInput" type="file" accept=".json,application/json" hidden />
+        </div>
+        <div class="field-row cache-manager-filter">
+          <input id="cacheChapterFilterInput" type="search" placeholder="Filter cached chapters…" />
+          <button id="selectVisibleCacheBtn" class="btn btn-ghost btn-sm" type="button">Select visible</button>
+        </div>
+        <div id="cacheChapterList" class="cache-chapter-list" role="group" aria-label="Cached chapters"></div>
+        <div class="field-row cache-manager-footer">
+          <span id="cacheSelectionSummary" class="muted-xs" aria-live="polite">0 selected</span>
+          <button id="clearSelectedCacheBtn" class="btn btn-danger btn-sm" type="button" disabled>
+            Clear selected
+          </button>
+        </div>
+      </details>
     </section>
   </main>
 

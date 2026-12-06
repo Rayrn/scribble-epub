@@ -109,6 +109,9 @@ const fetcher = new ScribbleFetcher({
   },
 });
 
+let cacheChapterRecords = [];
+const selectedCacheChapterIds = new Set();
+
 const state = {
   activeTabId: null,
   activeTabUrl: null,
@@ -229,18 +232,246 @@ async function refreshCacheBadges() {
   if (!state.seriesId) {
     $("cachedCountBadge").hidden = true;
     $("cacheCard").hidden = true;
+    cacheChapterRecords = [];
+    selectedCacheChapterIds.clear();
     return;
   }
   const count = await cache.countChaptersForSeries(state.seriesId);
+  $("cacheCard").hidden = false;
+  $("repackCachedBtn").disabled = count === 0 || state.running;
+  $("clearCacheBtn").disabled = count === 0 || state.running;
+  $("exportCacheBtn").disabled = count === 0 || state.running;
+  $("importCacheBtn").disabled = state.running;
   if (count > 0) {
     $("cachedCountBadge").hidden = false;
     $("cachedCountBadge").textContent = `${count} cached`;
-    $("cacheCard").hidden = false;
     $("cacheSummaryLabel").textContent = `${count} chapter${count === 1 ? "" : "s"} stored`;
   } else {
     $("cachedCountBadge").hidden = true;
-    $("cacheCard").hidden = true;
+    $("cacheSummaryLabel").textContent = "No chapters stored";
   }
+  if ($("cacheManagerDetails").open && !state.running) {
+    await refreshCacheChapterList();
+  }
+}
+
+function getVisibleCacheChapters() {
+  const needle = $("cacheChapterFilterInput").value.trim().toLowerCase();
+  return cacheChapterRecords.filter((chapter) => {
+    const title = String(chapter.title || "");
+    return !needle || title.toLowerCase().includes(needle) || String(chapter.chapterId).includes(needle);
+  });
+}
+
+function renderCacheChapterList() {
+  const list = $("cacheChapterList");
+  list.replaceChildren();
+  const visible = getVisibleCacheChapters();
+  if (visible.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "cache-empty-state";
+    empty.textContent = cacheChapterRecords.length === 0
+      ? "No cached chapters for this series yet."
+      : "No chapters match this filter.";
+    list.appendChild(empty);
+  }
+
+  for (const chapter of visible) {
+    const chapterId = String(chapter.chapterId);
+    const label = document.createElement("label");
+    label.className = "cache-chapter-row";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = selectedCacheChapterIds.has(chapterId);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedCacheChapterIds.add(chapterId);
+      else selectedCacheChapterIds.delete(chapterId);
+      updateCacheSelectionControls();
+    });
+    const title = document.createElement("span");
+    const number = extractChapterNumberFromTitle(chapter.title);
+    title.textContent = `${number ? `Ch. ${number} · ` : ""}${chapter.title || `Chapter ${chapterId}`}`;
+    label.append(checkbox, title);
+    list.appendChild(label);
+  }
+
+  const allVisibleSelected = visible.length > 0 && visible.every((chapter) =>
+    selectedCacheChapterIds.has(String(chapter.chapterId))
+  );
+  $("selectVisibleCacheBtn").textContent = allVisibleSelected ? "Deselect visible" : "Select visible";
+  updateCacheSelectionControls();
+}
+
+function updateCacheSelectionControls() {
+  const selectionCount = selectedCacheChapterIds.size;
+  $("cacheSelectionSummary").textContent = `${selectionCount} selected`;
+  $("clearSelectedCacheBtn").disabled = selectionCount === 0 || state.running;
+  $("selectVisibleCacheBtn").disabled = getVisibleCacheChapters().length === 0 || state.running;
+}
+
+async function refreshCacheChapterList() {
+  if (!state.seriesId) {
+    cacheChapterRecords = [];
+    selectedCacheChapterIds.clear();
+    renderCacheChapterList();
+    return;
+  }
+  cacheChapterRecords = await cache.getChaptersForSeries(state.seriesId);
+  cacheChapterRecords.sort((a, b) => {
+    const aNumber = extractChapterNumberFromTitle(a.title);
+    const bNumber = extractChapterNumberFromTitle(b.title);
+    if (aNumber != null && bNumber != null && aNumber !== bNumber) return aNumber - bNumber;
+    return (Number(a.chapterId) || 0) - (Number(b.chapterId) || 0);
+  });
+  const cachedIds = new Set(cacheChapterRecords.map((chapter) => String(chapter.chapterId)));
+  for (const id of selectedCacheChapterIds) {
+    if (!cachedIds.has(id)) selectedCacheChapterIds.delete(id);
+  }
+  renderCacheChapterList();
+}
+
+function buildCacheArchiveSeriesRecord(series) {
+  const seriesId = String(series.seriesId);
+  const classified = classifyScribbleUrl(series.seriesUrl || "");
+  return {
+    seriesId,
+    seriesUrl: classified.kind === "series" && classified.seriesId === seriesId
+      ? classified.canonicalUrl
+      : `https://www.scribblehub.com/series/${seriesId}/`,
+    title: String(series.title || "Untitled Series"),
+    author: String(series.author || "Unknown Author"),
+    coverUrl: String(series.coverUrl || ""),
+    description: String(series.description || ""),
+    genres: Array.isArray(series.genres) ? series.genres.map(String) : [],
+    totalChapters: Number(series.totalChapters) || null,
+  };
+}
+
+async function handleExportSeriesCache() {
+  if (!state.seriesId || state.running) return;
+  const chapters = await cache.getChaptersForSeries(state.seriesId);
+  if (chapters.length === 0) {
+    showBanner("There are no cached chapters for this series to export.", "info");
+    return;
+  }
+  const series = await cache.getSeries(state.seriesId) || {
+    seriesId: state.seriesId,
+    seriesUrl: state.seriesUrl,
+    title: state.title,
+    author: state.author,
+    coverUrl: state.coverUrl,
+    description: state.description,
+    genres: state.genres,
+    totalChapters: state.totalChapters,
+  };
+  const archive = {
+    format: "scribble-hub-to-epub-cache",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    series: buildCacheArchiveSeriesRecord(series),
+    chapters,
+  };
+  const filename = `${sanitizeFilename(series.title || `scribblehub-${state.seriesId}`)}-cache.json`;
+  const objectUrl = URL.createObjectURL(new Blob([JSON.stringify(archive, null, 2)], {
+    type: "application/json",
+  }));
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  showBanner(`Exported ${chapters.length} cached chapter(s) for ${series.title || "this series"}.`, "success");
+}
+
+function validateCacheArchive(archive) {
+  if (archive?.format !== "scribble-hub-to-epub-cache" || archive.version !== 1) {
+    throw new Error("This is not a supported Scribble Hub to EPUB cache export.");
+  }
+  const seriesId = String(archive.series?.seriesId || "");
+  if (!/^\d+$/.test(seriesId) || !Array.isArray(archive.chapters) || archive.chapters.length === 0) {
+    throw new Error("The cache export is missing its series or chapter data.");
+  }
+  if (seriesId !== String(state.seriesId)) {
+    throw new Error("Open the matching Scribble Hub series before importing this cache file.");
+  }
+
+  const series = buildCacheArchiveSeriesRecord(archive.series);
+  const seenChapterIds = new Set();
+  const chapters = archive.chapters.map((chapter) => {
+    const chapterId = String(chapter?.chapterId || "");
+    const classified = classifyScribbleUrl(String(chapter?.url || ""));
+    if (
+      String(chapter?.seriesId || "") !== seriesId ||
+      !/^\d+$/.test(chapterId) ||
+      seenChapterIds.has(chapterId) ||
+      classified.kind !== "chapter" ||
+      classified.seriesId !== seriesId ||
+      classified.chapterId !== chapterId ||
+      typeof chapter.rawContentHtml !== "string"
+    ) {
+      throw new Error("The cache export contains a malformed or mismatched chapter record.");
+    }
+    seenChapterIds.add(chapterId);
+    const optionalChapterUrl = (url) => {
+      const info = classifyScribbleUrl(String(url || ""));
+      return info.kind === "chapter" && info.seriesId === seriesId ? info.canonicalUrl : null;
+    };
+    return {
+      seriesId,
+      chapterId,
+      url: classified.canonicalUrl,
+      title: String(chapter.title || `Chapter ${chapterId}`),
+      seriesTitle: String(chapter.seriesTitle || series.title),
+      seriesUrl: series.seriesUrl,
+      author: String(chapter.author || series.author),
+      rawContentHtml: chapter.rawContentHtml,
+      wordCount: Number(chapter.wordCount) || 0,
+      nextUrl: optionalChapterUrl(chapter.nextUrl),
+      prevUrl: optionalChapterUrl(chapter.prevUrl),
+      fetchedAt: Number(chapter.fetchedAt) || Date.now(),
+    };
+  });
+  return { series, chapters };
+}
+
+async function handleImportSeriesCache(event) {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file || !state.seriesId || state.running) return;
+  try {
+    const archive = JSON.parse(await file.text());
+    if (state.running) throw new Error("Wait for the current download to finish before importing cache data.");
+    const { series, chapters } = validateCacheArchive(archive);
+    const existingIds = new Set(
+      (await cache.getChaptersForSeries(state.seriesId)).map((chapter) => String(chapter.chapterId))
+    );
+    const replacements = chapters.filter((chapter) => existingIds.has(chapter.chapterId)).length;
+    const detail = replacements > 0
+      ? ` ${replacements} matching cached chapter(s) will be replaced.`
+      : "";
+    if (!confirm(`Import ${chapters.length} chapter(s) for "${series.title}"?${detail}`)) return;
+    await cache.importSeriesArchive(series, chapters);
+    await hydrateFromCachedSeries(state.seriesId);
+    await refreshCacheBadges();
+    await refreshCacheChapterList();
+    showBanner(`Imported ${chapters.length} cached chapter(s) for ${series.title}.`, "success");
+  } catch (err) {
+    showBanner(`Cache import failed: ${err.message}`, "error");
+  }
+}
+
+async function handleClearSelectedCache() {
+  if (!state.seriesId || state.running) return;
+  const chapterIds = [...selectedCacheChapterIds];
+  if (chapterIds.length === 0) return;
+  if (!confirm(`Clear ${chapterIds.length} selected cached chapter(s) for "${state.title || "this series"}"?`)) {
+    return;
+  }
+  const removed = await cache.clearChaptersForSeries(state.seriesId, chapterIds);
+  selectedCacheChapterIds.clear();
+  await refreshCacheBadges();
+  await refreshCacheChapterList();
+  showBanner(`Cleared ${removed} selected cached chapter(s).`, "info");
 }
 
 function setStartPoint({ url, label, startNumber = null }) {
@@ -359,6 +590,7 @@ async function hydrateFromCachedSeries(seriesId) {
 }
 
 async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
+  const previousSeriesId = state.seriesId;
   const info = classifyScribbleUrl(url);
   if (info.kind === "other") {
     showBanner("Open a Scribble Hub series or chapter page first.", "error");
@@ -449,6 +681,10 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
     });
   }
 
+  if (previousSeriesId !== state.seriesId) {
+    selectedCacheChapterIds.clear();
+    $("cacheChapterFilterInput").value = "";
+  }
   renderStoryState();
 }
 
@@ -1195,11 +1431,44 @@ $("repackCachedBtn").addEventListener("click", handleRepackCached);
 
 $("clearVolumesBtn").addEventListener("click", clearGeneratedVolumes);
 
+$("cacheManagerDetails").addEventListener("toggle", () => {
+  if ($("cacheManagerDetails").open) {
+    refreshCacheChapterList().catch((err) => showBanner(`Could not load cached chapter list: ${err.message}`, "error"));
+  }
+});
+
+$("cacheChapterFilterInput").addEventListener("input", renderCacheChapterList);
+
+$("selectVisibleCacheBtn").addEventListener("click", () => {
+  const visible = getVisibleCacheChapters();
+  const allSelected = visible.length > 0 && visible.every((chapter) =>
+    selectedCacheChapterIds.has(String(chapter.chapterId))
+  );
+  for (const chapter of visible) {
+    const chapterId = String(chapter.chapterId);
+    if (allSelected) selectedCacheChapterIds.delete(chapterId);
+    else selectedCacheChapterIds.add(chapterId);
+  }
+  renderCacheChapterList();
+});
+
+$("exportCacheBtn").addEventListener("click", () => {
+  handleExportSeriesCache().catch((err) => showBanner(`Cache export failed: ${err.message}`, "error"));
+});
+
+$("importCacheBtn").addEventListener("click", () => $("importCacheFileInput").click());
+$("importCacheFileInput").addEventListener("change", handleImportSeriesCache);
+$("clearSelectedCacheBtn").addEventListener("click", () => {
+  handleClearSelectedCache().catch((err) => showBanner(`Could not clear selected chapters: ${err.message}`, "error"));
+});
+
 $("clearCacheBtn").addEventListener("click", async () => {
-  if (!state.seriesId) return;
+  if (!state.seriesId || state.running) return;
   if (!confirm(`Clear locally cached chapters for "${state.title || "this series"}"?`)) return;
   await cache.clearSeriesCache(state.seriesId);
+  selectedCacheChapterIds.clear();
   await refreshCacheBadges();
+  await refreshCacheChapterList();
   showBanner("Cleared local chapter cache for this series.", "info");
 });
 
