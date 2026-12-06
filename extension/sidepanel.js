@@ -23,6 +23,8 @@ const queuedContextMessages = [];
 const pendingDownloads = new Map();
 let downloadRequestId = 0;
 let runnerStatus = null;
+let backgroundVolumeSignature = null;
+let lastAppliedRunnerContextKey = null;
 
 function connectContextPort() {
   if (contextPortReady) return true;
@@ -182,17 +184,25 @@ let updateInProgress = false;
 
 function syncUpdateButtonDisabledState() {
   $("updateExtBtn").disabled = state.running || updateInProgress;
+  $("startRunBtn").disabled = state.running || updateInProgress;
 }
 
 function applyRemoteRunStatus(status) {
   if (!status) return;
   const wasRunnerRunning = Boolean(runnerStatus?.running);
   runnerStatus = status;
+  const context = status.context;
+  const contextKey = context?.state?.seriesId
+    ? `${context.state.seriesId}|${context.state.startUrl || ""}|${context.startNumber || 1}`
+    : null;
+  if (contextKey && (status.running || !state.seriesId) && contextKey !== lastAppliedRunnerContextKey) {
+    restoreRunnerContext(context);
+    lastAppliedRunnerContextKey = contextKey;
+  }
   const localOperationOwnsUi = Boolean(state.abortController) && !status.running;
   if (!localOperationOwnsUi) {
     state.running = Boolean(status.running) || Boolean(state.abortController);
     syncUpdateButtonDisabledState();
-    $("startRunBtn").disabled = state.running;
     $("stopRunBtn").hidden = !state.running;
     $("progressPanel").hidden = !state.running && !status.detail;
     if (status.running) $("actionCard").hidden = false;
@@ -210,16 +220,28 @@ function applyRemoteRunStatus(status) {
       showBanner("Download is running in the background. You can close this panel and reopen it from the toolbar.", "info");
     } else showBanner("");
   }
-  const localVolumes = state.generatedBlobs.filter((volume) => !volume.background);
-  const backgroundVolumes = (status.volumes || []).map((volume) => ({
-    filename: volume.filename,
-    blobUrl: volume.url,
-    background: true,
-  }));
-  state.generatedBlobs = [...localVolumes, ...backgroundVolumes];
-  renderVolumesList();
+  if (Array.isArray(status.volumes)) {
+    const volumeSignature = status.volumes.map((volume) => `${volume.url}\n${volume.filename}`).join("\n\n");
+    if (volumeSignature !== backgroundVolumeSignature) {
+      const localVolumes = state.generatedBlobs.filter((volume) => !volume.background);
+      const backgroundVolumes = status.volumes.map((volume) => ({
+        filename: volume.filename,
+        blobUrl: volume.url,
+        background: true,
+      }));
+      state.generatedBlobs = [...localVolumes, ...backgroundVolumes];
+      backgroundVolumeSignature = volumeSignature;
+      renderVolumesList();
+    }
+  }
   if (wasRunnerRunning && !status.running) {
-    refreshCacheBadges().catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
+    const seriesId = state.seriesId;
+    hydrateFromCachedSeries(seriesId)
+      .then(() => {
+        if (state.seriesId !== seriesId) return;
+        renderStoryState();
+      })
+      .catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
   }
 }
 
@@ -667,6 +689,47 @@ function renderStoryState() {
   refreshCacheBadges();
 }
 
+function restoreRunnerContext(context) {
+  const runState = context?.state;
+  if (!runState?.seriesId) return;
+  const seriesChanged = state.seriesId !== runState.seriesId;
+  if (seriesChanged) {
+    state.tocEntries = [];
+    selectedCacheChapterIds.clear();
+    $("cacheChapterFilterInput").value = "";
+    $("tocPickerWrap").hidden = true;
+  }
+  for (const key of [
+    "mode", "seriesId", "seriesUrl", "title", "author", "coverUrl", "description", "genres",
+    "totalChapters", "firstChapterUrl", "continueChapterUrl", "continueChapterLabel",
+    "startBySeriesIndex", "startUrl", "startLabel", "grabAllRemaining",
+  ]) {
+    if (Object.hasOwn(runState, key)) state[key] = runState[key];
+  }
+  $("startNumberInput").value = context.startNumber || 1;
+  if (context.totalToGrab) $("totalToGrabInput").value = context.totalToGrab;
+  if (context.chunkSize) $("chunkSizeInput").value = context.chunkSize;
+  $("startChapterLabel").textContent = state.startLabel || state.startUrl || "—";
+  renderStoryState();
+  const applyOverrides = () => {
+    if (context.titleOverride) $("titleInput").value = context.titleOverride;
+    if (context.authorOverride) $("authorInput").value = context.authorOverride;
+  };
+  applyOverrides();
+  if (seriesChanged) {
+    const seriesId = runState.seriesId;
+    hydrateFromCachedSeries(seriesId).then(() => {
+      if (state.seriesId !== seriesId) return;
+      if (state.tocEntries.length > 0) {
+        $("tocPickerWrap").hidden = false;
+        renderTocDropdown($("tocFilterInput").value);
+      }
+      renderStoryState();
+      applyOverrides();
+    }).catch(() => {});
+  }
+}
+
 function renderTocDropdown(filterText = "") {
   const select = $("tocStartSelect");
   select.innerHTML = "";
@@ -866,6 +929,12 @@ async function detectActiveTab({ silentIfNonScribble = false } = {}) {
       throw new Error("Could not read active tab HTML.");
     }
 
+    if (
+      runnerStatus?.running &&
+      runnerStatus.context?.state?.seriesId &&
+      runnerStatus.context.state.seriesId !== info.seriesId
+    ) return;
+
     const doc = parseSafeHtml(inj.result.html);
     await applyParsedDocument(doc, inj.result.href, inj.result.html, tab.id);
   } catch (err) {
@@ -1011,12 +1080,13 @@ function buildBackgroundRunConfig() {
 }
 
 async function launchBackgroundRun() {
-  if (state.running) return;
+  if (state.running || updateInProgress) return;
   if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
   }
   await savePrefs();
+  if (state.running || updateInProgress) return;
   $("startRunBtn").disabled = true;
   $("updateExtBtn").disabled = true;
   showBanner("Starting background download…", "info");
@@ -1087,7 +1157,7 @@ async function handleLoadFullToc() {
     await fetcher.clearNavigationHeaders();
     $("waitCountdownText").hidden = true;
     state.abortController = null;
-    if (runnerStatus) applyRemoteRunStatus(runnerStatus);
+    if (runnerStatus?.running) applyRemoteRunStatus(runnerStatus);
     else {
       state.running = false;
       syncUpdateButtonDisabledState();

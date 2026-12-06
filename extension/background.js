@@ -7,7 +7,11 @@ let runnerStatus = {
   volumes: [],
 };
 let pendingRunnerStart = false;
-let creatingRunner = null;
+let pendingRunnerStartDispatched = false;
+let pendingRunnerStartToken = null;
+let startingRunnerRequestToken = null;
+let runnerStartToken = 0;
+let runnerLifecycleQueue = Promise.resolve();
 let restoringRunnerStatus = null;
 let hasFreshRunnerStatus = false;
 let lastStatusPersistAt = 0;
@@ -94,7 +98,11 @@ chrome.runtime.onConnect.addListener((port) => {
           };
         } else {
           runnerStatus = { ...runnerStatus, ...reportedStatus };
-          if (reportedStatus.running) pendingRunnerStart = false;
+          if (reportedStatus.running) {
+            pendingRunnerStart = false;
+            pendingRunnerStartDispatched = false;
+            pendingRunnerStartToken = null;
+          }
         }
         persistRunnerStatus(!runnerStatus.running);
         updateActionBadge(runnerStatus);
@@ -125,19 +133,32 @@ chrome.runtime.onConnect.addListener((port) => {
     });
     port.onMessage.addListener(async (message) => {
       let ownsPendingRunnerStart = false;
+      let startRequestToken = null;
       try {
         if (message?.type === "START_RUN") {
-          await restoreRunnerStatus();
-          if (runnerStatus.running || pendingRunnerStart) {
+          if (startingRunnerRequestToken !== null || runnerStatus.running || pendingRunnerStart) {
             throw new Error("A background download is already running.");
           }
+          const startToken = ++runnerStartToken;
+          startRequestToken = startToken;
+          startingRunnerRequestToken = startToken;
+          await restoreRunnerStatus();
+          if (startingRunnerRequestToken !== startToken) return;
+          if (runnerStatus.running || pendingRunnerStart) {
+            startingRunnerRequestToken = null;
+            throw new Error("A background download is already running.");
+          }
+          startingRunnerRequestToken = null;
           pendingRunnerStart = true;
+          pendingRunnerStartDispatched = false;
+          pendingRunnerStartToken = startToken;
           ownsPendingRunnerStart = true;
           runnerStatus = {
             ...runnerStatus,
             running: true,
             countText: "Preparing…",
             detail: "Starting background download…",
+            context: getRunnerContext(message.config),
           };
           await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
           lastStatusPersistAt = Date.now();
@@ -145,8 +166,21 @@ chrome.runtime.onConnect.addListener((port) => {
           broadcastRunnerStatus();
           await ensureOffscreenRunner();
           await waitForRunner();
+          if (pendingRunnerStartToken !== startToken || !pendingRunnerStart) return;
+          pendingRunnerStartDispatched = true;
           runnerPort.postMessage({ type: "START_RUN", config: message.config });
         } else if (message?.type === "STOP_RUN") {
+          if (startingRunnerRequestToken !== null) {
+            startingRunnerRequestToken = null;
+          } else if (pendingRunnerStart && !pendingRunnerStartDispatched) {
+            pendingRunnerStart = false;
+            pendingRunnerStartToken = null;
+            runnerStatus = { ...runnerStatus, running: false, detail: "Background start cancelled." };
+            persistRunnerStatus(true);
+            updateActionBadge(runnerStatus);
+            broadcastRunnerStatus();
+            closeOffscreenRunner();
+          }
           runnerPort?.postMessage({ type: "STOP_RUN" });
         } else if (message?.type === "DOWNLOAD") {
           await downloadBlob(message, port);
@@ -154,8 +188,13 @@ chrome.runtime.onConnect.addListener((port) => {
           runnerPort?.postMessage({ type: "CLEAR_VOLUMES" });
         }
       } catch (err) {
+        if (startRequestToken !== null && startingRunnerRequestToken === startRequestToken) {
+          startingRunnerRequestToken = null;
+        }
         if (ownsPendingRunnerStart && pendingRunnerStart) {
           pendingRunnerStart = false;
+          pendingRunnerStartDispatched = false;
+          pendingRunnerStartToken = null;
           runnerStatus = { ...runnerStatus, running: false, detail: err?.message || String(err) };
           persistRunnerStatus(true);
           updateActionBadge(runnerStatus);
@@ -172,17 +211,14 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 async function ensureOffscreenRunner() {
-  if (await chrome.offscreen.hasDocument()) return;
-  if (!creatingRunner) {
-    creatingRunner = chrome.offscreen.createDocument({
+  await queueRunnerLifecycle(async () => {
+    if (await chrome.offscreen.hasDocument()) return;
+    await chrome.offscreen.createDocument({
       url: "offscreen.html",
       reasons: ["DOM_PARSER", "BLOBS"],
       justification: "Keep chapter parsing and EPUB generation running after the side panel closes, including its EPUB Blob URLs.",
-    }).finally(() => {
-      creatingRunner = null;
     });
-  }
-  await creatingRunner;
+  });
 }
 
 async function waitForRunner() {
@@ -193,17 +229,75 @@ async function waitForRunner() {
 }
 
 async function closeOffscreenRunner() {
-  if (runnerStatus.running || sidePanelPorts.size > 0) return;
-  try {
-    if (await chrome.offscreen.hasDocument()) {
-      runnerPort?.postMessage({ type: "CLOSE_RUNNER" });
-      await chrome.offscreen.closeDocument();
+  await queueRunnerLifecycle(async () => {
+    if (runnerStatus.running || pendingRunnerStart || sidePanelPorts.size > 0) return;
+    try {
+      const hasDocument = await chrome.offscreen.hasDocument();
+      if (runnerStatus.running || pendingRunnerStart || sidePanelPorts.size > 0) return;
+      if (hasDocument) {
+        runnerPort?.postMessage({ type: "CLOSE_RUNNER" });
+        await chrome.offscreen.closeDocument();
+      }
+      if (runnerStatus.running || pendingRunnerStart || sidePanelPorts.size > 0) return;
+      runnerStatus = { ...runnerStatus, volumes: [] };
+      await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
+    } catch (err) {
+      console.warn("Failed to close background runner:", err);
     }
-    runnerStatus = { ...runnerStatus, volumes: [] };
-    await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
-  } catch (err) {
-    console.warn("Failed to close background runner:", err);
-  }
+  });
+}
+
+function queueRunnerLifecycle(operation) {
+  const result = runnerLifecycleQueue.then(operation, operation);
+  runnerLifecycleQueue = result.catch(() => {});
+  return result;
+}
+
+function getRunnerContext(config = {}) {
+  const state = config.state || {};
+  const {
+    mode,
+    seriesId,
+    seriesUrl,
+    title,
+    author,
+    coverUrl,
+    description,
+    genres,
+    totalChapters,
+    firstChapterUrl,
+    continueChapterUrl,
+    continueChapterLabel,
+    startBySeriesIndex,
+    startUrl,
+    startLabel,
+    grabAllRemaining,
+  } = state;
+  return {
+    state: {
+      mode,
+      seriesId,
+      seriesUrl,
+      title,
+      author,
+      coverUrl,
+      description,
+      genres,
+      totalChapters,
+      firstChapterUrl,
+      continueChapterUrl,
+      continueChapterLabel,
+      startBySeriesIndex,
+      startUrl,
+      startLabel,
+      grabAllRemaining,
+    },
+    startNumber: config.startNumber,
+    totalToGrab: config.totalToGrab,
+    chunkSize: config.chunkSize,
+    titleOverride: config.titleOverride,
+    authorOverride: config.authorOverride,
+  };
 }
 
 async function restoreRunnerStatus() {
