@@ -2,6 +2,8 @@
  * Scribble Hub URL classification, DOM extraction, and polite network fetcher.
  */
 
+import { parseSafeHtml } from "./safe-html.js";
+
 export const DNR_RULE_ID = 7701;
 export const DEFAULT_DELAY_MS = 7500;
 
@@ -522,7 +524,7 @@ export class ScribbleFetcher {
     });
 
     const html = await response.text();
-    const doc = new DOMParser().parseFromString(html, "text/html");
+    const doc = parseSafeHtml(html);
 
     if (detectSecurityChallenge(doc, response.status)) {
       throw new ChallengeBlockedError(
@@ -721,7 +723,7 @@ export class ScribbleFetcher {
         });
 
         if (injResult?.result) {
-          const ajaxDoc = new DOMParser().parseFromString(injResult.result, "text/html");
+          const ajaxDoc = parseSafeHtml(injResult.result);
           const ajaxEntries = parseTocEntriesFromDoc(ajaxDoc, baseUrl);
           if (
             ajaxEntries.length > 0 &&

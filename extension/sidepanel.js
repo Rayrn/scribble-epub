@@ -1,4 +1,5 @@
 import { ChapterCache } from "./lib/cache.js";
+import { parseSafeHtml } from "./lib/safe-html.js";
 import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "./lib/epub.js";
 import {
   checkLatestRelease,
@@ -720,7 +721,7 @@ async function detectActiveTab({ silentIfNonScribble = false } = {}) {
       throw new Error("Could not read active tab HTML.");
     }
 
-    const doc = new DOMParser().parseFromString(inj.result.html, "text/html");
+    const doc = parseSafeHtml(inj.result.html);
     await applyParsedDocument(doc, inj.result.href, inj.result.html, tab.id);
   } catch (err) {
     if (!silentIfNonScribble) {
@@ -927,7 +928,7 @@ async function runFetchAndBundle() {
           state.activeTabHtml &&
           (!rawTabTocParam || rawTabTocParam === "1");
         const initialDoc = isPageOneTab
-          ? new DOMParser().parseFromString(state.activeTabHtml, "text/html")
+          ? parseSafeHtml(state.activeTabHtml)
           : null;
         const resolved = await fetcher.resolveSeriesChapterByIndex({
           seriesUrl: state.seriesUrl,
@@ -1145,7 +1146,7 @@ async function handleLoadFullToc() {
   try {
     const initialDoc =
       state.activeTabUrl === state.seriesUrl && state.activeTabHtml
-        ? new DOMParser().parseFromString(state.activeTabHtml, "text/html")
+        ? parseSafeHtml(state.activeTabHtml)
         : null;
 
     const entries = await fetcher.fetchSeriesTocOldestFirst({

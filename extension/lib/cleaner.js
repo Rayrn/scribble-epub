@@ -2,6 +2,8 @@
  * ElevenReader / TTS-optimised HTML cleaner and strict XHTML 1.1 / EPUB 3 serializer.
  */
 
+import { parseSafeHtml } from "./safe-html.js";
+
 export const DEFAULT_CLEANER_OPTIONS = {
   removeAuthorNotes: true,
   cleanDividersForTts: true,
@@ -176,7 +178,7 @@ export function cleanChapterToXhtml({
   const cfg = { ...DEFAULT_CLEANER_OPTIONS, ...options };
   const parserFn =
     parseHtml ||
-    ((html) => new DOMParser().parseFromString(html, "text/html"));
+    parseSafeHtml;
 
   const doc = parserFn(`<div id="sh-root">${rawContentHtml || ""}</div>`);
   const root = doc.querySelector("#sh-root") || doc.body;
