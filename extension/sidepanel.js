@@ -19,6 +19,77 @@ import {
 const lifecyclePort = chrome.runtime.connect({ name: "sidepanel-lifecycle" });
 void lifecyclePort;
 
+let liveEtaTracker = null;
+
+function formatEtaDuration(ms) {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, "0")}m`;
+  }
+  if (mins >= 10 || secs === 0) {
+    return `${mins}m`;
+  }
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+function renderLiveEta(currentWaitRemainingMs = null) {
+  const el = document.getElementById("etaText");
+  if (!el || !liveEtaTracker || !liveEtaTracker.knownTotal) {
+    if (el) el.hidden = true;
+    return;
+  }
+
+  const {
+    doneCount,
+    knownTotal,
+    flushedCount,
+    chunkSize,
+    avgStepMs,
+    inFlightWaitTotalMs,
+  } = liveEtaTracker;
+
+  const remainingChapters = Math.max(0, knownTotal - doneCount);
+  if (remainingChapters === 0) {
+    el.hidden = true;
+    return;
+  }
+
+  // Account for portion of the current chapter's polite wait already elapsed
+  let elapsedCurrentStepMs = 0;
+  if (currentWaitRemainingMs != null && inFlightWaitTotalMs > 0) {
+    elapsedCurrentStepMs = Math.max(0, inFlightWaitTotalMs - currentWaitRemainingMs);
+  }
+
+  const totalRemainingMs = Math.max(
+    0,
+    remainingChapters * avgStepMs - elapsedCurrentStepMs
+  );
+
+  const nextVolumeTarget = Math.min(knownTotal, flushedCount + chunkSize);
+  const chaptersToNextVolume = Math.max(0, nextVolumeTarget - doneCount);
+  const nextVolumeMs = Math.max(
+    0,
+    chaptersToNextVolume * avgStepMs - elapsedCurrentStepMs
+  );
+
+  const finishTime = new Date(Date.now() + totalRemainingMs).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  el.hidden = false;
+  el.title = `Estimated finish around ${finishTime}`;
+  if (nextVolumeTarget < knownTotal && chaptersToNextVolume > 0) {
+    el.textContent = `· ETA ~${formatEtaDuration(totalRemainingMs)} (Next EPUB ~${formatEtaDuration(nextVolumeMs)})`;
+  } else {
+    el.textContent = `· ETA ~${formatEtaDuration(totalRemainingMs)}`;
+  }
+}
+
 const cache = new ChapterCache();
 const fetcher = new ScribbleFetcher({
   delayMs: DEFAULT_DELAY_MS,
@@ -28,6 +99,10 @@ const fetcher = new ScribbleFetcher({
     if (ms > 0) {
       el.hidden = false;
       el.textContent = `Polite wait ${(ms / 1000).toFixed(1)}s`;
+      if (liveEtaTracker && ms > liveEtaTracker.inFlightWaitTotalMs) {
+        liveEtaTracker.inFlightWaitTotalMs = ms;
+      }
+      renderLiveEta(ms);
     } else {
       el.hidden = true;
     }
@@ -144,7 +219,9 @@ function updateVolumePreviewHint() {
 
   const volCount = Math.ceil(grabCount / chunkSize);
   const endNum = startNum + grabCount - 1;
-  $("volumePreviewHint").textContent = `Will output ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, up to ${chunkSize} per book)`;
+  const delaySec = Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5);
+  const estMs = Math.max(0, grabCount - 1) * (delaySec * 1000 + 650) + 800;
+  $("volumePreviewHint").textContent = `Will output ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, up to ${chunkSize} per book) · ~${formatEtaDuration(estMs)} uncached`;
 }
 
 async function refreshCacheBadges() {
@@ -579,8 +656,24 @@ async function runFetchAndBundle() {
     const targetTotalLabel = plannedTocSlice
       ? plannedTocSlice.length
       : state.grabAllRemaining
-      ? "All"
+      ? state.totalChapters
+        ? Math.max(1, state.totalChapters - startNumber + 1)
+        : "All"
       : maxChapters;
+
+    const baselineStepMs = fetcher.delayMs + 650;
+    let networkFetchedCount = 0;
+    let networkTotalElapsedMs = 0;
+
+    liveEtaTracker = {
+      doneCount: 0,
+      knownTotal: typeof targetTotalLabel === "number" ? targetTotalLabel : null,
+      flushedCount: 0,
+      chunkSize,
+      avgStepMs: baselineStepMs,
+      inFlightWaitTotalMs: 0,
+    };
+    renderLiveEta();
 
     let currentUrl = state.startUrl;
     let refererUrl = state.seriesUrl || "https://www.scribblehub.com/";
@@ -604,6 +697,8 @@ async function runFetchAndBundle() {
       if (chapterRecord?.rawContentHtml && !needsNextUrlRefresh) {
         fromCache = true;
       } else {
+        liveEtaTracker.inFlightWaitTotalMs = 0;
+        const fetchStartedAt = Date.now();
         setProgress(
           collected.length,
           targetTotalLabel,
@@ -613,6 +708,17 @@ async function runFetchAndBundle() {
           referer: refererUrl,
           signal: ac.signal,
         });
+        const stepDurationMs = Date.now() - fetchStartedAt;
+        // First network request skips polite delay, so measure steady-state step pace from subsequent fetches
+        if (networkFetchedCount > 0 || stepDurationMs >= fetcher.delayMs * 0.7) {
+          networkTotalElapsedMs += stepDurationMs;
+          networkFetchedCount += 1;
+          liveEtaTracker.avgStepMs = Math.round(
+            0.3 * baselineStepMs + 0.7 * (networkTotalElapsedMs / networkFetchedCount)
+          );
+        } else {
+          networkFetchedCount += 1;
+        }
         const parsed = parseChapterDocument(doc, targetUrl);
         if (!parsed.seriesId && state.seriesId) parsed.seriesId = state.seriesId;
         if (!state.seriesId && parsed.seriesId) state.seriesId = parsed.seriesId;
@@ -626,6 +732,9 @@ async function runFetchAndBundle() {
 
       refererUrl = targetUrl;
       collected.push(chapterRecord);
+      liveEtaTracker.doneCount = collected.length;
+      liveEtaTracker.inFlightWaitTotalMs = 0;
+      renderLiveEta();
 
       setProgress(
         collected.length,
@@ -649,6 +758,10 @@ async function runFetchAndBundle() {
         setProgress(collected.length, targetTotalLabel, `Packing ${vol.filename}…`);
         await emitVolume(vol, coverAsset);
         flushedCount += chunkSize;
+        if (liveEtaTracker) {
+          liveEtaTracker.flushedCount = flushedCount;
+          renderLiveEta();
+        }
       }
 
       if (plannedTocSlice) {
@@ -706,6 +819,8 @@ async function runFetchAndBundle() {
       showBanner(`Error: ${err?.message || err}`, "error");
     }
   } finally {
+    liveEtaTracker = null;
+    $("etaText").hidden = true;
     await fetcher.clearNavigationHeaders();
     $("waitCountdownText").hidden = true;
     state.running = false;
@@ -775,6 +890,8 @@ async function handleLoadFullToc() {
       showBanner(`TOC load failed: ${err.message}`, "error");
     }
   } finally {
+    liveEtaTracker = null;
+    $("etaText").hidden = true;
     await fetcher.clearNavigationHeaders();
     $("waitCountdownText").hidden = true;
     state.running = false;
@@ -872,6 +989,8 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
   } catch (err) {
     showBanner(`Failed to load URL: ${err.message}`, "error");
   } finally {
+    liveEtaTracker = null;
+    $("etaText").hidden = true;
     await fetcher.clearNavigationHeaders();
   }
 });

@@ -560,12 +560,27 @@ code {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
   margin-bottom: 6px;
+}
+
+.progress-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
 }
 
 .progress-count {
   font-weight: 700;
   font-size: 12px;
+}
+
+.eta-text {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
 }
 
 .wait-pill {
