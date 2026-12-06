@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  ScribbleFetcher, detectSecurityChallenge, classifyScribbleUrl,
+  extractChapterNumberFromTitle, normalizeTocOldestFirst,
+  parseChapterDocument, parseSeriesDocument, parseTocEntriesFromDoc,
+} from "../extension/lib/scribblehub.js";
+import { parseMiniHtml } from "./helpers/mini-dom.js";
+
+test("classifyScribbleUrl parses series and chapter URLs accurately", () => {
+  const s = classifyScribbleUrl(
+    "https://www.scribblehub.com/series/411747/rebirth-of-the-nephilim/?toc=2#comment"
+  );
+  assert.equal(s.kind, "series");
+  assert.equal(s.seriesId, "411747");
+  assert.equal(s.slug, "rebirth-of-the-nephilim");
+  assert.equal(
+    s.canonicalUrl,
+    "https://www.scribblehub.com/series/411747/rebirth-of-the-nephilim/"
+  );
+
+  const c = classifyScribbleUrl(
+    "https://www.scribblehub.com/read/411747-rebirth-of-the-nephilim/chapter/411755/"
+  );
+  assert.equal(c.kind, "chapter");
+  assert.equal(c.seriesId, "411747");
+  assert.equal(c.chapterId, "411755");
+  assert.equal(
+    c.inferredSeriesUrl,
+    "https://www.scribblehub.com/series/411747/rebirth-of-the-nephilim/"
+  );
+
+  assert.equal(classifyScribbleUrl("https://example.com/foo").kind, "other");
+  assert.equal(classifyScribbleUrl("not a URL").kind, "other");
+  assert.equal(classifyScribbleUrl("https://scribblehub.com/account/").kind, "other");
+  assert.equal(extractChapterNumberFromTitle("Chapter 3.5: The Return"), 3.5);
+  assert.equal(extractChapterNumberFromTitle("Interlude: No number"), null);
+});
+
+test("parse chapter pages and TOC entries while ignoring unrelated or disabled links", () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const chapterUrl = "https://www.scribblehub.com/read/411747-story/chapter/1002/";
+  const doc = parseMiniHtml(`
+    <ol class="toc_ol">
+      <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1002/">Chapter 2: Second</a></li>
+      <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter 1: First</a></li>
+      <li><a class="toc_a" href="https://example.com/chapter/3/">Off-site</a></li>
+      <li><a class="toc_a">Missing URL</a></li>
+    </ol>
+    <div class="chapter-title"> Chapter 2: Second </div>
+    <div class="chp_byauthor">
+      <a href="/series/411747/story/">Example Story</a>
+      <a href="/profile/author/">Example Author</a>
+    </div>
+    <div class="fic_row"><p>First paragraph.</p><p>Second paragraph.</p></div>
+    <a class="btn-next" href="/read/411747-story/chapter/1003/">Next</a>
+    <a class="btn-prev disabled" href="/read/411747-story/chapter/1001/">Previous</a>
+  `);
+
+  const toc = parseTocEntriesFromDoc(doc, seriesUrl);
+  assert.deepEqual(toc.map(({ url, order }) => ({ url, order })), [
+    { url: "https://www.scribblehub.com/read/411747-story/chapter/1002/", order: 2 },
+    { url: "https://www.scribblehub.com/read/411747-story/chapter/1001/", order: 1 },
+  ]);
+
+  const chapter = parseChapterDocument(doc, chapterUrl);
+  assert.equal(chapter.title, "Chapter 2: Second");
+  assert.equal(chapter.seriesId, "411747");
+  assert.equal(chapter.seriesTitle, "Example Story");
+  assert.equal(chapter.seriesUrl, seriesUrl);
+  assert.equal(chapter.author, "Example Author");
+  assert.equal(chapter.wordCount, 3);
+  assert.match(chapter.rawContentHtml, /First paragraph/);
+  assert.equal(chapter.nextUrl, "https://www.scribblehub.com/read/411747-story/chapter/1003/");
+  assert.equal(chapter.prevUrl, null);
+});
+
+test("security challenge detection distinguishes story pages from challenge pages", () => {
+  assert.equal(detectSecurityChallenge(parseMiniHtml("<title>Just a moment...</title>")), true);
+  assert.equal(detectSecurityChallenge(parseMiniHtml('<div id="challenge-running"></div>')), true);
+  assert.equal(detectSecurityChallenge(parseMiniHtml('<div class="fic_title">A story</div>')), false);
+  assert.equal(detectSecurityChallenge(parseMiniHtml('<div id="chp_raw">Chapter text</div>'), 403), true);
+});
+
+test("parseSeriesDocument extracts cover, genres, chapter count, and reading links", () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const doc = parseMiniHtml(`
+    <div class="fic_title">Example Story</div>
+    <span class="auth_name_fic">Example Author</span>
+    <div class="fic_image"><img src="/images/cover.jpg"></div>
+    <span class="cnt_toc">1,234</span>
+    <div class="wi_fic_genre"><a class="fic_genre">Fantasy</a><a class="fic_genre">LitRPG</a></div>
+    <div class="read_buttons">
+      <a href="/read/411747-story/chapter/1001/">Start Reading</a>
+      <a href="/read/411747-story/chapter/1234/">Reading</a>
+    </div>
+  `);
+
+  const series = parseSeriesDocument(doc, seriesUrl);
+  assert.equal(series.seriesId, "411747");
+  assert.equal(series.seriesUrl, seriesUrl);
+  assert.equal(series.title, "Example Story");
+  assert.equal(series.author, "Example Author");
+  assert.equal(series.coverUrl, "https://www.scribblehub.com/images/cover.jpg");
+  assert.equal(series.totalChapters, 1234);
+  assert.deepEqual(series.genres, ["Fantasy", "LitRPG"]);
+  assert.equal(series.firstChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1001/");
+  assert.equal(series.continueChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1234/");
+});
+
+test("normalizeTocOldestFirst flips Scribble Hub reverse-chronological TOCs to oldest-first", () => {
+  // Mirrors the exact newest-to-oldest issue from the screenshot (Ch 510 -> 509 -> 508 -> 507)
+  const newestFirst = [
+    {
+      url: "https://www.scribblehub.com/read/411747-rebirth/chapter/90510/",
+      chapterId: "90510",
+      title: "Chapter 510: Meet and Greet",
+      order: null,
+    },
+    {
+      url: "https://www.scribblehub.com/read/411747-rebirth/chapter/90509/",
+      chapterId: "90509",
+      title: "Chapter 509: Falling into Rhythm",
+      order: null,
+    },
+    {
+      url: "https://www.scribblehub.com/read/411747-rebirth/chapter/90508/",
+      chapterId: "90508",
+      title: "Chapter 508: Family Forge",
+      order: null,
+    },
+    {
+      url: "https://www.scribblehub.com/read/411747-rebirth/chapter/90507/",
+      chapterId: "90507",
+      title: "Chapter 507: Philosophy and Iced Tea",
+      order: null,
+    },
+  ];
+
+  const sorted = normalizeTocOldestFirst(newestFirst);
+  assert.deepEqual(
+    sorted.map((e) => e.title),
+    [
+      "Chapter 507: Philosophy and Iced Tea",
+      "Chapter 508: Family Forge",
+      "Chapter 509: Falling into Rhythm",
+      "Chapter 510: Meet and Greet",
+    ]
+  );
+  assert.equal(sorted[0].index, 1);
+  assert.equal(sorted[3].index, 4);
+  assert.equal(extractChapterNumberFromTitle(sorted[0].title), 507);
+});
+
+test("normalizeTocOldestFirst uses explicit order and deduplicates chapter URLs", () => {
+  const newestFirst = [
+    { url: "chapter-3", title: "Chapter 3", order: 3 },
+    { url: "chapter-1", title: "Chapter 1", order: 1 },
+    { url: "chapter-2", title: "Chapter 2", order: 2 },
+    { url: "chapter-2", title: "Duplicate", order: 0 },
+  ];
+
+  const sorted = normalizeTocOldestFirst(newestFirst);
+  assert.deepEqual(sorted.map(({ url, index }) => [url, index]), [
+    ["chapter-1", 1],
+    ["chapter-2", 2],
+    ["chapter-3", 3],
+  ]);
+});
+test("parseSeriesDocument and resolveSeriesChapterByIndex jump to true Chapter 1 instead of page 1 bottom", async () => {
+  // Simulate a 32-chapter series where page 1 only lists the 15 newest chapters (32 down to 18)
+  // and the logged-in button says "Reading" rather than "Read".
+  const page1Links = Array.from({ length: 15 }, (_, i) => {
+    const chNum = 32 - i;
+    return `<li class="toc_w" order="${chNum}"><a class="toc_a" href="https://www.scribblehub.com/read/411747-rebirth/chapter/${1000 + chNum}/">Chapter ${chNum}</a></li>`;
+  }).join("");
+
+  const seriesHtml = `
+    <div class="fic_title">Rebirth of the Nephilim</div>
+    <span class="auth_name_fic">Author</span>
+    <span class="cnt_toc">32</span>
+    <div class="read_buttons">
+      <a href="https://www.scribblehub.com/read/411747-rebirth/chapter/1025/">Reading</a>
+    </div>
+    <ol class="toc_ol">${page1Links}</ol>
+  `;
+
+  const page1Doc = parseMiniHtml(seriesHtml);
+  const parsed = parseSeriesDocument(page1Doc, "https://www.scribblehub.com/series/411747/rebirth/");
+
+  // Must NOT mistake Chapter 18 (bottom of page 1) or "Reading" bookmark for firstChapterUrl!
+  assert.equal(parsed.firstChapterUrl, null);
+  assert.equal(
+    parsed.continueChapterUrl,
+    "https://www.scribblehub.com/read/411747-rebirth/chapter/1025/"
+  );
+
+  // Stub fetchDocument on ScribbleFetcher to verify it jumps directly to ?toc=3 (single request!) for Chapter 1
+  const requestedUrls = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requestedUrls.push(url);
+    assert.equal(url, "https://www.scribblehub.com/series/411747/rebirth/?toc=3");
+    return parseMiniHtml(`
+      <ol class="toc_ol">
+        <li class="toc_w" order="2"><a class="toc_a" href="https://www.scribblehub.com/read/411747-rebirth/chapter/1002/">Chapter 2</a></li>
+        <li class="toc_w" order="1"><a class="toc_a" href="https://www.scribblehub.com/read/411747-rebirth/chapter/1001/">Chapter 1: Beginning</a></li>
+      </ol>
+    `);
+  };
+
+  const ch1 = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: "https://www.scribblehub.com/series/411747/rebirth/",
+    totalChapters: 32,
+    targetIndex: 1,
+    initialDoc: page1Doc,
+  });
+
+  assert.equal(requestedUrls.length, 1);
+  assert.equal(ch1.url, "https://www.scribblehub.com/read/411747-rebirth/chapter/1001/");
+  assert.equal(ch1.title, "Chapter 1: Beginning");
+});

@@ -238,9 +238,10 @@ async function closeOffscreenRunner() {
         runnerPort?.postMessage({ type: "CLOSE_RUNNER" });
         await chrome.offscreen.closeDocument();
       }
-      if (runnerStatus.running || pendingRunnerStart || sidePanelPorts.size > 0) return;
       runnerStatus = { ...runnerStatus, volumes: [] };
       await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
+      updateActionBadge(runnerStatus);
+      broadcastRunnerStatus();
     } catch (err) {
       console.warn("Failed to close background runner:", err);
     }

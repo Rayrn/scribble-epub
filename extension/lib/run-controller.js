@@ -20,6 +20,13 @@ function formatDuration(ms) {
     : `${minutes}m ${String(remainder).padStart(2, "0")}s`;
 }
 
+export function resolveEpubMetadata(state, config) {
+  return {
+    seriesTitle: config.titleOverride || state.title || "Untitled Series",
+    author: config.authorOverride || state.author || "Unknown Author",
+  };
+}
+
 export async function runDownloadJob(config, {
   signal,
   onStatus = () => {},
@@ -88,11 +95,12 @@ export async function runDownloadJob(config, {
   };
 
   const emitVolume = async (volume, cover) => {
+    const metadata = resolveEpubMetadata(state, config);
     const bytes = await buildEpubBytes({
       title: volume.bookTitle,
-      seriesTitle: config.titleOverride || state.title || "Untitled Series",
+      seriesTitle: metadata.seriesTitle,
       volumeIndex: volume.volumeIndex,
-      author: config.authorOverride || state.author || "Unknown Author",
+      author: metadata.author,
       description: state.description,
       genres: state.genres || [],
       language: "en",

@@ -12,6 +12,7 @@ The extension uses vanilla ES modules and native Web Streams compression, with t
 | `extension/offscreen.html` / `extension/offscreen.js` | Standalone Offscreen API entry point and runner message/download bridge. |
 | `extension/sidepanel.js` | Side Panel UI for story selection, run settings, status, cache management, and re-packing cached chapters. |
 | `extension/lib/run-controller.js` | Single chapter-fetch, cache, progress, and EPUB-generation pipeline used by the offscreen runner. |
+| `extension/lib/runner-panel-state.js` | Run-transition and story-scoped cache state helpers used by the Side Panel. |
 | `extension/lib/scribblehub.js` | URL parser, Series/Chapter DOM extractors, oldest-first TOC normaliser, and rate-limited `ScribbleFetcher`. |
 | `extension/lib/cache.js` | `IndexedDB` wrapper storing `series` metadata and raw `chapters` keyed by `seriesId:chapterId` and indexed by URL. |
 | `extension/lib/cleaner.js` | Sanitises raw Scribble Hub HTML for ElevenReader TTS and serialises guaranteed well-formed XHTML. |
@@ -60,6 +61,7 @@ flowchart TD
 - [extension/offscreen.html](../../extension/offscreen.html) - Static entry point required by the Offscreen API.
 - [extension/offscreen.js](../../extension/offscreen.js) - Offscreen runner lifecycle and service-worker message bridge.
 - [extension/lib/run-controller.js](../../extension/lib/run-controller.js) - UI-independent chapter fetch and EPUB job pipeline.
+- [extension/lib/runner-panel-state.js](../../extension/lib/runner-panel-state.js) - Run transition and story-scoped cache state handling.
 - [extension/lib/scribblehub.js](../../extension/lib/scribblehub.js) - `ScribbleFetcher` header chaining, cookie sync, TOC AJAX fast path, and DOM parsers.
 - [extension/lib/epub.js](../../extension/lib/epub.js) - OCF container structure, OPF metadata, `nav.xhtml`, and `toc.ncx` assembly.
 - [extension/lib/zip.js](../../extension/lib/zip.js) - Binary ZIP construction and extraction with `deflate-raw` streams.

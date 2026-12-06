@@ -14,6 +14,17 @@ import {
   parseChapterDocument,
   parseSeriesDocument,
 } from "./lib/scribblehub.js";
+import {
+  applyCachedSeriesIfCurrent,
+  applyNewestCachedChapterIfCurrent,
+  canStartBackgroundRun,
+  compareCachedChapterOrder,
+  getBackgroundVolumeSignature,
+  localOperationOwnsPanel,
+  mergeGeneratedVolumes,
+  resetRunnerSeriesState,
+  restoreContextForNewRunnerRun,
+} from "./lib/runner-panel-state.js";
 
 let contextPort = null;
 let contextPortReady = false;
@@ -24,7 +35,6 @@ const pendingDownloads = new Map();
 let downloadRequestId = 0;
 let runnerStatus = null;
 let backgroundVolumeSignature = null;
-let lastAppliedRunnerContextKey = null;
 
 function connectContextPort() {
   if (contextPortReady) return true;
@@ -183,23 +193,17 @@ const state = {
 let updateInProgress = false;
 
 function syncUpdateButtonDisabledState() {
-  $("updateExtBtn").disabled = state.running || updateInProgress;
-  $("startRunBtn").disabled = state.running || updateInProgress;
+  const canStart = canStartBackgroundRun(state.running, updateInProgress);
+  $("updateExtBtn").disabled = !canStart;
+  $("startRunBtn").disabled = !canStart;
 }
 
 function applyRemoteRunStatus(status) {
   if (!status) return;
   const wasRunnerRunning = Boolean(runnerStatus?.running);
   runnerStatus = status;
-  const context = status.context;
-  const contextKey = context?.state?.seriesId
-    ? `${context.state.seriesId}|${context.state.startUrl || ""}|${context.startNumber || 1}`
-    : null;
-  if (contextKey && (status.running || !state.seriesId) && contextKey !== lastAppliedRunnerContextKey) {
-    restoreRunnerContext(context);
-    lastAppliedRunnerContextKey = contextKey;
-  }
-  const localOperationOwnsUi = Boolean(state.abortController) && !status.running;
+  restoreContextForNewRunnerRun({ running: wasRunnerRunning }, status, restoreRunnerContext);
+  const localOperationOwnsUi = localOperationOwnsPanel(Boolean(state.abortController), status.running);
   if (!localOperationOwnsUi) {
     state.running = Boolean(status.running) || Boolean(state.abortController);
     syncUpdateButtonDisabledState();
@@ -221,23 +225,20 @@ function applyRemoteRunStatus(status) {
     } else showBanner("");
   }
   if (Array.isArray(status.volumes)) {
-    const volumeSignature = status.volumes.map((volume) => `${volume.url}\n${volume.filename}`).join("\n\n");
+    const volumeSignature = getBackgroundVolumeSignature(status.volumes);
     if (volumeSignature !== backgroundVolumeSignature) {
-      const localVolumes = state.generatedBlobs.filter((volume) => !volume.background);
-      const backgroundVolumes = status.volumes.map((volume) => ({
-        filename: volume.filename,
-        blobUrl: volume.url,
-        background: true,
-      }));
-      state.generatedBlobs = [...localVolumes, ...backgroundVolumes];
+      state.generatedBlobs = mergeGeneratedVolumes(state.generatedBlobs, status.volumes);
       backgroundVolumeSignature = volumeSignature;
       renderVolumesList();
     }
   }
   if (wasRunnerRunning && !status.running) {
-    const seriesId = state.seriesId;
+    const seriesId = status.context?.state?.seriesId || state.seriesId;
+    if (state.seriesId !== seriesId) return;
     hydrateFromCachedSeries(seriesId)
-      .then(() => {
+      .then(async (hydrated) => {
+        if (!hydrated || state.seriesId !== seriesId) return;
+        await refreshNewestCachedChapter(seriesId);
         if (state.seriesId !== seriesId) return;
         renderStoryState();
       })
@@ -437,18 +438,6 @@ async function refreshCacheChapterList() {
   renderCacheChapterList();
 }
 
-function compareCachedChapterOrder(a, b) {
-  const aNumber = extractChapterNumberFromTitle(a.title);
-  const bNumber = extractChapterNumberFromTitle(b.title);
-  if (aNumber != null && bNumber != null && aNumber !== bNumber) return aNumber - bNumber;
-
-  const aId = Number(a.chapterId);
-  const bId = Number(b.chapterId);
-  if (Number.isFinite(aId) && Number.isFinite(bId) && aId !== bId) return aId - bId;
-
-  return (Number(a.fetchedAt) || 0) - (Number(b.fetchedAt) || 0);
-}
-
 function getCachedChapterStartNumber(chapter) {
   const titleNumber = extractChapterNumberFromTitle(chapter?.title);
   if (titleNumber != null) return titleNumber;
@@ -470,15 +459,17 @@ function setActiveStartMode(mode) {
 
 async function refreshNewestCachedChapter(seriesId = state.seriesId) {
   if (!seriesId) {
-    state.newestCachedChapter = null;
-    updateCachedStartButton();
+    if (!state.seriesId) {
+      state.newestCachedChapter = null;
+      updateCachedStartButton();
+    }
     return null;
   }
   const chapters = await cache.getChaptersForSeries(seriesId);
-  chapters.sort(compareCachedChapterOrder);
-  state.newestCachedChapter = chapters.at(-1) || null;
+  const result = applyNewestCachedChapterIfCurrent(state, seriesId, state.seriesId, chapters);
+  if (!result.applied) return null;
   updateCachedStartButton();
-  return state.newestCachedChapter;
+  return result.chapter;
 }
 
 function buildCacheArchiveSeriesRecord(series) {
@@ -694,7 +685,7 @@ function restoreRunnerContext(context) {
   if (!runState?.seriesId) return;
   const seriesChanged = state.seriesId !== runState.seriesId;
   if (seriesChanged) {
-    state.tocEntries = [];
+    resetRunnerSeriesState(state);
     selectedCacheChapterIds.clear();
     $("cacheChapterFilterInput").value = "";
     $("tocPickerWrap").hidden = true;
@@ -718,7 +709,9 @@ function restoreRunnerContext(context) {
   applyOverrides();
   if (seriesChanged) {
     const seriesId = runState.seriesId;
-    hydrateFromCachedSeries(seriesId).then(() => {
+    hydrateFromCachedSeries(seriesId).then(async (hydrated) => {
+      if (!hydrated || state.seriesId !== seriesId) return;
+      await refreshNewestCachedChapter(seriesId);
       if (state.seriesId !== seriesId) return;
       if (state.tocEntries.length > 0) {
         $("tocPickerWrap").hidden = false;
@@ -768,22 +761,7 @@ function renderTocDropdown(filterText = "") {
 
 async function hydrateFromCachedSeries(seriesId) {
   const cachedSeries = await cache.getSeries(seriesId);
-  if (!cachedSeries) return;
-  if (!state.title && cachedSeries.title) state.title = cachedSeries.title;
-  if ((!state.author || state.author === "Unknown Author") && cachedSeries.author) {
-    state.author = cachedSeries.author;
-  }
-  if (!state.coverUrl && cachedSeries.coverUrl) state.coverUrl = cachedSeries.coverUrl;
-  if (!state.description && cachedSeries.description) state.description = cachedSeries.description;
-  if ((!state.genres || state.genres.length === 0) && cachedSeries.genres) {
-    state.genres = cachedSeries.genres;
-  }
-  if (!state.totalChapters && cachedSeries.totalChapters) {
-    state.totalChapters = cachedSeries.totalChapters;
-  }
-  if (state.tocEntries.length === 0 && cachedSeries.tocEntries?.length > 0) {
-    state.tocEntries = cachedSeries.tocEntries;
-  }
+  return applyCachedSeriesIfCurrent(state, seriesId, state.seriesId, cachedSeries);
 }
 
 async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
@@ -1080,13 +1058,13 @@ function buildBackgroundRunConfig() {
 }
 
 async function launchBackgroundRun() {
-  if (state.running || updateInProgress) return;
+  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
   if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
   }
   await savePrefs();
-  if (state.running || updateInProgress) return;
+  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
   $("startRunBtn").disabled = true;
   $("updateExtBtn").disabled = true;
   showBanner("Starting background download…", "info");
@@ -1213,7 +1191,7 @@ async function handleRepackCached() {
 $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonScribble: false }));
 
 $("updateExtBtn").addEventListener("click", async (event) => {
-  if (state.running) return;
+  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
   const btn = $("updateExtBtn");
   updateInProgress = true;
   syncUpdateButtonDisabledState();
