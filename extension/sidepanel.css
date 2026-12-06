@@ -257,6 +257,19 @@ h1, h2, h3, h4, p {
   color: var(--text-muted);
 }
 
+.cleanup-details summary {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  cursor: pointer;
+  user-select: none;
+}
+
+.cleanup-details .toggle-list {
+  margin-top: 9px;
+}
+
 .direction-pill {
   font-size: 10.5px;
   font-weight: 600;

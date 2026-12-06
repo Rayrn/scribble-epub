@@ -162,38 +162,27 @@
 
     <!-- ElevenReader / TTS Options -->
     <section id="optionsCard" class="card" hidden>
-      <div class="section-head">
-        <h3>2. ElevenReader Cleanup</h3>
-      </div>
-
-      <div class="toggle-list">
-        <label class="toggle-item">
-          <input id="optRemoveAuthorNotes" type="checkbox" checked />
-          <span>Strip author's notes &amp; announcements</span>
-        </label>
-        <label class="toggle-item">
-          <input id="optCleanDividers" type="checkbox" checked />
-          <span>Replace <code>***</code> / <code>===</code> dividers with silent breaks</span>
-        </label>
-        <label class="toggle-item">
-          <input id="optFlattenTables" type="checkbox" checked />
-          <span>Flatten LitRPG stat tables into spoken lines</span>
-        </label>
-        <label class="toggle-item">
-          <input id="optIncludeCover" type="checkbox" checked />
-          <span>Include cover image</span>
-        </label>
-      </div>
-
-      <div class="throttle-row">
-        <label for="delaySecondsInput" class="muted-xs">
-          Polite delay between uncached pages (avoids 403 blocks):
-        </label>
-        <div class="throttle-input-wrap">
-          <input id="delaySecondsInput" type="number" min="2" max="30" step="0.5" value="7.5" />
-          <span class="muted-xs">sec</span>
+      <details id="cleanupDetails" class="cleanup-details">
+        <summary>2. ElevenReader Cleanup</summary>
+        <div class="toggle-list">
+          <label class="toggle-item">
+            <input id="optRemoveAuthorNotes" type="checkbox" checked />
+            <span>Strip author's notes &amp; announcements</span>
+          </label>
+          <label class="toggle-item">
+            <input id="optCleanDividers" type="checkbox" checked />
+            <span>Replace <code>***</code> / <code>===</code> dividers with silent breaks</span>
+          </label>
+          <label class="toggle-item">
+            <input id="optFlattenTables" type="checkbox" checked />
+            <span>Flatten LitRPG stat tables into spoken lines</span>
+          </label>
+          <label class="toggle-item">
+            <input id="optIncludeCover" type="checkbox" checked />
+            <span>Include cover image</span>
+          </label>
         </div>
-      </div>
+      </details>
     </section>
 
     <!-- Run & Progress Card -->
@@ -205,6 +194,16 @@
         <button id="stopRunBtn" class="btn btn-danger" type="button" hidden>
           Stop
         </button>
+      </div>
+
+      <div class="throttle-row">
+        <label for="delaySecondsInput" class="muted-xs">
+          Polite delay between uncached pages (avoids 403 blocks):
+        </label>
+        <div class="throttle-input-wrap">
+          <input id="delaySecondsInput" type="number" min="2" max="30" step="0.5" value="7.5" />
+          <span class="muted-xs">sec</span>
+        </div>
       </div>
 
       <div id="progressPanel" class="progress-panel" hidden>
