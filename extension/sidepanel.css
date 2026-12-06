@@ -610,6 +610,7 @@ code {
   grid-column: 2;
   grid-row: 2;
   justify-self: end;
+  align-self: start;
   box-sizing: border-box;
   width: 96px;
   height: 30px;
@@ -617,9 +618,10 @@ code {
   white-space: nowrap;
   font-size: 11px;
   font-weight: 600;
-  padding: 2px 7px;
+  padding: 4px 7px 2px;
   line-height: 1;
-  gap: 2px;
+  gap: 1px;
+  justify-content: flex-start;
   border-radius: 999px;
   background: var(--amber-soft);
   color: var(--amber);
@@ -631,13 +633,13 @@ code {
 }
 
 .wait-label {
-  font-size: 10px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .wait-time {
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .progress-track {
