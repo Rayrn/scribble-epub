@@ -1027,6 +1027,16 @@ async function runFetchAndBundle() {
         : "All"
       : maxChapters;
 
+    const cachedNextUrlByPreviousUrl = new Map();
+    if (!plannedTocSlice && state.seriesId) {
+      const cachedChapters = await cache.getChaptersForSeries(state.seriesId);
+      for (const chapter of cachedChapters) {
+        if (chapter.prevUrl && chapter.url) {
+          cachedNextUrlByPreviousUrl.set(chapter.prevUrl, chapter.url);
+        }
+      }
+    }
+
     const baselineStepMs = fetcher.delayMs + 650;
     let networkFetchedCount = 0;
     let networkTotalElapsedMs = 0;
@@ -1053,10 +1063,12 @@ async function runFetchAndBundle() {
       if (!targetUrl) break;
 
       let chapterRecord = await cache.getChapterByUrl(targetUrl);
+      const cachedNextUrl = cachedNextUrlByPreviousUrl.get(targetUrl) || null;
       const needsNextUrlRefresh =
         !plannedTocSlice &&
         chapterRecord &&
         !chapterRecord.nextUrl &&
+        !cachedNextUrl &&
         step + 1 < maxChapters;
 
       let fromCache = false;
@@ -1133,7 +1145,7 @@ async function runFetchAndBundle() {
       if (plannedTocSlice) {
         currentUrl = plannedTocSlice[step + 1]?.url || null;
       } else {
-        currentUrl = chapterRecord.nextUrl || null;
+        currentUrl = chapterRecord.nextUrl || cachedNextUrl || null;
       }
     }
 
