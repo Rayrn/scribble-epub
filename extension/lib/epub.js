@@ -220,6 +220,10 @@ export async function buildEpubBytes({
   if (!chapters || chapters.length === 0) {
     throw new Error("Cannot build an EPUB with zero chapters.");
   }
+  const includedChapters = chapters.filter((chapter) => !chapter.omitFromEpub);
+  if (includedChapters.length === 0) {
+    throw new Error("Cannot build an EPUB with zero included chapters.");
+  }
 
   const zip = new ZipArchive();
   // 1. OCF rule: `mimetype` MUST be the very first entry and uncompressed.
@@ -297,7 +301,7 @@ export async function buildEpubBytes({
 
   // 5. Chapter XHTML files (in reading order: oldest -> newest)
   const chapterNavEntries = [];
-  chapters.forEach((ch, idx) => {
+  includedChapters.forEach((ch, idx) => {
     const seq = String(idx + 1).padStart(4, "0");
     const itemId = `ch-${seq}`;
     const relHref = `chapters/ch-${seq}.xhtml`;

@@ -823,6 +823,19 @@ code {
   overflow-wrap: anywhere;
 }
 
+.skip-chapters-details {
+  margin-top: 10px;
+}
+
+.skip-chapter-actions {
+  margin-top: 8px;
+}
+
+#skipChapterSelectionSummary {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
 .cache-empty-state {
   padding: 8px;
   color: var(--text-muted);

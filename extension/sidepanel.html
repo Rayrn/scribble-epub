@@ -173,6 +173,26 @@
         </label>
         <div id="volumeBoundaryPreview" class="muted-xs" aria-live="polite"></div>
       </details>
+
+      <details id="skipChaptersDetails" class="volume-boundary-details skip-chapters-details">
+        <summary>Skip chapters from EPUBs</summary>
+        <p class="muted-xs">
+          Selected chapters will still be fetched and cached, but left out of new and re-packed EPUBs.
+        </p>
+        <div class="field-row skip-chapter-actions">
+          <button id="findAnnouncementChaptersBtn" class="btn btn-secondary btn-sm" type="button">
+            Find announcements
+          </button>
+          <button id="clearSkippedChaptersBtn" class="btn btn-ghost btn-sm" type="button">
+            Clear selection
+          </button>
+        </div>
+        <div class="field-row cache-manager-filter">
+          <input id="skipChapterFilterInput" type="search" placeholder="Filter chapters…" />
+          <span id="skipChapterSelectionSummary" class="muted-xs" aria-live="polite">0 skipped</span>
+        </div>
+        <div id="skipChapterList" class="cache-chapter-list" role="group" aria-label="Chapters to skip"></div>
+      </details>
     </section>
 
     <!-- ElevenReader / TTS Options -->

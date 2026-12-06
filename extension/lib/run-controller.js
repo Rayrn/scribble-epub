@@ -93,6 +93,8 @@ export async function runDownloadJob(config, {
   };
 
   const emitVolume = async (volume, cover) => {
+    const includedChapters = volume.chapters.filter((chapter) => !chapter.omitFromEpub);
+    if (includedChapters.length === 0) return false;
     const bytes = await buildEpubBytes({
       title: volume.bookTitle,
       seriesTitle: config.titleOverride || state.title || "Untitled Series",
@@ -102,7 +104,7 @@ export async function runDownloadJob(config, {
       genres: state.genres || [],
       language: "en",
       cover,
-      chapters: volume.chapters,
+      chapters: includedChapters,
       cleanerOptions: {
         removeAuthorNotes: options.removeAuthorNotes,
         cleanDividersForTts: options.cleanDividers,
@@ -113,13 +115,16 @@ export async function runDownloadJob(config, {
     });
     const filename = `${sanitizeFilename(volume.filename.replace(/\.epub$/i, ""))}.epub`;
     await onVolume(bytes, filename);
+    return true;
   };
 
   let collected = [];
   let collectedCount = 0;
   let flushedCount = 0;
   let volumeCount = 0;
+  let omittedCount = 0;
   let cover = null;
+  const skipUrls = new Set(config.skipUrls || []);
   try {
     reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
     await fetchMetadata();
@@ -198,7 +203,8 @@ export async function runDownloadJob(config, {
         chapter = await cache.saveChapter(chapter);
       }
       refererUrl = targetUrl;
-      collected.push(chapter);
+      collected.push({ ...chapter, omitFromEpub: skipUrls.has(chapter.url) });
+      if (skipUrls.has(chapter.url)) omittedCount += 1;
       collectedCount += 1;
       etaTracker.doneCount = collectedCount;
       etaTracker.waitTotalMs = 0;
@@ -217,9 +223,9 @@ export async function runDownloadJob(config, {
           seriesTitle: config.titleOverride || state.title || "Series",
           manualBreaks: manualBreaksRemaining,
         });
-        volume.volumeIndex = ++volumeCount;
+        volume.volumeIndex = volumeCount + 1;
         reportProgress(collectedCount, targetTotal, `Packing ${volume.filename}…`);
-        await emitVolume(volume, cover);
+        if (await emitVolume(volume, cover)) volumeCount += 1;
         collected.splice(0, volume.chapters.length);
         flushedCount += volume.chapters.length;
         etaTracker.flushedCount = flushedCount;
@@ -238,14 +244,18 @@ export async function runDownloadJob(config, {
         seriesTitle: config.titleOverride || state.title || "Series",
         manualBreaks: manualBreaksRemaining,
       });
-      volume.volumeIndex = ++volumeCount;
+      volume.volumeIndex = volumeCount + 1;
       reportProgress(collectedCount, collectedCount, `Packing ${volume.filename}…`);
-      await emitVolume(volume, cover);
+      if (await emitVolume(volume, cover)) volumeCount += 1;
       collected.splice(0, volume.chapters.length);
       flushedCount += volume.chapters.length;
     }
-    reportProgress(collectedCount, collectedCount, `Finished ${collectedCount} chapter(s).`, `Done! Packed ${collectedCount} chapter(s) oldest-to-newest into EPUB.`);
-    return { collectedCount };
+    const packedCount = collectedCount - omittedCount;
+    const completionMessage = packedCount > 0
+      ? `Done! Packed ${packedCount} chapter(s) oldest-to-newest into ${volumeCount} EPUB volume(s); ${omittedCount} selected chapter(s) skipped.`
+      : `Finished and cached ${collectedCount} chapter(s); all ${omittedCount} selected chapter(s) were skipped, so no EPUB was created.`;
+    reportProgress(collectedCount, collectedCount, `Finished ${collectedCount} chapter(s).`, completionMessage);
+    return { collectedCount, packedCount, omittedCount, volumeCount };
   } catch (error) {
     if (error?.name !== "AbortError" && collected.length) {
       try {
@@ -260,8 +270,8 @@ export async function runDownloadJob(config, {
             seriesTitle: config.titleOverride || state.title || "Series",
             manualBreaks: manualBreaksRemaining,
           });
-          volume.volumeIndex = ++volumeCount;
-          await emitVolume(volume, cover);
+          volume.volumeIndex = volumeCount + 1;
+          if (await emitVolume(volume, cover)) volumeCount += 1;
           collected.splice(0, volume.chapters.length);
           flushedCount += volume.chapters.length;
         }
