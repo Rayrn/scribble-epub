@@ -35,13 +35,14 @@ Run the automated test suite (Node.js 24+ and Python 3 required for ZIP CRC and 
 npm test
 ```
 
-The suite is split into focused files for background-run lifecycle, panel state, run metadata, Scribble Hub parsing, content cleanup, EPUB/ZIP generation, and updater behaviour.
+The suite is split into focused files for background-run lifecycle, reconnecting ports, panel state, run metadata, Scribble Hub parsing, content cleanup, EPUB/ZIP generation, and updater behaviour.
 
 Syntax-check the extension entrypoints without mutating any files:
 
 ```bash
 node --check extension/background.js
 node --check extension/sidepanel.js
+node --check extension/lib/reconnecting-port.js
 node --check extension/lib/run-controller.js
 node --check extension/lib/updater.js
 ```

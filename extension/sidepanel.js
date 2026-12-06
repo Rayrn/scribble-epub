@@ -5,6 +5,7 @@ import {
   checkLatestRelease,
   downloadAndInstallLatestUpdate,
 } from "./lib/updater.js";
+import { createReconnectingPort } from "./lib/reconnecting-port.js";
 import {
   DEFAULT_DELAY_MS,
   ScribbleFetcher,
@@ -26,66 +27,10 @@ import {
   restoreContextForNewRunnerRun,
 } from "./lib/runner-panel-state.js";
 
-let contextPort = null;
-let contextPortReady = false;
-let contextReconnectTimer = null;
-let contextReconnectAttempts = 0;
-const queuedContextMessages = [];
 const pendingDownloads = new Map();
 let downloadRequestId = 0;
 let runnerStatus = null;
 let backgroundVolumeSignature = null;
-
-function connectContextPort() {
-  if (contextPortReady) return true;
-  try {
-    const port = chrome.runtime.connect({ name: "sidepanel-ui" });
-    contextPort = port;
-    contextPortReady = true;
-    if (contextReconnectTimer !== null) {
-      clearTimeout(contextReconnectTimer);
-      contextReconnectTimer = null;
-    }
-    contextReconnectAttempts = 0;
-    port.onMessage.addListener((message) => {
-      if (message?.type === "DOWNLOAD_RESULT") {
-        const pending = pendingDownloads.get(message.requestId);
-        if (!pending) return;
-        pendingDownloads.delete(message.requestId);
-        clearTimeout(pending.timeoutId);
-        if (message.error) pending.reject(new Error(message.error));
-        else pending.resolve(message.downloadId);
-        return;
-      }
-      if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
-      if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
-    });
-    port.onDisconnect.addListener(() => {
-      if (contextPort !== port) return;
-      contextPort = null;
-      contextPortReady = false;
-      rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
-      scheduleContextReconnect();
-    });
-    flushQueuedContextMessages();
-    return true;
-  } catch {
-    contextPort = null;
-    contextPortReady = false;
-    scheduleContextReconnect();
-    return false;
-  }
-}
-
-function scheduleContextReconnect() {
-  if (contextReconnectTimer !== null) return;
-  const delay = Math.min(5000, 250 * (2 ** contextReconnectAttempts));
-  contextReconnectAttempts += 1;
-  contextReconnectTimer = setTimeout(() => {
-    contextReconnectTimer = null;
-    connectContextPort();
-  }, delay);
-}
 
 function rejectPendingDownloads(reason) {
   for (const [requestId, pending] of pendingDownloads) {
@@ -95,37 +40,30 @@ function rejectPendingDownloads(reason) {
   }
 }
 
-function flushQueuedContextMessages() {
-  while (contextPortReady && queuedContextMessages.length > 0) {
-    const message = queuedContextMessages.shift();
-    try {
-      contextPort.postMessage(message);
-    } catch {
-      queuedContextMessages.unshift(message);
-      contextPortReady = false;
-      contextPort = null;
-      rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
-      scheduleContextReconnect();
+const contextConnection = createReconnectingPort({
+  connectPort: () => chrome.runtime.connect({ name: "sidepanel-ui" }),
+  onMessage: (message) => {
+    if (message?.type === "DOWNLOAD_RESULT") {
+      const pending = pendingDownloads.get(message.requestId);
+      if (!pending) return;
+      pendingDownloads.delete(message.requestId);
+      clearTimeout(pending.timeoutId);
+      if (message.error) pending.reject(new Error(message.error));
+      else pending.resolve(message.downloadId);
+      return;
     }
-  }
+    if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
+    if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
+  },
+  onDisconnect: () => rejectPendingDownloads("The background connection closed. Try saving the EPUB again."),
+});
+
+function connectContextPort() {
+  return contextConnection.connect();
 }
 
-function postContextMessage(message, { queueWhenDisconnected = false } = {}) {
-  if ((!contextPortReady || !contextPort) && !connectContextPort()) {
-    if (queueWhenDisconnected) queuedContextMessages.push(message);
-    return false;
-  }
-  try {
-    contextPort.postMessage(message);
-    return true;
-  } catch {
-    contextPortReady = false;
-    contextPort = null;
-    rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
-    if (queueWhenDisconnected) queuedContextMessages.push(message);
-    scheduleContextReconnect();
-    return false;
-  }
+function postContextMessage(message, options) {
+  return contextConnection.post(message, options);
 }
 
 connectContextPort();
