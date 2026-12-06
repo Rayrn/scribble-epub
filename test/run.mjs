@@ -48,6 +48,7 @@ if (testFiles.length === 0) {
 }
 
 const nodeArgs = [];
+nodeArgs.push("--test-timeout=100");
 if (coverage) {
   nodeArgs.push(
     "--experimental-test-coverage",

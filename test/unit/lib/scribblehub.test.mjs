@@ -37,6 +37,27 @@ test("classifyScribbleUrl parses series and chapter URLs accurately", () => {
   assert.equal(extractChapterNumberFromTitle("Interlude: No number"), null);
 });
 
+test("Scribble Hub URL and TOC helpers handle malformed, singleton, and first-chapter cases", () => {
+  assert.equal(classifyScribbleUrl(null).kind, "other");
+  assert.equal(classifyScribbleUrl("https://[broken-url").kind, "other");
+  assert.deepEqual(parseTocEntriesFromDoc(parseMiniHtml(
+    `<a class="toc_a" href="/read/411747-story/chapter/1/">Chapter 1</a>`,
+  ), "https://[broken-base"), []);
+  assert.deepEqual(normalizeTocOldestFirst([]), []);
+  assert.deepEqual(normalizeTocOldestFirst([{ url: "only", title: "Only" }])[0].index, 1);
+
+  const newest = [
+    { url: "https://www.scribblehub.com/read/story/chapter/2/", chapterId: "2", title: "Interlude" },
+    { url: "https://www.scribblehub.com/read/story/chapter/1/", chapterId: "1", title: "Interlude" },
+  ];
+  assert.equal(normalizeTocOldestFirst(newest, newest[1].url)[0].url, newest[1].url);
+  assert.equal(normalizeTocOldestFirst([...newest].reverse(), newest[1].url)[0].url, newest[1].url);
+  assert.equal(normalizeTocOldestFirst([
+    { url: "a", chapterId: "20", title: "Interlude" },
+    { url: "b", chapterId: "10", title: "Announcement" },
+  ])[0].chapterId, "10");
+});
+
 test("parse chapter pages and TOC entries while ignoring unrelated or disabled links", () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   const chapterUrl = "https://www.scribblehub.com/read/411747-story/chapter/1002/";
@@ -106,6 +127,58 @@ test("parseSeriesDocument extracts cover, genres, chapter count, and reading lin
   assert.deepEqual(series.genres, ["Fantasy", "LitRPG"]);
   assert.equal(series.firstChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1001/");
   assert.equal(series.continueChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1234/");
+});
+
+test("series parsing uses fallback metadata and removes collapsed description controls", () => {
+  const pageUrl = "https://www.scribblehub.com/series/411747/story/";
+  const doc = parseMiniHtml(`
+    <title>Untitled | Scribble Hub</title>
+    <input id="mypostid" value="411747">
+    <span id="chpcounter" value="8"></span>
+    <div class="wi_fic_desc">A long description <span class="dots">...</span><span class="testhide"> with details</span><a class="morelink">More</a></div>
+    <ol><li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1/">Chapter 1: First</a></li></ol>
+    <div class="read_buttons"><a href="/read/411747-story/chapter/2/">Continue reading</a></div>
+  `);
+  const series = parseSeriesDocument(doc, pageUrl);
+  assert.equal(series.seriesId, "411747");
+  assert.equal(series.title, "Untitled");
+  assert.equal(series.author, "Unknown Author");
+  assert.equal(series.totalChapters, 8);
+  assert.equal(series.description, "A long description  with details");
+  assert.equal(series.firstChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1/");
+  assert.equal(series.continueChapterLabel, "Continue reading");
+  assert.equal(series.genres.length, 0);
+  const chapterPage = parseSeriesDocument(parseMiniHtml("<title>Story page</title>"),
+    "https://www.scribblehub.com/read/411747-story/chapter/1/");
+  assert.equal(chapterPage.seriesUrl, "https://www.scribblehub.com/read/411747-story/chapter/1/");
+  assert.equal(chapterPage.title, "Story page");
+});
+
+test("chapter parsing falls back to headings and navigation text while skipping invalid targets", () => {
+  const pageUrl = "https://www.scribblehub.com/read/411747-story/chapter/1002/";
+  const chapter = parseChapterDocument(parseMiniHtml(`
+    <h1>  Chapter 2: Fallback title  </h1>
+    <a class="chp-release" href="/series/411747/story/"> Example Story </a>
+    <span class="auth_name_fic">  Example   Author </span>
+    <div class="fic_row"><p>Only words here</p></div>
+    <div class="prenext"><a href="#">Next</a><a href="javascript:void(0)">Next</a><a href="/read/411747-story/chapter/1003/">Next</a></div>
+  `), pageUrl);
+  assert.equal(chapter.title, "Chapter 2: Fallback title");
+  assert.equal(chapter.seriesTitle, "Example Story");
+  assert.equal(chapter.author, "Example Author");
+  assert.equal(chapter.wordCount, 3);
+  assert.equal(chapter.nextUrl, "https://www.scribblehub.com/read/411747-story/chapter/1003/");
+  assert.equal(chapter.prevUrl, null);
+
+  const empty = parseChapterDocument(parseMiniHtml("<p>No chapter markers</p>"), pageUrl);
+  assert.equal(empty.title, "Chapter 1002");
+  assert.equal(empty.rawContentHtml, "");
+  assert.equal(empty.wordCount, 0);
+
+  const badSeriesLink = parseChapterDocument(parseMiniHtml(
+    `<div class="chp_byauthor"><a href="https://[broken">Bad story link</a></div>`,
+  ), pageUrl);
+  assert.equal(badSeriesLink.seriesUrl, "https://www.scribblehub.com/series/411747/story/");
 });
 
 test("normalizeTocOldestFirst flips Scribble Hub reverse-chronological TOCs to oldest-first", () => {
@@ -272,4 +345,139 @@ test("full TOC pagination stops when aborted before fetching the next page", asy
     initialDoc,
     signal: abort.signal,
   }), { name: "AbortError" });
+});
+
+test("chapter resolver handles complete pages, empty TOCs, and shifted page order", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const fetcher = new ScribbleFetcher();
+  const complete = parseMiniHtml(`<ol class="toc_ol">
+    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1002/">Chapter 2</a></li>
+    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter 1</a></li>
+  </ol>`);
+  const first = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl, totalChapters: 2, targetIndex: 2, initialDoc: complete,
+  });
+  assert.equal(first.title, "Chapter 2");
+  assert.equal(first.index, 2);
+
+  await assert.rejects(fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl, initialDoc: parseMiniHtml("<p>no TOC</p>"),
+  }), /Could not find any Table of Contents/);
+
+  const requests = [];
+  fetcher.fetchDocument = async (url) => {
+    requests.push(url);
+    if (url.endsWith("?toc=4")) {
+      return parseMiniHtml(`<ol class="toc_ol">
+        <li class="toc_w" order="3"><a class="toc_a" href="/read/411747-story/chapter/9003/">Chapter 3</a></li>
+        <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/9002/">Chapter 2</a></li>
+      </ol>`);
+    }
+    return parseMiniHtml(`<ol class="toc_ol">
+      <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/9001/">Chapter 1</a></li>
+    </ol>`);
+  };
+  const page1 = parseMiniHtml(`<ol class="toc_ol">${Array.from({ length: 15 }, (_, index) => {
+    const chapter = 50 - index;
+    return `<li class="toc_w" order="${chapter}"><a class="toc_a" href="/read/411747-story/chapter/${8000 + chapter}/">Chapter ${chapter}</a></li>`;
+  }).join("")}</ol>`);
+  const shifted = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl, totalChapters: 50, targetIndex: 1, initialDoc: page1,
+  });
+  assert.equal(shifted.title, "Chapter 1");
+  assert.deepEqual(requests, [`${baseUrl}?toc=4`, `${baseUrl}?toc=5`]);
+});
+
+test("chapter resolver fetches page one when no document is supplied and rejects an unverifiable oldest result", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const fetcher = new ScribbleFetcher();
+  const requests = [];
+  fetcher.fetchDocument = async (url) => {
+    requests.push(url);
+    if (url === baseUrl) {
+      return parseMiniHtml(`<ol class="toc_ol">${Array.from({ length: 15 }, (_, index) => {
+        const chapter = 30 - index;
+        return `<li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/${5000 + chapter}/">Chapter ${chapter}</a></li>`;
+      }).join("")}</ol>`);
+    }
+    return parseMiniHtml(`<ol class="toc_ol">
+      <li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/5002/">Chapter 2</a></li>
+    </ol>`);
+  };
+  await assert.rejects(fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl, totalChapters: 30, targetIndex: 1,
+  }), /Could not verify the oldest chapter/);
+  assert.equal(requests[0], baseUrl);
+});
+
+test("full TOC resolver uses active-tab AJAX when it returns all chapters", async () => {
+  const pageUrl = "https://www.scribblehub.com/series/411747/story/";
+  const pageHtml = `<ol class="toc_ol">
+    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1002/">Chapter 2</a></li>
+    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter 1</a></li>
+  </ol>`;
+  const oldChrome = globalThis.chrome;
+  const oldParser = globalThis.DOMParser;
+  const oldFetch = globalThis.fetch;
+  let ajaxRequest;
+  try {
+    globalThis.chrome = { scripting: {
+      executeScript: async ({ target, func, args }) => {
+        assert.equal(target.tabId, 4);
+        return [{ result: await func(...args) }];
+      },
+    } };
+    globalThis.DOMParser = class {
+      parseFromString(html) { return parseMiniHtml(html); }
+    };
+    globalThis.fetch = async (url, options) => {
+      ajaxRequest = { url, options };
+      return { ok: true, text: async () => pageHtml };
+    };
+    const progress = [];
+    const entries = await new ScribbleFetcher().fetchSeriesTocOldestFirst({
+      seriesMeta: { seriesUrl: pageUrl, seriesId: "411747", totalChapters: 2 },
+      tabId: 4,
+      onProgress: (value) => progress.push(value),
+    });
+    assert.equal(entries[0].title, "Chapter 1");
+    assert.equal(progress[0].phase, "ajax");
+    assert.equal(progress.at(-1).phase, "done");
+    assert.equal(ajaxRequest.url, "https://www.scribblehub.com/wp-admin/admin-ajax.php");
+    assert.match(ajaxRequest.options.body, /mypostid=411747/);
+    assert.equal(ajaxRequest.options.method, "POST");
+  } finally {
+    if (oldChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = oldChrome;
+    if (oldParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = oldParser;
+    if (oldFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = oldFetch;
+  }
+});
+
+test("full TOC AJAX failures fall back to page-one fetch and chained pagination", async () => {
+  const pageUrl = "https://www.scribblehub.com/series/411747/story/";
+  const page1 = parseMiniHtml(`<span class="cnt_toc">1</span><ol class="toc_ol">
+    <li class="toc_w"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter 1</a></li>
+  </ol>`);
+  const oldChrome = globalThis.chrome;
+  try {
+    globalThis.chrome = { scripting: { executeScript: async () => { throw new Error("tab unavailable"); } } };
+    const fetcher = new ScribbleFetcher();
+    const requests = [];
+    fetcher.fetchDocument = async (url, options) => {
+      requests.push({ url, referer: options.referer });
+      return page1;
+    };
+    const entries = await fetcher.fetchSeriesTocOldestFirst({
+      seriesMeta: { seriesUrl: pageUrl, seriesId: "411747", totalChapters: 1 },
+      tabId: 4,
+    });
+    assert.equal(entries.length, 1);
+    assert.deepEqual(requests, [{ url: pageUrl, referer: "https://www.scribblehub.com/" }]);
+  } finally {
+    if (oldChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = oldChrome;
+  }
 });

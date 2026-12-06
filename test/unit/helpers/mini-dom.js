@@ -31,6 +31,15 @@ class MiniNode {
     return this.childNodes.map(serializeMiniNode).join("");
   }
 
+  cloneNode(deep = false) {
+    const clone = new MiniNode(this.nodeType, this.tagName, this.attrs, this.nodeValue || "");
+    clone.ownerDocument = this.ownerDocument;
+    if (deep) {
+      for (const child of this.childNodes) clone.appendChild(child.cloneNode(true));
+    }
+    return clone;
+  }
+
   set textContent(val) {
     this.childNodes = [];
     if (val !== "" && val != null) {

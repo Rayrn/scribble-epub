@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+function event() {
+  const listeners = [];
+  return {
+    addListener(listener) { listeners.push(listener); },
+    emit(...args) { for (const listener of listeners) listener(...args); },
+  };
+}
+
+function createPort() {
+  const onMessage = event();
+  const messages = [];
+  return {
+    messages,
+    onMessage,
+    onDisconnect: event(),
+    postMessage(message) { messages.push(message); },
+    send(message) { onMessage.emit(message); },
+  };
+}
+
+async function loadOffscreen(options = {}) {
+  const ports = [];
+  const pagehide = event();
+  const revoked = [];
+  const timers = [];
+  const chrome = { runtime: { connect: ({ name }) => {
+    assert.equal(name, "background-runner");
+    const port = options.createPort ? options.createPort() : createPort();
+    ports.push(port);
+    return port;
+  } } };
+  const sourceUrl = new URL("../../extension/offscreen.js", import.meta.url);
+  const source = fs.readFileSync(sourceUrl, "utf8").replace(/^import .*;\s*$/gm, "");
+  const sandbox = {
+    chrome,
+    window: { addEventListener: (_type, listener) => pagehide.addListener(listener) },
+    URL: {
+      createObjectURL: () => "blob:generated-epub",
+      revokeObjectURL: (url) => revoked.push(url),
+    },
+    Blob,
+    AbortController,
+    Promise,
+    Map,
+    setTimeout: options.setTimeout || ((callback, delay) => {
+      timers.push({ callback, delay });
+      return timers.length;
+    }),
+    clearTimeout: options.clearTimeout || (() => {}),
+    runDownloadJob: options.runDownloadJob || (async () => {}),
+  };
+  const internals = vm.runInNewContext(`${source}\n({ send, download, start, clearVolumes, pendingDownloads, queuedMessages })`, sandbox, {
+    filename: fileURLToPath(sourceUrl),
+  });
+  return { chrome, ports, pagehide, revoked, timers, internals };
+}
+
+test("offscreen entry point runs a job, brokers browser downloads, and clears generated volumes", async () => {
+  const runCalls = [];
+  let releaseRun;
+  const runGate = new Promise((resolve) => { releaseRun = resolve; });
+  const { ports, pagehide, revoked } = await loadOffscreen({
+    runDownloadJob: async (config, callbacks) => {
+      runCalls.push(config);
+      callbacks.onStatus({ countText: "1 / 1", progressPercent: 100 });
+      await callbacks.onVolume(new Uint8Array([1, 2, 3]), "Example.epub");
+      await runGate;
+    },
+  });
+  const [port] = ports;
+
+  const context = { state: { seriesId: "123", title: "Example" }, startNumber: 1 };
+  port.send({ type: "START_RUN", config: { seriesId: "123" }, context });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(runCalls, [{ seriesId: "123" }]);
+  const activeStatus = port.messages.find((message) => message.type === "RUNNER_STATUS").status;
+  assert.equal(activeStatus.running, true);
+  assert.deepEqual(activeStatus.context, context);
+
+  const download = port.messages.find((message) => message.type === "DOWNLOAD");
+  assert.equal(download.url, "blob:generated-epub");
+  assert.equal(download.filename, "Example.epub");
+  port.send({ type: "DOWNLOAD_RESULT", requestId: download.requestId, downloadId: 42 });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  port.send({ type: "CLEAR_VOLUMES" });
+  assert.deepEqual(revoked, ["blob:generated-epub"]);
+  releaseRun();
+  await new Promise((resolve) => setImmediate(resolve));
+  const statuses = port.messages.filter((message) => message.type === "RUNNER_STATUS");
+  assert.equal(statuses.at(-1).status.running, false);
+});
+
+test("offscreen reconnects and flushes queued messages after a runner port disconnects", async () => {
+  const { ports, timers, internals } = await loadOffscreen();
+  const firstPort = ports[0];
+  firstPort.onDisconnect.emit();
+  assert.equal(timers[0].delay, 250);
+  assert.equal(internals.send({ type: "QUEUED" }, true), false);
+  timers[0].callback();
+  assert.equal(ports.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(ports[1].messages)), [{ type: "QUEUED" }]);
+});
+
+test("offscreen download requests time out and pagehide rejects pending requests", async () => {
+  const { ports, pagehide, timers, internals } = await loadOffscreen();
+  const timedOut = internals.download("blob:timeout", "timeout.epub");
+  assert.equal(timers[0].delay, 120_000);
+  timers[0].callback();
+  await assert.rejects(timedOut, /timed out/);
+
+  const pending = internals.download("blob:closing", "closing.epub");
+  pagehide.emit();
+  await assert.rejects(pending, /runner closed/);
+  ports[0].onDisconnect.emit();
+  assert.equal(timers.length, 2);
+});
+
+test("offscreen ignores duplicate starts, aborts active runs, and clears volume URLs", async () => {
+  let releaseRun;
+  let receivedSignal;
+  const gate = new Promise((resolve) => { releaseRun = resolve; });
+  const { ports, revoked } = await loadOffscreen({
+    runDownloadJob: async (_config, { signal, onVolume }) => {
+      receivedSignal = signal;
+      await onVolume(new Uint8Array([1]), "one.epub");
+      await gate;
+    },
+  });
+  const [port] = ports;
+  port.send({ type: "START_RUN", config: {}, context: {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  port.send({ type: "START_RUN", config: { duplicate: true }, context: {} });
+  port.send({ type: "STOP_RUN" });
+  assert.equal(receivedSignal.aborted, true);
+  port.send({ type: "CLEAR_VOLUMES" });
+  assert.deepEqual(revoked, ["blob:generated-epub"]);
+  const downloadRequest = port.messages.find((message) => message.type === "DOWNLOAD");
+  port.send({ type: "DOWNLOAD_RESULT", requestId: downloadRequest.requestId, downloadId: 4 });
+  releaseRun();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(port.messages.filter((message) => message.type === "RUNNER_STATUS").at(-1).status.running, false);
+});
+
+test("offscreen publishes a failed run as idle and recovers from a throwing port", async () => {
+  const { ports, internals } = await loadOffscreen({
+    runDownloadJob: async () => { throw new Error("job failed"); },
+  });
+  const [port] = ports;
+  port.send({ type: "START_RUN", config: {}, context: {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(port.messages.filter((message) => message.type === "RUNNER_STATUS").at(-1).status.running, false);
+  port.postMessage = () => { throw new Error("disconnected"); };
+  assert.equal(internals.send({ type: "QUEUED" }, true), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.queuedMessages)), [{ type: "QUEUED" }]);
+});

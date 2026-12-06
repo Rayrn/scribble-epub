@@ -93,3 +93,79 @@ test("fetchDocument surfaces security challenges and HTTP failures", async () =>
     restoreFetch();
   }
 });
+
+test("polite waits report countdowns, finish at zero, and reject an already aborted wait", async () => {
+  const originalRandom = Math.random;
+  Math.random = () => 0;
+  try {
+    const ticks = [];
+    const fetcher = new ScribbleFetcher({ delayMs: 1500, onWaitTick: (ms) => ticks.push(ms) });
+    fetcher.lastNetworkFetchAt = Date.now() - 1480;
+    await fetcher.waitForPoliteSlot(new AbortController().signal);
+    assert.ok(ticks.length >= 2);
+    assert.equal(ticks.at(-1), 0);
+
+    const controller = new AbortController();
+    controller.abort();
+    fetcher.delayMs = 5000;
+    fetcher.lastNetworkFetchAt = Date.now();
+    await assert.rejects(fetcher.waitForPoliteSlot(controller.signal), { name: "AbortError" });
+  } finally {
+    Math.random = originalRandom;
+  }
+});
+
+test("fetcher navigation headers surface failures while optional cookie sync stays non-fatal", async () => {
+  const messages = [];
+  const restoreChrome = replaceGlobal("chrome", {
+    runtime: { sendMessage: async (message) => {
+      messages.push(message);
+      if (message.type !== "FETCHER_SYNC_COOKIES") return { error: "header API unavailable" };
+      throw new Error("cookies API unavailable");
+    } },
+  });
+  try {
+    const fetcher = new ScribbleFetcher();
+    await assert.rejects(fetcher.setNavigationHeaders("/chapter"), /header API unavailable/);
+    await assert.rejects(fetcher.clearNavigationHeaders(), /header API unavailable/);
+    await fetcher.syncPartitionedCookies();
+    assert.deepEqual(messages.map(({ type }) => type), [
+      "FETCHER_SET_HEADERS", "FETCHER_CLEAR_HEADERS", "FETCHER_SYNC_COOKIES",
+    ]);
+  } finally {
+    restoreChrome();
+  }
+});
+
+test("fetchBinary sends the referer and returns content type and bytes", async () => {
+  const messages = [];
+  const restoreChrome = replaceGlobal("chrome", {
+    runtime: { sendMessage: async (message) => { messages.push(message); } },
+  });
+  const restoreFetch = replaceGlobal("fetch", async (_url, options) => {
+    assert.equal(options.credentials, "include");
+    return {
+      ok: true,
+      headers: { get: () => "image/webp; charset=binary" },
+      arrayBuffer: async () => new Uint8Array([4, 5]).buffer,
+    };
+  });
+  try {
+    const result = await new ScribbleFetcher().fetchBinary("https://cdn.example/cover.webp", {
+      referer: "https://www.scribblehub.com/series/1/story/",
+    });
+    assert.equal(result.contentType, "image/webp");
+    assert.deepEqual([...result.bytes], [4, 5]);
+    assert.equal(messages[0].refererUrl, "https://www.scribblehub.com/series/1/story/");
+    globalThis.fetch = async () => ({
+      ok: true, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    const defaultType = await new ScribbleFetcher().fetchBinary("https://cdn.example/unknown");
+    assert.equal(defaultType.contentType, "image/jpeg");
+    globalThis.fetch = async () => ({ ok: false, status: 404 });
+    await assert.rejects(new ScribbleFetcher().fetchBinary("https://cdn.example/missing"), /HTTP 404 fetching asset/);
+  } finally {
+    restoreChrome();
+    restoreFetch();
+  }
+});

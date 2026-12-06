@@ -39,3 +39,44 @@ test("ElevenReader cleaner strips author notes, silences dividers, flattens stat
   assert.equal(occurrences, 2);
 });
 
+test("cleaner preserves optional notes and flattens mixed stat rows and spoiler blocks", () => {
+  const xhtml = cleanChapterToXhtml({
+    rawContentHtml: `
+      <div class="wi_authornotes">Author note</div>
+      <p>   &nbsp; </p>
+      <h1>Nested heading</h1>
+      <table>
+        <tr><td>Single cell</td></tr>
+        <tr><td>Attribute:</td><td>Value</td></tr>
+        <tr><td>One</td><td>Two</td><td>Three</td></tr>
+        <tr><td> </td></tr>
+      </table>
+      <div class="sp-wrap"><div class="sp-head">Secret</div><div class="sp-body"><div class="spdiv">toggle</div><p>Hidden truth</p></div></div>
+      <custom-tag>safe child</custom-tag>
+    `,
+    chapterTitle: "Current Chapter",
+    parseHtml: parseMiniHtml,
+    options: { removeAuthorNotes: false },
+  });
+
+  assert.match(xhtml, /class="author-note"/);
+  assert.match(xhtml, /<h2>Nested heading<\/h2>/);
+  assert.match(xhtml, /<strong>Single cell<\/strong>/);
+  assert.match(xhtml, /<strong>Attribute:<\/strong> Value/);
+  assert.match(xhtml, /One — Two — Three/);
+  assert.match(xhtml, /class="spoiler-block"/);
+  assert.match(xhtml, /<strong>Secret<\/strong>/);
+  assert.match(xhtml, /Hidden truth/);
+  assert.match(xhtml, /safe child/);
+  assert.doesNotMatch(xhtml, /toggle|<p>\s*<\/p>/);
+});
+
+test("cleaner emits a placeholder when sanitising leaves no body content", () => {
+  const xhtml = cleanChapterToXhtml({
+    rawContentHtml: "<script>unsafe()</script><p> &nbsp; </p><button>discard</button>",
+    chapterTitle: "Empty",
+    parseHtml: parseMiniHtml,
+  });
+  assert.match(xhtml, /<p>\[Empty chapter\]<\/p>/);
+});
+

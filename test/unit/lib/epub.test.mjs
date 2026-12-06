@@ -8,7 +8,10 @@ import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "../.
 import { ZipArchive, unzipEntries } from "../../../extension/lib/zip.js";
 import { parseMiniHtml } from "../helpers/mini-dom.js";
 
-test("chunkChaptersIntoVolumes and buildEpubBytes produce valid OCF/XML 100-chapter EPUBs", async () => {
+test(
+  "chunkChaptersIntoVolumes and buildEpubBytes produce valid OCF/XML 100-chapter EPUBs",
+  { timeout: 500 },
+  async () => {
   const chapters = Array.from({ length: 235 }, (_, i) => {
     const num = 201 + i;
     return {
@@ -97,7 +100,8 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
   } finally {
     fs.unlinkSync(tmpFile);
   }
-});
+  },
+);
 
 test("ZIP extraction rejects checksum corruption and path traversal", async () => {
   const ordinary = new ZipArchive();
