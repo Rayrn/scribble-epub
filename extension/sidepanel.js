@@ -542,6 +542,14 @@ function renderVolumesList() {
   }
 }
 
+function clearGeneratedVolumes() {
+  for (const item of state.generatedBlobs) {
+    URL.revokeObjectURL(item.blobUrl);
+  }
+  state.generatedBlobs.length = 0;
+  renderVolumesList();
+}
+
 async function maybeFetchSeriesMetadata(signal) {
   if (
     state.seriesUrl &&
@@ -653,10 +661,11 @@ async function runFetchAndBundle() {
     let effectiveStartUrl = state.startUrl;
     if (
       state.mode === "series" &&
-      state.startBySeriesIndex &&
-      (startNumber > 1 || !effectiveStartUrl)
+      state.startBySeriesIndex
     ) {
-      if (state.tocEntries.length >= startNumber) {
+      const hasCompleteToc =
+        state.totalChapters && state.tocEntries.length >= state.totalChapters;
+      if (hasCompleteToc && state.tocEntries.length >= startNumber) {
         const picked = state.tocEntries[startNumber - 1];
         effectiveStartUrl = picked.url;
         setStartPoint({
@@ -1183,6 +1192,8 @@ $("stopRunBtn").addEventListener("click", () => {
 });
 
 $("repackCachedBtn").addEventListener("click", handleRepackCached);
+
+$("clearVolumesBtn").addEventListener("click", clearGeneratedVolumes);
 
 $("clearCacheBtn").addEventListener("click", async () => {
   if (!state.seriesId) return;

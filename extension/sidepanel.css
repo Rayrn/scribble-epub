@@ -642,6 +642,14 @@ code {
   text-transform: uppercase;
   letter-spacing: 0.03em;
   color: var(--text-muted);
+  margin: 0;
+}
+
+.volumes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-bottom: 6px;
 }
 

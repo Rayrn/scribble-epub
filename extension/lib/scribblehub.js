@@ -263,9 +263,14 @@ export function parseSeriesDocument(doc, pageUrl) {
   }
 
   const pageTocEntries = parseTocEntriesFromDoc(doc, pageUrl);
-  // Check if Chapter 1 is genuinely visible in page 1's TOC (either order="1" or single-page story)
+  // Only trust order="1" on page 1 when the list is complete or its first visible entry
+  // is explicitly titled Chapter 1. A paginated TOC can reuse page-relative order values.
   const orderOneEntry = pageTocEntries.find((e) => e.order === 1);
-  if (!firstChapterUrl && orderOneEntry) {
+  if (
+    !firstChapterUrl &&
+    orderOneEntry &&
+    (pageTocEntries.length >= totalChapters || extractChapterNumberFromTitle(orderOneEntry.title) === 1)
+  ) {
     firstChapterUrl = orderOneEntry.url;
   } else if (
     !firstChapterUrl &&
@@ -580,37 +585,39 @@ export class ScribbleFetcher {
 
     const clampedTarget = Math.max(1, Math.min(total, Math.floor(Number(targetIndex) || 1)));
 
-    // Exact match on page 1 by explicit <li order="N">
-    const directOnPage1 = page1Entries.find((e) => e.order === clampedTarget);
-    if (directOnPage1) {
-      return { ...directOnPage1, index: clampedTarget };
-    }
-
     // If all chapters fit on page 1, normalize oldest-first and index directly
     if (page1Entries.length >= total) {
       const sorted = normalizeTocOldestFirst(page1Entries, null);
       return sorted[clampedTarget - 1] || sorted[0];
     }
 
-    const pageSize = page1Entries.length || 15;
-
     // Determine whether Scribble Hub's TOC is descending (default: newest first) or ascending (toc_order=asc)
     let isDescending = true;
     if (page1Entries.length >= 2) {
       const first = page1Entries[0];
       const last = page1Entries[page1Entries.length - 1];
-      if (Number.isFinite(first.order) && Number.isFinite(last.order)) {
+      const n1 = extractChapterNumberFromTitle(first.title);
+      const n2 = extractChapterNumberFromTitle(last.title);
+      if (n1 !== null && n2 !== null && n1 !== n2) {
+        isDescending = n1 > n2;
+      } else if (Number.isFinite(first.order) && Number.isFinite(last.order)) {
         isDescending = first.order > last.order;
       } else {
-        const n1 = extractChapterNumberFromTitle(first.title);
-        const n2 = extractChapterNumberFromTitle(last.title);
-        if (n1 !== null && n2 !== null && n1 !== n2) {
-          isDescending = n1 > n2;
-        } else {
-          isDescending = Number(first.chapterId) > Number(last.chapterId);
-        }
+        isDescending = Number(first.chapterId) > Number(last.chapterId);
       }
     }
+
+    // A partial page can contain page-relative order values. Accept an order match only
+    // when it is consistent with the visible chronological direction or chapter title.
+    const directOnPage1 = page1Entries.find((e) => e.order === clampedTarget);
+    if (
+      directOnPage1 &&
+      (!isDescending || extractChapterNumberFromTitle(directOnPage1.title) === clampedTarget)
+    ) {
+      return { ...directOnPage1, index: clampedTarget };
+    }
+
+    const pageSize = page1Entries.length || 15;
 
     const offsetFromTop = isDescending ? total - clampedTarget : clampedTarget - 1;
     const targetPage = Math.floor(offsetFromTop / pageSize) + 1;
@@ -660,6 +667,14 @@ export class ScribbleFetcher {
     }
 
     const picked = entries[Math.min(indexInPage, entries.length - 1)];
+    if (clampedTarget === 1 && isDescending) {
+      const pickedChapterNumber = extractChapterNumberFromTitle(picked?.title);
+      if (pickedChapterNumber != null && pickedChapterNumber > 1) {
+        throw new Error(
+          `Could not verify the oldest chapter: the calculated TOC page points to ${picked.title}. Load the full chapter list and choose Chapter 1 instead.`
+        );
+      }
+    }
     return { ...picked, index: clampedTarget };
   }
 
