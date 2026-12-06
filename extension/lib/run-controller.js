@@ -1,5 +1,10 @@
 import { ChapterCache } from "./cache.js";
-import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "./epub.js";
+import {
+  buildEpubBytes,
+  chunkChaptersIntoVolumes,
+  getVolumeBoundaryWindow,
+  sanitizeFilename,
+} from "./epub.js";
 import {
   ChallengeBlockedError,
   ScribbleFetcher,
@@ -113,6 +118,7 @@ export async function runDownloadJob(config, {
   let collected = [];
   let collectedCount = 0;
   let flushedCount = 0;
+  let volumeCount = 0;
   let cover = null;
   try {
     reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
@@ -198,40 +204,67 @@ export async function runDownloadJob(config, {
       etaTracker.waitTotalMs = 0;
       reportProgress(collectedCount, targetTotal, `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapter.title}`);
 
-      if (collected.length >= chunkSize) {
-        const [volume] = chunkChaptersIntoVolumes(collected.slice(0, chunkSize), {
-          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
+      const manualBreaksRemaining = (config.manualBreaks || [])
+        .map(Number)
+        .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
+        .map((breakAfter) => breakAfter - flushedCount);
+      const manualBreakReached = manualBreaksRemaining.includes(collected.length);
+      const hasTitleLookahead = collected.length > chunkSize + getVolumeBoundaryWindow(chunkSize);
+      if (manualBreakReached || hasTitleLookahead) {
+        const [volume] = chunkChaptersIntoVolumes(collected, {
+          chunkSize,
+          startNumber: startNumber + flushedCount,
+          seriesTitle: config.titleOverride || state.title || "Series",
+          manualBreaks: manualBreaksRemaining,
         });
-        volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+        volume.volumeIndex = ++volumeCount;
         reportProgress(collectedCount, targetTotal, `Packing ${volume.filename}…`);
         await emitVolume(volume, cover);
-        collected.splice(0, chunkSize);
-        flushedCount += chunkSize;
+        collected.splice(0, volume.chapters.length);
+        flushedCount += volume.chapters.length;
         etaTracker.flushedCount = flushedCount;
       }
       currentUrl = plannedTocSlice ? plannedTocSlice[step + 1]?.url || null : chapter.nextUrl || cachedNextUrl || null;
     }
 
-    if (collected.length) {
+    while (collected.length) {
+      const manualBreaksRemaining = (config.manualBreaks || [])
+        .map(Number)
+        .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
+        .map((breakAfter) => breakAfter - flushedCount);
       const [volume] = chunkChaptersIntoVolumes(collected, {
-        chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
+        chunkSize,
+        startNumber: startNumber + flushedCount,
+        seriesTitle: config.titleOverride || state.title || "Series",
+        manualBreaks: manualBreaksRemaining,
       });
-      volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
+      volume.volumeIndex = ++volumeCount;
       reportProgress(collectedCount, collectedCount, `Packing ${volume.filename}…`);
       await emitVolume(volume, cover);
-      flushedCount += collected.length;
-      collected = [];
+      collected.splice(0, volume.chapters.length);
+      flushedCount += volume.chapters.length;
     }
     reportProgress(collectedCount, collectedCount, `Finished ${collectedCount} chapter(s).`, `Done! Packed ${collectedCount} chapter(s) oldest-to-newest into EPUB.`);
     return { collectedCount };
   } catch (error) {
     if (error?.name !== "AbortError" && collected.length) {
       try {
-        const [volume] = chunkChaptersIntoVolumes(collected, {
-          chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
-        });
-        volume.volumeIndex = Math.floor(flushedCount / chunkSize) + 1;
-        await emitVolume(volume, cover);
+        while (collected.length) {
+          const manualBreaksRemaining = (config.manualBreaks || [])
+            .map(Number)
+            .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
+            .map((breakAfter) => breakAfter - flushedCount);
+          const [volume] = chunkChaptersIntoVolumes(collected, {
+            chunkSize,
+            startNumber: startNumber + flushedCount,
+            seriesTitle: config.titleOverride || state.title || "Series",
+            manualBreaks: manualBreaksRemaining,
+          });
+          volume.volumeIndex = ++volumeCount;
+          await emitVolume(volume, cover);
+          collected.splice(0, volume.chapters.length);
+          flushedCount += volume.chapters.length;
+        }
       } catch { /* Preserve the original failure. */ }
     }
     const message = error?.name === "AbortError"

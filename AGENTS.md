@@ -3,7 +3,7 @@
 ## Repo Brief
 
 `scribble-epub` is a zero-dependency Manifest V3 Chrome Side Panel extension (`extension/`) written in vanilla ES modules.
-It fetches Scribble Hub chapters chronologically from any starting point, caches raw HTML in `IndexedDB`, sanitises content into strict XHTML for ElevenReader TTS, and builds 100-chapter EPUB 3 (`+ NCX`) archives in memory.
+It fetches Scribble Hub chapters chronologically from any starting point, caches raw HTML in `IndexedDB`, sanitises content into strict XHTML for ElevenReader TTS, and builds title-aware EPUB 3 (`+ NCX`) volumes around a 100-chapter default in memory.
 Pushes to `main` trigger `.github/workflows/release.yml` to test, version-stamp (`0.1.<run_number>`), and publish `scribble-hub-to-epub.zip` to GitHub Releases.
 
 ## Read First
