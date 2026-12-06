@@ -35,10 +35,20 @@ Run the automated test suite (Node.js 24+ and Python 3 required for ZIP CRC and 
 npm test
 ```
 
+`npm test` runs unit and integration tests with coverage by default.
+The test runner also accepts layer and coverage flags directly:
+
+```bash
+node test/run.mjs --unit
+node test/run.mjs --integration
+node test/run.mjs --coverage
+node test/run.mjs --unit --coverage
+```
+
 Tests are organised by scope.
 `test/unit/lib/` mirrors `extension/lib/` and covers isolated module behaviour, including state transitions and async cache hydration with mocked cache reads.
 `test/integration/` covers the background, offscreen, and side panel entry points, plus reconnecting panel port behaviour.
-Run `npm test` for both layers, or `npm run test:unit` and `npm run test:integration` separately.
+The `npm run test:unit`, `npm run test:integration`, and `npm run test:coverage` commands are shortcuts to the same runner.
 
 Syntax-check the extension entrypoints without mutating any files:
 
