@@ -122,6 +122,28 @@ test("offscreen download requests time out and pagehide rejects pending requests
   assert.equal(timers.length, 2);
 });
 
+test("offscreen handles a failed browser download response and ends the run", async () => {
+  const { ports, internals } = await loadOffscreen({
+    runDownloadJob: async (_config, { onVolume }) => {
+      await onVolume(new Uint8Array([1]), "failed.epub");
+    },
+  });
+  const [port] = ports;
+  port.send({ type: "START_RUN", config: {}, context: {} });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const download = port.messages.find((message) => message.type === "DOWNLOAD");
+  port.send({
+    type: "DOWNLOAD_RESULT",
+    requestId: download.requestId,
+    error: "The user cancelled the download.",
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(internals.pendingDownloads.size, 0);
+  assert.equal(port.messages.filter((message) => message.type === "RUNNER_STATUS").at(-1).status.running, false);
+});
+
 test("offscreen ignores duplicate starts, aborts active runs, and clears volume URLs", async () => {
   let releaseRun;
   let receivedSignal;

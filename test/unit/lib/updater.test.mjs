@@ -214,3 +214,104 @@ test("update install reports when IndexedDB cannot save the chosen extension fol
     }
   }
 });
+
+test("update install reuses a permitted folder and prompts again when permission is denied", async () => {
+  const previous = {
+    chrome: globalThis.chrome,
+    fetch: globalThis.fetch,
+    indexedDB: globalThis.indexedDB,
+    window: globalThis.window,
+    setTimeout: globalThis.setTimeout,
+  };
+  const archive = new ZipArchive();
+  archive.add("manifest.json", JSON.stringify({ name: "Scribble Hub to EPUB", version: "0.2.0" }));
+  const zipBytes = await archive.toUint8Array();
+
+  try {
+    for (const permission of ["granted", "denied"]) {
+      const writtenFiles = new Map();
+      const storedValues = new Map();
+      let pickerCalls = 0;
+      let permissionCalls = 0;
+      const makeDirectory = (label) => ({
+        async requestPermission() {
+          permissionCalls += 1;
+          return permission;
+        },
+        async getFileHandle(name, options = {}) {
+          if (!options.create) {
+            return { async getFile() { return { async text() {
+              return JSON.stringify({ name: "Scribble Hub to EPUB", version: "0.1.0" });
+            } }; } };
+          }
+          return {
+            async createWritable() {
+              return {
+                async write(bytes) { writtenFiles.set(`${label}/${name}`, new TextDecoder().decode(bytes)); },
+                async close() {},
+              };
+            },
+          };
+        },
+      });
+      const savedDirectory = makeDirectory("saved");
+      const pickedDirectory = makeDirectory("picked");
+      storedValues.set("extensionInstallDir", savedDirectory);
+      const database = {
+        objectStoreNames: { contains: () => true },
+        transaction() {
+          const tx = {
+            objectStore: () => ({
+              get(key) {
+                const request = {};
+                queueMicrotask(() => {
+                  request.result = storedValues.get(key);
+                  request.onsuccess?.();
+                });
+                return request;
+              },
+              put(value, key) {
+                storedValues.set(key, value);
+                queueMicrotask(() => tx.oncomplete?.());
+              },
+            }),
+          };
+          return tx;
+        },
+      };
+      globalThis.indexedDB = {
+        open() {
+          const request = { result: database };
+          queueMicrotask(() => request.onsuccess?.());
+          return request;
+        },
+      };
+      globalThis.fetch = async () => ({
+        url: LATEST_ZIP_URL,
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength),
+      });
+      globalThis.window = {
+        showDirectoryPicker: async () => {
+          pickerCalls += 1;
+          return pickedDirectory;
+        },
+      };
+      globalThis.chrome = { runtime: { reload() {} } };
+      globalThis.setTimeout = () => 1;
+
+      await downloadAndInstallLatestUpdate();
+
+      assert.equal(permissionCalls, 1);
+      assert.equal(pickerCalls, permission === "granted" ? 0 : 1);
+      assert.ok(writtenFiles.has(`${permission === "granted" ? "saved" : "picked"}/manifest.json`));
+      assert.equal(storedValues.get("extensionInstallDir"), permission === "granted" ? savedDirectory : pickedDirectory);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});

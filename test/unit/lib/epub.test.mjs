@@ -122,3 +122,47 @@ test("volume names are sanitised and empty EPUB builds are rejected", async () =
   await assert.rejects(buildEpubBytes({ title: "Empty", chapters: [] }), /zero chapters/);
 });
 
+test("single-chapter volume labels use a singular range", () => {
+  const [volume] = chunkChaptersIntoVolumes([{ title: "Interlude" }], {
+    chunkSize: 1,
+    startNumber: 7,
+    seriesTitle: "Example",
+  });
+
+  assert.equal(volume.filename, "Example - Ch 0007.epub");
+  assert.equal(volume.bookTitle, "Example (Ch. 7)");
+  assert.equal(volume.rangeStart, volume.rangeEnd);
+});
+
+test("EPUB optional metadata defaults cleanly and cover MIME types map to supported formats", async () => {
+  const chapter = { rawContentHtml: "<p>Only chapter.</p>" };
+  const bareBytes = await buildEpubBytes({ chapters: [chapter], parseHtml: parseMiniHtml });
+  const bareEntries = await unzipEntries(bareBytes);
+  const bareOpf = new TextDecoder().decode(bareEntries.find(({ path }) => path === "OEBPS/content.opf").bytes);
+  const bareNav = new TextDecoder().decode(bareEntries.find(({ path }) => path === "OEBPS/nav.xhtml").bytes);
+  assert.match(bareOpf, /<dc:title>Untitled<\/dc:title>/);
+  assert.match(bareOpf, /<dc:creator>Unknown Author<\/dc:creator>/);
+  assert.match(bareOpf, /<dc:language>en<\/dc:language>/);
+  assert.doesNotMatch(bareOpf, /dc:description|dc:subject|cover-image|belongs-to-collection/);
+  assert.match(bareNav, /Chapter 1/);
+  assert.doesNotMatch(bareEntries.map(({ path }) => path).join("\n"), /cover\.xhtml|images\//);
+
+  for (const [contentType, extension, mediaType] of [
+    ["image/gif", "gif", "image/gif"],
+    ["image/webp", "webp", "image/webp"],
+    ["image/avif", "jpg", "image/jpeg"],
+  ]) {
+    const bytes = await buildEpubBytes({
+      title: "Covered",
+      cover: { bytes: new Uint8Array([1]), contentType },
+      chapters: [chapter],
+      parseHtml: parseMiniHtml,
+    });
+    const entries = await unzipEntries(bytes);
+    const imagePath = `OEBPS/images/cover.${extension}`;
+    assert.ok(entries.some(({ path }) => path === imagePath), `${contentType} should map to ${extension}`);
+    const opf = new TextDecoder().decode(entries.find(({ path }) => path === "OEBPS/content.opf").bytes);
+    assert.match(opf, new RegExp(`href="images/cover\\.${extension}" media-type="${mediaType}"`));
+  }
+});
+

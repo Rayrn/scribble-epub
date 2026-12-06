@@ -112,6 +112,9 @@ function createFailingIndexedDb({ requestError = null, transactionError = null }
     objectStoreNames: { contains: () => true },
     transaction() {
       const tx = {
+        abort() {
+          queueMicrotask(() => tx.onabort?.());
+        },
         objectStore() {
           return {
             get() {
@@ -193,6 +196,10 @@ test("cache reads and writes reject when IndexedDB reports request or transactio
     const requestError = new Error("IndexedDB request failed");
     globalThis.indexedDB = createFailingIndexedDb({ requestError });
     await assert.rejects(new ChapterCache().getSeries("series-a"), requestError);
+    await assert.rejects(
+      new ChapterCache().importSeriesArchive({ seriesId: "series-a" }, []),
+      /Cache import was cancelled/,
+    );
 
     const transactionError = new Error("IndexedDB transaction failed");
     globalThis.indexedDB = createFailingIndexedDb({ transactionError });
