@@ -326,6 +326,37 @@ test("the runner's initial idle handshake cannot cancel a pending start after pa
   assert.deepEqual(harness.closeCalls, []);
 });
 
+test("a matching terminal status clears a pending start when its running handshake was lost", async () => {
+  const harness = createBackgroundHarness();
+  const panel = harness.connectPanel();
+  await new Promise((resolve) => setImmediate(resolve));
+  panel.send({ type: "START_RUN", config: startConfig });
+  await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+  const dispatchedContext = harness.runner.messages.find((message) => message.type === "START_RUN").context;
+
+  // Simulate losing the initial running status: the run finishes while the worker has no runner port.
+  harness.runner.disconnect();
+  const reconnectedRunner = createPort("background-runner");
+  harness.connectRunner(reconnectedRunner);
+  await until(() => reconnectedRunner.messages.some((message) => message.type === "GET_RUNNER_STATUS"));
+  reconnectedRunner.send({
+    type: "RUNNER_STATUS",
+    status: { running: false, detail: "Stale", volumes: [], context: { runId: "previous-run" } },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.values.backgroundRunnerStatus.running, true);
+
+  reconnectedRunner.send({
+    type: "RUNNER_STATUS",
+    status: { running: false, detail: "Finished", volumes: [], context: dispatchedContext },
+  });
+  await until(() => harness.values.backgroundRunnerStatus?.detail === "Finished");
+
+  panel.send({ type: "START_RUN", config: { ...startConfig, totalToGrab: 20 } });
+  await until(() => reconnectedRunner.messages.filter((message) => message.type === "START_RUN").length === 1);
+  assert.equal(harness.values.backgroundRunnerStatus.running, true);
+});
+
 test("background runner rejects overlapping start requests", async () => {
   const harness = createBackgroundHarness();
   const panel = harness.connectPanel();

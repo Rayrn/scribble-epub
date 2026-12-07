@@ -113,14 +113,18 @@ chrome.runtime.onConnect.addListener((port) => {
         const preserveClearedVolumes = pendingRunnerVolumeClear
           && Array.isArray(reportedStatus.volumes)
           && reportedStatus.volumes.length > 0;
-        if (pendingRunnerStart && !reportedStatus.running) {
+        const isTerminalStatusForDispatchedRun = pendingRunnerStartDispatched
+          && !reportedStatus.running
+          && reportedStatus.context?.runId != null
+          && reportedStatus.context.runId === runnerStatus.context?.runId;
+        if (pendingRunnerStart && !reportedStatus.running && !isTerminalStatusForDispatchedRun) {
           setRunnerStatus({
             ...runnerStatus,
             ...(Array.isArray(reportedStatus.volumes) ? { volumes: reportedStatus.volumes } : {}),
           });
         } else {
           setRunnerStatus({ ...runnerStatus, ...reportedStatus });
-          if (reportedStatus.running) {
+          if (reportedStatus.running || isTerminalStatusForDispatchedRun) {
             pendingRunnerStart = false;
             pendingRunnerStartDispatched = false;
             pendingRunnerStartToken = null;
