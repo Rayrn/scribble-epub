@@ -1,8 +1,8 @@
 # Scribble Hub to EPUB
 
-A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **100-chapter EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
-
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/Rayrn/scribble-epub?label=Release)](https://github.com/Rayrn/scribble-epub/releases/latest)
+
+A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **100-chapter EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
 
 ## Purpose
 
@@ -72,3 +72,5 @@ node --check extension/lib/updater.js
 
 - [Latest GitHub Release](https://github.com/Rayrn/scribble-epub/releases/latest)
 - [GitHub Actions Release Workflow](.github/workflows/release.yml)
+
+[![Build & Release Extension](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml)
