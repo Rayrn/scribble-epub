@@ -1,0 +1,1201 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+function event() {
+  const listeners = [];
+  return {
+    listeners,
+    addListener(listener) { listeners.push(listener); },
+    emit(...args) { for (const listener of listeners) listener(...args); },
+  };
+}
+
+function makeElement() {
+  const listeners = new Map();
+  const classes = new Set();
+  const children = [];
+  const attributes = new Map();
+  const queriedElements = new Map();
+  return {
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    style: {},
+    listeners,
+    children,
+    classList: {
+      add: (...names) => names.forEach((name) => classes.add(name)),
+      remove: (...names) => names.forEach((name) => classes.delete(name)),
+      toggle: (name, enabled) => enabled ? classes.add(name) : classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+    addEventListener(name, listener) {
+      const handlers = listeners.get(name) || [];
+      handlers.push(listener);
+      listeners.set(name, handlers);
+    },
+    append(...elements) { children.push(...elements); },
+    appendChild(element) { children.push(element); },
+    replaceChildren(...elements) { children.splice(0, children.length, ...elements); },
+    click() { this.clicked = true; },
+    getAttribute(name) { return attributes.get(name) ?? null; },
+    setAttribute(name, value) { attributes.set(name, String(value)); },
+    querySelector(selector) {
+      if (!queriedElements.has(selector)) queriedElements.set(selector, makeElement());
+      return queriedElements.get(selector);
+    },
+  };
+}
+
+function makePort() {
+  const onMessage = event();
+  const messages = [];
+  return {
+    messages,
+    onMessage,
+    onDisconnect: event(),
+    postMessage(message) { messages.push(message); },
+    send(message) { onMessage.emit(message); },
+  };
+}
+
+// The integration harness keeps the side panel connected to a deterministic
+// worker port. Reconnection and panel-state algorithms have their own unit
+// coverage, so don't load those production libraries into this layer.
+function createReconnectingPort({ connectPort, onMessage, onDisconnect = () => {} }) {
+  let port;
+  let ready = false;
+  const postedOptions = [];
+  return {
+    connect() {
+      if (ready) return true;
+      try {
+        port = connectPort();
+        ready = true;
+        port.onMessage.addListener(onMessage);
+        port.onDisconnect.addListener(() => {
+          ready = false;
+          onDisconnect();
+        });
+        return true;
+      } catch {
+        ready = false;
+        return false;
+      }
+    },
+    post(message, options) {
+      postedOptions.push({ message, options });
+      if (!ready && !this.connect()) return false;
+      try {
+        port.postMessage(message);
+        return true;
+      } catch {
+        ready = false;
+        onDisconnect();
+        return false;
+      }
+    },
+    postedOptions,
+  };
+}
+
+const panelState = {
+  restoreContextForNewRunnerRun(previous, next, restore) {
+    const nextRunId = next?.context?.runId;
+    const isNewRun = !previous?.running || (nextRunId != null && nextRunId !== previous?.context?.runId);
+    if (!next?.running || !isNewRun || !next.context?.state?.seriesId) return false;
+    restore(next.context);
+    return true;
+  },
+  canStartBackgroundRun: (running, updating) => !running && !updating,
+  localOperationOwnsPanel: (local, remote) => Boolean(local && !remote),
+  mergeGeneratedVolumes: (existing, incoming) => [
+    ...existing.filter((volume) => !volume.background),
+    ...incoming.map((volume) => ({ filename: volume.filename, blobUrl: volume.url, background: true })),
+  ],
+  getBackgroundVolumeSignature: (volumes) => volumes.map((volume) => `${volume.url}\n${volume.filename}`).join("\n\n"),
+  resetRunnerSeriesState(state) {
+    state.tocEntries = [];
+    state.newestCachedChapter = null;
+  },
+  applyNewestCachedChapterIfCurrent(state, seriesId, selectedId, chapters) {
+    if (seriesId !== selectedId) return { applied: false, chapter: null };
+    const newest = [...chapters].sort((a, b) => {
+      const number = (chapter) => Number(chapter.title.match(/chapter\s+(\d+)/i)?.[1]) || Number(chapter.chapterId) || 0;
+      return number(a) - number(b);
+    }).at(-1) || null;
+    state.newestCachedChapter = newest;
+    return { applied: true, chapter: newest };
+  },
+  async hydrateCachedSeriesState(state, seriesId, { getSelectedSeriesId, getSeries, getChapters }) {
+    const [series, chapters] = await Promise.all([getSeries(seriesId), getChapters(seriesId)]);
+    if (getSelectedSeriesId() !== seriesId) return { applied: false, chapter: null };
+    if (series) {
+      if (!state.title) state.title = series.title || state.title;
+      if (!state.author || state.author === "Unknown Author") state.author = series.author || state.author;
+      if (!state.coverUrl) state.coverUrl = series.coverUrl || state.coverUrl;
+      if (!state.description) state.description = series.description || state.description;
+      if (!state.genres?.length) state.genres = series.genres || state.genres;
+      if (!state.totalChapters) state.totalChapters = series.totalChapters || state.totalChapters;
+      if (!state.tocEntries.length) state.tocEntries = series.tocEntries || state.tocEntries;
+    }
+    return panelState.applyNewestCachedChapterIfCurrent(state, seriesId, seriesId, chapters);
+  },
+};
+
+async function loadSidePanel(options = {}) {
+  const port = makePort();
+  const nodes = new Map();
+  const savedPrefs = {};
+  const createdElements = [];
+  const revokedUrls = [];
+  const windowListeners = new Map();
+  const URLApi = class TestURL extends URL {};
+  URLApi.createObjectURL = () => "blob:test-" + (revokedUrls.length + createdElements.length + 1);
+  URLApi.revokeObjectURL = (url) => revokedUrls.push(url);
+  const byId = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeElement());
+    return nodes.get(id);
+  };
+  const chips = (options.grabPresets || []).map((value) => {
+    const chip = makeElement();
+    chip.setAttribute("data-grab", value);
+    return chip;
+  });
+  const cache = options.cache || {};
+  const fetcherOptions = options.fetcher || {};
+  const chrome = {
+    runtime: {
+      connect: ({ name }) => {
+        assert.equal(name, "sidepanel-ui");
+        return port;
+      },
+      getManifest: () => ({ version: "0.1.20" }),
+    },
+    storage: { local: {
+      get: async (defaults) => options.storageGet
+        ? options.storageGet(defaults)
+        : ({ ...defaults, ...savedPrefs }),
+      set: async (values) => options.storageSet
+        ? options.storageSet(values)
+        : Object.assign(savedPrefs, values),
+    } },
+    tabs: { onActivated: event(), onUpdated: event(), query: async () => options.tabs || [] },
+    scripting: { executeScript: async (...args) => options.executeScript?.(...args) || [] },
+  };
+  const document = {
+    getElementById: byId,
+    querySelector: () => byId("wait-time"),
+    querySelectorAll: (selector) => selector === "[data-grab]" ? chips : [],
+    createElement: (tag) => {
+      const element = makeElement();
+      element.tagName = tag;
+      createdElements.push(element);
+      return element;
+    },
+  };
+  const sourceUrl = new URL("../../extension/sidepanel.js", import.meta.url);
+  const source = fs.readFileSync(sourceUrl, "utf8")
+    .replace(/^import[\s\S]*?;\s*/gm, "");
+  class ChapterCache {
+    async countChaptersForSeries(...args) { return await cache.countChaptersForSeries?.(...args) ?? 0; }
+    async getChaptersForSeries(...args) { return await cache.getChaptersForSeries?.(...args) ?? []; }
+    async getSeries(...args) { return await cache.getSeries?.(...args) ?? null; }
+    async saveSeries(...args) { return await cache.saveSeries?.(...args); }
+    async saveChapter(...args) { return await cache.saveChapter?.(...args) ?? args[0]; }
+    async clearSeriesCache(...args) { return await cache.clearSeriesCache?.(...args) ?? 0; }
+    async clearChaptersForSeries(...args) { return await cache.clearChaptersForSeries?.(...args) ?? 0; }
+    async importSeriesArchive(...args) { return await cache.importSeriesArchive?.(...args); }
+  }
+  class ScribbleFetcher {
+    constructor(config) { this.config = config; }
+    setDelayMs(value) { this.delayMs = value; }
+    async fetchDocument(...args) { return fetcherOptions.fetchDocument?.(...args); }
+    async fetchBinary(...args) { return fetcherOptions.fetchBinary?.(...args) ?? null; }
+    async fetchSeriesTocOldestFirst(...args) { return fetcherOptions.fetchSeriesTocOldestFirst?.(...args) ?? []; }
+    async clearNavigationHeaders(...args) { return fetcherOptions.clearNavigationHeaders?.(...args); }
+  }
+  const sandbox = {
+    chrome,
+    document,
+    window: {
+      location: { href: "chrome-extension://test/sidepanel.html" },
+      addEventListener: (type, callback) => windowListeners.set(type, callback),
+    },
+    URL: URLApi,
+    Blob,
+    AbortController,
+    Map,
+    Set,
+    Promise,
+    setTimeout: options.setTimeout || setTimeout,
+    clearTimeout: options.clearTimeout || clearTimeout,
+    console,
+    confirm: options.confirm || (() => true),
+    ChapterCache,
+    parseSafeHtml: options.parseSafeHtml || (() => null),
+    buildEpubBytes: options.buildEpubBytes || (async () => new Uint8Array()),
+    chunkChaptersIntoVolumes: options.chunkChaptersIntoVolumes || (() => []),
+    sanitizeFilename: options.sanitizeFilename || ((name) => name),
+    checkLatestRelease: options.checkLatestRelease || (async () => ({ updateAvailable: false })),
+    downloadAndInstallLatestUpdate: options.downloadAndInstallLatestUpdate || (async () => {}),
+    createReconnectingPort,
+    DEFAULT_DELAY_MS: 7500,
+    ScribbleFetcher,
+    classifyScribbleUrl: options.classifyScribbleUrl || (() => ({ kind: "other" })),
+    extractChapterNumberFromTitle: options.extractChapterNumberFromTitle || (() => null),
+    normalizeTocOldestFirst: options.normalizeTocOldestFirst || ((entries) => entries),
+    parseChapterDocument: options.parseChapterDocument || (() => ({})),
+    parseSeriesDocument: options.parseSeriesDocument || (() => ({})),
+    ...panelState,
+  };
+
+  const internals = await vm.runInNewContext(`(async () => { ${source}
+    return {
+      state, cache, fetcher, selectedCacheChapterIds, cacheChapterRecords,
+      refreshCacheBadges, renderCacheChapterList, refreshCacheChapterList,
+      refreshNewestCachedChapter, validateCacheArchive, handleImportSeriesCache,
+      handleExportSeriesCache, handleClearSelectedCache, setStartPoint, renderStoryState, renderTocDropdown,
+      hydrateFromCachedSeries, applyParsedDocument, detectActiveTab,
+      handleLoadFullToc, launchBackgroundRun, handleRepackCached,
+      clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
+      requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
+      contextConnection,
+      applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
+      renderVolumesList, savePrefs, updateVolumePreviewHint, getCleanerOptions,
+      getCachedChapterStartNumber, showBanner, rejectPendingDownloads,
+      rejectPendingUpdateLockRequests,
+    };
+  })()`, sandbox, { filename: fileURLToPath(sourceUrl) });
+  return { port, byId, chrome, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
+}
+
+function seriesPageOptions(seriesUrl, overrides = {}) {
+  const seriesId = "411747";
+  return {
+    tabs: [{ id: 9, url: seriesUrl, active: true }],
+    executeScript: async () => [{ result: { href: seriesUrl, html: "<html>series</html>" } }],
+    parseSafeHtml: (html) => ({ html }),
+    classifyScribbleUrl: (value) => {
+      if (value === seriesUrl) return { kind: "series", canonicalUrl: seriesUrl, seriesId };
+      const chapterMatch = String(value).match(/\/chapter\/(\d+)/);
+      if (chapterMatch) return {
+        kind: "chapter", canonicalUrl: value, seriesId, chapterId: chapterMatch[1],
+      };
+      return { kind: "other" };
+    },
+    parseSeriesDocument: () => ({
+      seriesId, seriesUrl, title: "Example Story", author: "Example Author",
+      coverUrl: null, description: "", genres: [], totalChapters: 3,
+      firstChapterUrl: "https://www.scribblehub.com/read/story/chapter/1/",
+      continueChapterUrl: null, continueChapterLabel: null,
+    }),
+    cache: {
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return []; },
+      async countChaptersForSeries() { return 0; },
+      async saveSeries() {},
+    },
+    extractChapterNumberFromTitle: (title) => Number(String(title).match(/^Chapter (\d+)/)?.[1]) || null,
+    ...overrides,
+  };
+}
+
+async function runTocLoadWithGrantedOperationLock(panel) {
+  const loading = panel.internals.handleLoadFullToc();
+  await new Promise((resolve) => setImmediate(resolve));
+  const request = panel.port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
+  assert.ok(request, "TOC loading should reserve the shared operation lock");
+  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: request.requestId, acquired: true });
+  await loading;
+}
+
+test("side panel entry point connects to the worker and renders background progress", async () => {
+  const { port, byId, chrome } = await loadSidePanel();
+  assert.equal(byId("extVersionLabel").textContent, "v0.1.20");
+  assert.equal(chrome.tabs.onActivated.listeners.length, 1);
+
+  port.send({
+    type: "RUNNER_STATUS",
+    status: {
+      running: true,
+      countText: "12 / 100",
+      detail: "Fetching chapter 12…",
+      progressPercent: 12,
+      eta: "~8m",
+      wait: "4.5s",
+      waitVisible: true,
+      volumes: [],
+    },
+  });
+
+  assert.equal(byId("actionCard").hidden, false);
+  assert.equal(byId("progressPanel").hidden, false);
+  assert.equal(byId("progressCountText").textContent, "12 / 100");
+  assert.equal(byId("progressDetailText").textContent, "Fetching chapter 12…");
+  assert.equal(byId("progressBarFill").style.width, "12%");
+  assert.equal(byId("etaText").textContent, "~8m");
+  assert.equal(byId("wait-time").textContent, "4.5s");
+  assert.equal(byId("startRunBtn").disabled, true);
+});
+
+test("side panel honors the shared update lock and releases it on a no-update result", async () => {
+  const { port, byId } = await loadSidePanel();
+  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: true });
+  assert.equal(byId("startRunBtn").disabled, true);
+  assert.equal(byId("updateExtBtn").disabled, true);
+
+  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: false });
+  assert.equal(byId("startRunBtn").disabled, false);
+
+  const clickUpdate = byId("updateExtBtn").listeners.get("click")[0];
+  const update = clickUpdate({ shiftKey: false });
+  const lockRequest = port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
+  assert.ok(lockRequest);
+  port.send({
+    type: "UPDATE_LOCK_RESULT",
+    requestId: lockRequest.requestId,
+    acquired: true,
+  });
+  await update;
+
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
+  assert.equal(byId("startRunBtn").disabled, false);
+});
+
+test("closing the side panel releases an abandoned update lock", async () => {
+  const { port, windowListeners, internals } = await loadSidePanel();
+  const request = internals.requestExtensionUpdateLock();
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
+  await request;
+
+  windowListeners.get("pagehide")();
+
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
+});
+
+test("closing the side panel keeps the update lock during extension file writes", async () => {
+  const panel = await loadSidePanel({
+    checkLatestRelease: async () => ({ latestVersion: "0.1.21", updateAvailable: true }),
+    downloadAndInstallLatestUpdate: async ({ onStatus }) => onStatus("Writing v0.1.21 files…"),
+  });
+  const update = panel.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  const lockRequest = panel.port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
+  await update;
+
+  panel.windowListeners.get("pagehide")();
+
+  assert.equal(panel.port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId), false);
+  panel.internals.releaseExtensionUpdateLock();
+});
+
+test("update locks renew while active, expire in other panels, and queue their release", async () => {
+  const timers = [];
+  const { byId, port, internals } = await loadSidePanel({
+    setTimeout(callback, delay) {
+      const timer = { callback, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) { timer.cleared = true; },
+  });
+  const request = internals.requestExtensionUpdateLock();
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
+  await request;
+
+  const renewalTimer = timers.find((timer) => timer.delay === 60_000 && !timer.cleared);
+  assert.ok(renewalTimer);
+  renewalTimer.callback();
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_RENEW" && message.lockId === lockRequest.lockId));
+
+  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: true, expiresAt: Date.now() + 1000 });
+  const expiryTimer = timers.find((timer) => timer.delay === 1000 && !timer.cleared);
+  assert.ok(expiryTimer);
+  assert.equal(byId("startRunBtn").disabled, true);
+  expiryTimer.callback();
+  assert.equal(byId("startRunBtn").disabled, false);
+
+  internals.releaseExtensionUpdateLock();
+  const release = internals.contextConnection.postedOptions.find(({ message }) => message.type === "UPDATE_LOCK_END");
+  assert.equal(release.options.queueWhenDisconnected, true);
+});
+
+test("a late successful update-lock response releases its lock", async () => {
+  const timers = [];
+  const { port, internals } = await loadSidePanel({
+    setTimeout(callback, delay) {
+      const timer = { callback, delay };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout() {},
+  });
+  const request = internals.requestExtensionUpdateLock();
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  timers.find((timer) => timer.delay === 10_000).callback();
+  await assert.rejects(request, /Timed out while reserving/);
+
+  port.send({
+    type: "UPDATE_LOCK_RESULT",
+    requestId: lockRequest.requestId,
+    lockId: lockRequest.lockId,
+    acquired: true,
+  });
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
+});
+
+test("an unavailable worker does not queue an update-lock request that can acquire later", async () => {
+  const { internals } = await loadSidePanel();
+  let submittedOptions;
+  internals.contextConnection.post = (_message, options) => {
+    submittedOptions = options;
+    return false;
+  };
+
+  await assert.rejects(internals.requestExtensionUpdateLock(), /background connection is unavailable/i);
+  assert.equal(submittedOptions, undefined);
+});
+
+test("Stop queues its control message across worker reconnection", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.applyRemoteRunStatus({ running: true, context: { state: { seriesId: "123" } } });
+  byId("stopRunBtn").listeners.get("click")[0]();
+  const stop = internals.contextConnection.postedOptions.find(({ message }) => message.type === "STOP_RUN");
+  assert.equal(stop.options.queueWhenDisconnected, true);
+});
+
+test("side panel detects an open chapter, caches it, and dispatches the configured background run", async () => {
+  const url = "https://www.scribblehub.com/read/411747-story/chapter/411851/";
+  const chapter = {
+    seriesId: "411747",
+    chapterId: "411851",
+    title: "Chapter 101: The Next Step",
+    url,
+    seriesTitle: "Example Story",
+    seriesUrl: "https://www.scribblehub.com/series/411747/story/",
+    author: "Example Author",
+    rawContentHtml: "<p>Already open in the tab.</p>",
+    wordCount: 5,
+  };
+  const savedChapters = [];
+  const { port, byId, savedPrefs } = await loadSidePanel({
+    tabs: [{ id: 8, url, active: true }],
+    executeScript: async () => [{ result: { href: url, html: "<html>chapter</html>" } }],
+    parseSafeHtml: (html) => ({ html }),
+    classifyScribbleUrl: (value) => value === url
+      ? { kind: "chapter", canonicalUrl: url, inferredSeriesUrl: chapter.seriesUrl, seriesId: chapter.seriesId }
+      : { kind: "other" },
+    parseChapterDocument: () => chapter,
+    extractChapterNumberFromTitle: (title) => Number(title.match(/^Chapter (\d+)/)?.[1]) || null,
+    cache: {
+      async saveChapter(item) { savedChapters.push(item); return item; },
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return savedChapters; },
+      async countChaptersForSeries() { return savedChapters.length; },
+    },
+  });
+
+  assert.deepEqual(savedChapters.map(({ chapterId }) => chapterId), ["411851"]);
+  assert.equal(byId("storyTitleText").textContent, "Example Story");
+  assert.equal(byId("storyAuthorText").textContent, "Example Author");
+  assert.equal(byId("cachedCountBadge").textContent, "1 cached");
+  assert.equal(byId("startChapterLabel").textContent, "Chapter 101: The Next Step");
+  assert.equal(byId("startNumberInput").value, 101);
+
+  byId("totalToGrabInput").value = "25";
+  byId("chunkSizeInput").value = "10";
+  byId("delaySecondsInput").value = "3";
+  byId("titleInput").value = "Edited Story";
+  byId("authorInput").value = "Edited Author";
+  await byId("startRunBtn").listeners.get("click")[0]();
+
+  const start = port.messages.find((message) => message.type === "START_RUN");
+  assert.ok(start);
+  assert.equal(start.config.state.startUrl, url);
+  assert.equal(start.config.state.seriesId, "411747");
+  assert.equal(start.config.titleOverride, "Edited Story");
+  assert.equal(start.config.authorOverride, "Edited Author");
+  assert.equal(start.config.startNumber, 101);
+  assert.equal(start.config.totalToGrab, 25);
+  assert.equal(start.config.chunkSize, 10);
+  assert.equal(start.config.delaySeconds, 3);
+  assert.equal(savedPrefs.totalToGrab, 25);
+  assert.equal(byId("startRunBtn").disabled, true);
+});
+
+test("side panel loads an oldest-first TOC and resets controls after completion", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const entries = [
+    { index: 1, title: "Chapter 1: First", url: "https://www.scribblehub.com/read/story/chapter/1/" },
+    { index: 2, title: "Interlude: Between", url: "https://www.scribblehub.com/read/story/chapter/2/" },
+  ];
+  const saveCalls = [];
+  const panel = await loadSidePanel({
+    tabs: [{ id: 9, url: seriesUrl, active: true }],
+    executeScript: async () => [{ result: { href: seriesUrl, html: "<html>series</html>" } }],
+    parseSafeHtml: (html) => ({ html }),
+    classifyScribbleUrl: (value) => value === seriesUrl
+      ? { kind: "series", canonicalUrl: seriesUrl, seriesId: "411747" }
+      : { kind: "other" },
+    parseSeriesDocument: () => ({
+      seriesId: "411747", seriesUrl, title: "Example Story", author: "Author",
+      totalChapters: 2, firstChapterUrl: entries[0].url, continueChapterUrl: entries[1].url,
+      continueChapterLabel: "Continue at Interlude", genres: [],
+    }),
+    cache: {
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return []; },
+      async countChaptersForSeries() { return 0; },
+      async saveSeries(record) { saveCalls.push(record); },
+    },
+    fetcher: {
+      async fetchSeriesTocOldestFirst(config) {
+        assert.equal(config.seriesMeta.seriesId, "411747");
+        assert.equal(config.tabId, 9);
+        config.onProgress({ phase: "ajax", loaded: 1, total: 2 });
+        return entries;
+      },
+      async clearNavigationHeaders() {},
+    },
+  });
+
+  const { byId, fetcherOptions } = panel;
+  await runTocLoadWithGrantedOperationLock(panel);
+
+  assert.equal(byId("tocPickerWrap").hidden, false);
+  assert.equal(byId("tocStartSelect").children.length, 2);
+  assert.equal(byId("startChapterLabel").textContent, "#1 — Chapter 1: First");
+  assert.equal(byId("startNumberInput").value, 1);
+  assert.match(byId("statusBanner").textContent, /Loaded 2 chapters sorted Oldest/);
+  assert.equal(byId("progressPanel").hidden, true);
+  assert.equal(byId("progressCountText").textContent, "1 / 2");
+  assert.equal(byId("progressBarFill").style.width, "50%");
+  assert.equal(byId("progressDetailText").textContent, "Loading full chapter list…");
+  assert.equal(byId("stopRunBtn").hidden, true);
+  assert.equal(saveCalls.at(-1).totalChapters, 2);
+  assert.equal(typeof fetcherOptions.fetchSeriesTocOldestFirst, "function");
+});
+
+test("side panel filters cached chapters and clears only the selected visible records", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  let chapterRecords = [
+    { seriesId: "411747", chapterId: "1", title: "Chapter 1: First", url: "https://www.scribblehub.com/read/story/chapter/1/", rawContentHtml: "one" },
+    { seriesId: "411747", chapterId: "2", title: "Interlude: Between", url: "https://www.scribblehub.com/read/story/chapter/2/", rawContentHtml: "two" },
+    { seriesId: "411747", chapterId: "3", title: "Chapter 2: Second", url: "https://www.scribblehub.com/read/story/chapter/3/", rawContentHtml: "three" },
+  ];
+  let clearedIds;
+  const { byId } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return chapterRecords; },
+      async countChaptersForSeries() { return chapterRecords.length; },
+      async saveSeries() {},
+      async clearChaptersForSeries(_seriesId, ids) {
+        clearedIds = ids;
+        chapterRecords = chapterRecords.filter((chapter) => !ids.includes(chapter.chapterId));
+        return ids.length;
+      },
+    },
+    confirm: () => true,
+  }));
+
+  byId("cacheManagerDetails").open = true;
+  await byId("cacheManagerDetails").listeners.get("toggle")[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byId("cacheChapterList").children.length, 3);
+
+  byId("cacheChapterFilterInput").value = "interlude";
+  byId("cacheChapterFilterInput").listeners.get("input")[0]();
+  assert.equal(byId("cacheChapterList").children.length, 1);
+  const [label] = byId("cacheChapterList").children;
+  assert.match(label.children[1].textContent, /Interlude/);
+
+  byId("selectVisibleCacheBtn").listeners.get("click")[0]();
+  assert.equal(byId("cacheSelectionSummary").textContent, "1 selected");
+  await byId("clearSelectedCacheBtn").listeners.get("click")[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(clearedIds)), ["2"]);
+  assert.equal(chapterRecords.length, 2);
+  assert.match(byId("statusBanner").textContent, /Cleared 1 selected cached chapter/);
+});
+
+test("side panel exports the active series cache as a downloadable JSON archive", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const chapter = {
+    seriesId: "411747", chapterId: "1", title: "Chapter 1: First",
+    url: "https://www.scribblehub.com/read/story/chapter/1/", rawContentHtml: "<p>Body</p>",
+  };
+  const timers = [];
+  const { byId, createdElements } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getSeries() { return { seriesId: "411747", seriesUrl, title: "Example Story", author: "Example Author" }; },
+      async getChaptersForSeries() { return [chapter]; },
+      async countChaptersForSeries() { return 1; },
+      async saveSeries() {},
+    },
+    sanitizeFilename: (name) => name.replaceAll(" ", "-"),
+    setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+  }));
+
+  await byId("exportCacheBtn").listeners.get("click")[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  const link = createdElements.find((element) => element.tagName === "a");
+  assert.ok(link);
+  assert.equal(link.download, "Example-Story-cache.json");
+  assert.equal(link.clicked, true);
+  assert.equal(timers[0].delay, 60_000);
+  assert.match(byId("statusBanner").textContent, /Exported 1 cached chapter/);
+});
+
+test("cache archive validation normalises metadata and rejects invalid, mismatched, and duplicate chapters", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  const archive = {
+    format: "scribble-hub-to-epub-cache",
+    version: 1,
+    series: { seriesId: "411747", seriesUrl, title: "Story", genres: ["Fantasy"] },
+    chapters: [{
+      seriesId: "411747", chapterId: "9",
+      url: "https://www.scribblehub.com/read/story/chapter/9/",
+      title: "Chapter 9", rawContentHtml: "<p>Body</p>", nextUrl: "https://example.org/invalid",
+    }],
+  };
+
+  const normalised = internals.validateCacheArchive(archive);
+  assert.equal(normalised.series.seriesUrl, seriesUrl);
+  assert.equal(normalised.chapters[0].seriesTitle, "Story");
+  assert.equal(normalised.chapters[0].nextUrl, null);
+  assert.equal(normalised.chapters[0].wordCount, 0);
+  const invalidSeriesUrl = internals.validateCacheArchive({
+    ...archive,
+    series: { ...archive.series, seriesUrl: "https://example.org/not-a-story" },
+  });
+  assert.equal(invalidSeriesUrl.series.seriesUrl, "https://www.scribblehub.com/series/411747/");
+  assert.throws(() => internals.validateCacheArchive({ ...archive, format: "unknown" }), /not a supported/);
+  assert.throws(() => internals.validateCacheArchive({ ...archive, chapters: [] }), /missing its series/);
+  assert.throws(() => internals.validateCacheArchive({ ...archive, series: { ...archive.series, seriesId: "999" } }), /matching Scribble Hub series/);
+  assert.throws(() => internals.validateCacheArchive({
+    ...archive,
+    chapters: [...archive.chapters, { ...archive.chapters[0] }],
+  }), /malformed or mismatched chapter/);
+  assert.throws(() => internals.validateCacheArchive({
+    ...archive,
+    chapters: [{ ...archive.chapters[0], rawContentHtml: null }],
+  }), /malformed or mismatched chapter/);
+});
+
+test("cache import confirms replacements, imports normalised records, and reports malformed files", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const imported = [];
+  const archive = {
+    format: "scribble-hub-to-epub-cache", version: 1,
+    series: { seriesId: "411747", seriesUrl, title: "Imported Story", author: "Author" },
+    chapters: [{
+      seriesId: "411747", chapterId: "9",
+      url: "https://www.scribblehub.com/read/story/chapter/9/",
+      title: "Chapter 9", rawContentHtml: "<p>Body</p>",
+    }],
+  };
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return []; },
+      async countChaptersForSeries() { return 0; },
+      async saveSeries() {},
+      async importSeriesArchive(...args) { imported.push(args); },
+    },
+  }));
+  const fileEvent = { target: { files: [{ text: async () => JSON.stringify(archive) }], value: "cache.json" } };
+  await internals.handleImportSeriesCache(fileEvent);
+  assert.equal(fileEvent.target.value, "");
+  assert.equal(imported.length, 1);
+  assert.equal(imported[0][1][0].seriesId, "411747");
+  assert.match(byId("statusBanner").textContent, /Imported 1 cached chapter/);
+
+  await internals.handleImportSeriesCache({ target: { files: [{ text: async () => "not json" }], value: "bad.json" } });
+  assert.match(byId("statusBanner").textContent, /Cache import failed/);
+});
+
+test("empty cache views and exports explain that there is nothing stored", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  internals.state.seriesId = "411747";
+  await internals.refreshCacheBadges();
+  await internals.refreshCacheChapterList();
+  assert.equal(byId("cacheChapterList").children[0].textContent, "No cached chapters for this series yet.");
+  await internals.handleExportSeriesCache();
+  assert.match(byId("statusBanner").textContent, /no cached chapters.*export/i);
+});
+
+test("side panel renders story, start point, and filtered TOC state for both page modes", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  const state = internals.state;
+
+  state.seriesId = "";
+  state.startUrl = null;
+  state.startBySeriesIndex = false;
+  internals.renderStoryState();
+  assert.equal(byId("emptyStateCard").hidden, false);
+  internals.setStartPoint({ url: "/chapter/7", label: "Chapter 7: Return" });
+  assert.equal(byId("startNumberInput").value, 7);
+  state.mode = "chapter";
+  state.startUrl = "/chapter/7";
+  state.seriesId = "411747";
+  state.title = "Example Story";
+  state.author = "Example Author";
+  state.coverUrl = "https://cdn.example/cover.jpg";
+  state.totalChapters = 3;
+  state.continueChapterUrl = null;
+  state.newestCachedChapter = null;
+  internals.renderStoryState();
+  assert.equal(byId("pageModeBadge").textContent, "Chapter Tab");
+  assert.equal(byId("totalChaptersBadge").hidden, false);
+  assert.equal(byId("coverPreview").hidden, false);
+  assert.equal(byId("seriesStartBox").hidden, true);
+
+  state.mode = "series";
+  state.continueChapterUrl = "/chapter/3";
+  state.continueChapterLabel = "Continue at Chapter 3";
+  state.tocEntries = [
+    { index: 1, title: "Chapter 1: Start", url: "/chapter/1" },
+    { index: 2, title: "Interlude", url: "/chapter/2" },
+  ];
+  state.startUrl = null;
+  internals.renderTocDropdown("2");
+  assert.equal(byId("tocStartSelect").children.length, 1);
+  assert.equal(state.startUrl, "/chapter/2");
+  assert.equal(byId("startNumberInput").value, 2);
+  internals.renderStoryState();
+  assert.equal(byId("pageModeBadge").textContent, "Series Page");
+  assert.equal(byId("useContinueChBtn").hidden, false);
+  assert.equal(byId("useContinueChBtn").textContent, "Continue at Chapter 3");
+});
+
+test("remote runner status restores a changed story and keeps its UI in sync", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { byId, internals, chips } = await loadSidePanel({
+    ...seriesPageOptions(seriesUrl),
+    grabPresets: ["100", "200", "300", "500", "all"],
+  });
+  internals.restoreRunnerContext({
+    state: {
+      mode: "series", seriesId: "999", seriesUrl: "https://www.scribblehub.com/series/999/story/",
+      title: "Restored", author: "Author", startUrl: "/chapter/4", startLabel: "Chapter 4",
+      totalChapters: 10, grabAllRemaining: true,
+    },
+    startNumber: 4, totalToGrab: 300, chunkSize: 5,
+    titleOverride: "Override", authorOverride: "Edited Author",
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(internals.state.seriesId, "999");
+  assert.equal(byId("titleInput").value, "Override");
+  assert.equal(byId("authorInput").value, "Edited Author");
+  assert.equal(byId("startNumberInput").value, 4);
+  assert.equal(byId("totalToGrabInput").value, 300);
+  assert.equal(byId("totalToGrabInput").disabled, true);
+  assert.equal(chips.find((chip) => chip.getAttribute("data-grab") === "all").classList.contains("active"), true);
+  assert.equal(byId("chunkSizeInput").value, 5);
+  assert.equal(byId("cacheChapterFilterInput").value, "");
+});
+
+test("side panel handles preference storage failures and keeps safe defaults", async () => {
+  const { byId, internals } = await loadSidePanel({
+    storageGet: async () => { throw new Error("storage unavailable"); },
+    storageSet: async () => { throw new Error("storage unavailable"); },
+  });
+  byId("chunkSizeInput").value = "bad";
+  byId("totalToGrabInput").value = "0";
+  byId("delaySecondsInput").value = "1";
+  await internals.savePrefs();
+  internals.updateVolumePreviewHint();
+  assert.equal(internals.state.running, false);
+  assert.match(byId("volumePreviewHint").textContent, /100 per book/);
+});
+
+test("side panel resolves and rejects browser download requests and clears local volumes", async () => {
+  const { port, byId, internals } = await loadSidePanel();
+  const success = internals.requestBackgroundDownload("blob:one", "one.epub", false);
+  const successMessage = port.messages.find((message) => message.type === "DOWNLOAD");
+  port.send({ type: "DOWNLOAD_RESULT", requestId: successMessage.requestId, downloadId: 17 });
+  assert.equal(await success, 17);
+
+  const failure = internals.requestBackgroundDownload("blob:two", "two.epub", true);
+  const failureMessage = port.messages.filter((message) => message.type === "DOWNLOAD").at(-1);
+  port.send({ type: "DOWNLOAD_RESULT", requestId: failureMessage.requestId, error: "denied" });
+  await assert.rejects(failure, /denied/);
+
+  internals.state.generatedBlobs.push({ filename: "one.epub", blobUrl: "blob:one" });
+  internals.clearGeneratedVolumes();
+  assert.deepEqual(JSON.parse(JSON.stringify(port.messages.at(-1))), { type: "CLEAR_VOLUMES" });
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.contextConnection.postedOptions.at(-1).options)), { queueWhenDisconnected: true });
+  assert.equal(internals.state.generatedBlobs.length, 0);
+  assert.equal(byId("volumesListWrap").hidden, true);
+});
+
+test("side panel cover handling is optional and ignores fetch failures", async () => {
+  const { byId, internals } = await loadSidePanel({ fetcher: {
+    async fetchBinary(url, options) {
+      assert.equal(url, "https://cdn.example/cover.jpg");
+      assert.equal(options.referer, "https://www.scribblehub.com/");
+      return new Uint8Array([1, 2, 3]);
+    },
+  } });
+  internals.state.coverUrl = "https://cdn.example/cover.jpg";
+  byId("optIncludeCover").checked = false;
+  assert.equal(await internals.maybeFetchCoverBytes(), null);
+  byId("optIncludeCover").checked = true;
+  internals.state.seriesUrl = "";
+  assert.deepEqual(Array.from(await internals.maybeFetchCoverBytes()), [1, 2, 3]);
+  const failed = await loadSidePanel({ fetcher: { async fetchBinary() { throw new Error("cover unavailable"); } } });
+  failed.internals.state.coverUrl = "https://cdn.example/cover.jpg";
+  failed.byId("optIncludeCover").checked = true;
+  assert.equal(await failed.internals.maybeFetchCoverBytes(), null);
+});
+
+test("manual URLs, custom starts, grab presets, and setting changes update the panel state", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const fetched = [];
+  const { port, byId, chips, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    grabPresets: ["100", "all"],
+    fetcher: {
+      async fetchDocument(url, options) { fetched.push({ url, options }); return { html: "manual" }; },
+      async clearNavigationHeaders() {},
+    },
+  }));
+
+  byId("manualUrlInput").value = "https://example.com/invalid";
+  await byId("loadManualUrlBtn").listeners.get("click")[0]();
+  assert.match(byId("statusBanner").textContent, /valid scribblehub.com/);
+
+  byId("manualUrlInput").value = seriesUrl;
+  const manualLoad = byId("loadManualUrlBtn").listeners.get("click")[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  assert.ok(lockRequest);
+  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, lockId: lockRequest.lockId, acquired: true });
+  await manualLoad;
+  assert.equal(fetched[0].url, seriesUrl);
+  assert.equal(fetched[0].options.skipRateLimit, true);
+  assert.equal(port.messages.some((message) => message.type === "UPDATE_LOCK_END"), true);
+  assert.equal(internals.state.mode, "series");
+
+  byId("toggleCustomUrlBtn").listeners.get("click")[0]();
+  assert.equal(byId("customStartUrlWrap").hidden, true);
+  byId("customStartUrlInput").value = "https://www.scribblehub.com/read/story/chapter/3/";
+  byId("applyCustomStartBtn").listeners.get("click")[0]();
+  assert.equal(internals.state.startUrl, "https://www.scribblehub.com/read/story/chapter/3/");
+  assert.match(byId("startChapterLabel").textContent, /Custom chapter/);
+  assert.equal(byId("customStartUrlWrap").hidden, true);
+
+  chips[1].listeners.get("click")[0]();
+  assert.equal(internals.state.grabAllRemaining, true);
+  assert.equal(byId("totalToGrabInput").disabled, true);
+  chips[0].listeners.get("click")[0]();
+  assert.equal(internals.state.grabAllRemaining, false);
+  assert.equal(byId("totalToGrabInput").value, "100");
+
+  byId("totalToGrabInput").listeners.get("change")[0]();
+  assert.equal(internals.state.grabAllRemaining, false);
+  byId("startNumberInput").value = "2";
+  byId("startNumberInput").listeners.get("change")[0]();
+  assert.equal(internals.state.startBySeriesIndex, true);
+  byId("titleInput").value = "Edited Story";
+  byId("titleInput").listeners.get("input")[0]();
+  byId("authorInput").value = "Edited Author";
+  byId("authorInput").listeners.get("input")[0]();
+  assert.equal(internals.state.title, "Edited Story");
+  assert.equal(internals.state.author, "Edited Author");
+});
+
+test("background progress and generated volume actions remain synchronised", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { port, byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  internals.applyRemoteRunStatus({
+    running: true,
+    countText: "2 / 4",
+    detail: "Fetching chapter 2…",
+    progressPercent: 50,
+    eta: "· ETA ~1m",
+    waitVisible: true,
+    wait: "2.0s",
+    volumes: [{ filename: "Story.epub", url: "blob:background" }],
+  });
+  assert.equal(byId("progressCountText").textContent, "2 / 4");
+  assert.equal(byId("progressBarFill").style.width, "50%");
+  assert.equal(byId("etaText").hidden, false);
+  assert.equal(byId("waitCountdownText").hidden, false);
+  assert.equal(byId("volumesListWrap").hidden, false);
+  assert.equal(byId("volumesList").children.length, 1);
+
+  const saveAgain = byId("volumesList").children[0].children[1];
+  saveAgain.listeners.get("click")[0]();
+  const download = port.messages.filter((message) => message.type === "DOWNLOAD").at(-1);
+  port.send({ type: "DOWNLOAD_RESULT", requestId: download.requestId, downloadId: 77 });
+  internals.applyRemoteRunStatus({ running: false, detail: "Finished", volumes: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byId("stopRunBtn").hidden, true);
+  assert.equal(byId("volumesListWrap").hidden, true);
+});
+
+test("repacking reports an empty cache and downloads EPUBs from cached chapters", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const chapter = {
+    seriesId: "411747", chapterId: "1", title: "Chapter 1: First",
+    url: "https://www.scribblehub.com/read/story/chapter/1/", rawContentHtml: "<p>First</p>",
+  };
+  let chapterRecords = [];
+  const { port, byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return chapterRecords; },
+      async countChaptersForSeries() { return chapterRecords.length; },
+      async saveSeries() {},
+    },
+    chunkChaptersIntoVolumes: (chapters) => [{
+      bookTitle: "Story", filename: "Story.epub", volumeIndex: 1, chapters,
+    }],
+    buildEpubBytes: async () => new Uint8Array([1, 2]),
+  }));
+  await internals.handleRepackCached();
+  assert.match(byId("statusBanner").textContent, /No cached chapters/);
+
+  chapterRecords = [chapter];
+  const repacking = internals.handleRepackCached();
+  await new Promise((resolve) => setImmediate(resolve));
+  const download = port.messages.find((message) => message.type === "DOWNLOAD");
+  assert.equal(download.filename, "Story.epub");
+  port.send({ type: "DOWNLOAD_RESULT", requestId: download.requestId, downloadId: 81 });
+  await repacking;
+  assert.match(byId("statusBanner").textContent, /Re-packed 1 cached chapter/);
+});
+
+test("TOC loading reports fetch errors and cancellation and always restores controls", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const failed = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    fetcher: { async fetchSeriesTocOldestFirst() { throw new Error("TOC unavailable"); }, async clearNavigationHeaders() {} },
+  }));
+  await runTocLoadWithGrantedOperationLock(failed);
+  assert.match(failed.byId("statusBanner").textContent, /TOC load failed: TOC unavailable/);
+  assert.equal(failed.byId("progressPanel").hidden, true);
+  assert.equal(failed.internals.state.running, false);
+
+  const aborted = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    fetcher: {
+      async fetchSeriesTocOldestFirst() { throw new DOMException("Aborted", "AbortError"); },
+      async clearNavigationHeaders() {},
+    },
+  }));
+  await runTocLoadWithGrantedOperationLock(aborted);
+  assert.equal(aborted.byId("statusBanner").textContent, "TOC loading stopped.");
+  assert.equal(aborted.byId("loadFullTocBtn").disabled, false);
+});
+
+test("TOC cleanup failure still releases the shared operation lock and restores controls", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    fetcher: {
+      async fetchSeriesTocOldestFirst() { return []; },
+      async clearNavigationHeaders() { throw new Error("header cleanup unavailable"); },
+    },
+  }));
+
+  await runTocLoadWithGrantedOperationLock(panel);
+
+  assert.match(panel.byId("statusBanner").textContent, /Could not clear temporary navigation headers/);
+  assert.equal(panel.byId("loadFullTocBtn").disabled, false);
+  assert.ok(panel.port.messages.some((message) => message.type === "UPDATE_LOCK_END"));
+});
+
+test("remote story context cannot replace the selected story during a local TOC load", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  internals.state.abortController = new AbortController();
+  internals.restoreRunnerContext({
+    state: { mode: "series", seriesId: "other", seriesUrl: "https://www.scribblehub.com/series/other/story/" },
+  });
+  assert.equal(internals.state.seriesId, "411747");
+});
+
+test("first, continue, cached, and TOC start controls select their corresponding chapters", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  const state = internals.state;
+  state.mode = "series";
+  state.firstChapterUrl = "/chapter/1";
+  state.continueChapterUrl = "/chapter/9";
+  state.continueChapterLabel = "Continue at 9";
+  state.tocEntries = [{ index: 4, title: "Chapter 4", url: "/chapter/4" }];
+  byId("useFirstChBtn").listeners.get("click")[0]();
+  assert.equal(state.startUrl, "/chapter/1");
+  assert.equal(state.startBySeriesIndex, true);
+  byId("useContinueChBtn").listeners.get("click")[0]();
+  assert.equal(state.startUrl, "/chapter/9");
+  assert.equal(state.startBySeriesIndex, false);
+  state.newestCachedChapter = { chapterId: "5", title: "Chapter 5", url: "/chapter/5" };
+  byId("useCachedChBtn").listeners.get("click")[0]();
+  assert.equal(state.startUrl, "/chapter/5");
+  byId("tocStartSelect").listeners.get("change")[0]({ target: { value: "0" } });
+  assert.equal(state.startUrl, "/chapter/4");
+  assert.equal(byId("startNumberInput").value, 4);
+});
+
+test("extension update handles a denied lock and an explicit force install", async () => {
+  const denied = await loadSidePanel({
+    checkLatestRelease: async () => assert.fail("Must not check releases without the lock"),
+  });
+  const deniedClick = denied.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  const deniedRequest = denied.port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  denied.port.send({ type: "UPDATE_LOCK_RESULT", requestId: deniedRequest.requestId, acquired: false, message: "Busy" });
+  await deniedClick;
+  assert.equal(denied.byId("statusBanner").textContent, "Busy");
+
+  let installOptions;
+  const install = await loadSidePanel({
+    checkLatestRelease: async () => ({ latestVersion: "0.2.0", currentVersion: "0.1.20", updateAvailable: true }),
+    downloadAndInstallLatestUpdate: async (options) => { installOptions = options; },
+  });
+  const installClick = install.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  const lockRequest = install.port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  install.port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
+  await installClick;
+  assert.equal(installOptions.forcePickFolder, true);
+  assert.equal(typeof installOptions.onStatus, "function");
+});
+
+test("disconnection rejects pending download and update-lock requests", async () => {
+  const timers = [];
+  const { internals, port } = await loadSidePanel({
+    setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+    clearTimeout: () => {},
+  });
+  const download = internals.requestBackgroundDownload("blob:pending", "pending.epub");
+  const lock = internals.requestExtensionUpdateLock();
+  await new Promise((resolve) => setImmediate(resolve));
+  port.onDisconnect.emit();
+  await assert.rejects(download, /background connection closed/);
+  await assert.rejects(lock, /background connection closed/);
+  assert.equal(timers.length, 2);
+});
+
+test("wait countdown callback shows a formatted delay and hides at zero", async () => {
+  const { byId, internals } = await loadSidePanel();
+  const countdown = byId("waitCountdownText");
+  const waitTime = countdown.querySelector(".wait-time");
+
+  internals.fetcher.config.onWaitTick(4750);
+  assert.equal(countdown.hidden, false);
+  assert.equal(waitTime.textContent, "4.8s");
+
+  internals.fetcher.config.onWaitTick(0);
+  assert.equal(countdown.hidden, true);
+  assert.equal(waitTime.textContent, "4.8s");
+});
+
+test("side panel helper branches handle empty cache states and tab inspection failures", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { byId, chrome, internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  internals.state.seriesId = "";
+  internals.state.newestCachedChapter = { chapterId: "4", title: "Interlude", url: "/chapter/4" };
+  assert.equal(internals.getCachedChapterStartNumber({ url: "/chapter/4" }), null);
+  await internals.refreshNewestCachedChapter();
+  assert.equal(internals.state.newestCachedChapter, null);
+  assert.equal(await internals.handleExportSeriesCache(), undefined);
+  internals.showBanner("visible", "error");
+  internals.showBanner("");
+  assert.equal(byId("statusBanner").hidden, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.getCleanerOptions())), {
+    removeAuthorNotes: true, cleanDividersForTts: true, flattenTablesForTts: true,
+    dedupeTitleHeading: true, unwrapSpoilers: true,
+  });
+
+  chrome.tabs.query = async () => [];
+  await internals.detectActiveTab({ silentIfNonScribble: false });
+  assert.match(byId("statusBanner").textContent, /No active browser tab/);
+  chrome.tabs.query = async () => [{ id: 9, url: "https://www.scribblehub.com/series/411747/story/" }];
+  chrome.scripting.executeScript = async () => { throw new Error("tab access denied"); };
+  await internals.detectActiveTab({ silentIfNonScribble: false });
+  assert.match(byId("statusBanner").textContent, /Could not inspect tab: tab access denied/);
+});
+
+test("tab inspection compares the injected page URL with the active run story", async () => {
+  const firstUrl = "https://www.scribblehub.com/series/1/first/";
+  const navigatedUrl = "https://www.scribblehub.com/series/2/second/";
+  const { chrome, internals } = await loadSidePanel(seriesPageOptions(firstUrl, {
+    classifyScribbleUrl: (url) => {
+      if (url === firstUrl) return { kind: "series", canonicalUrl: firstUrl, seriesId: "1" };
+      if (url === navigatedUrl) return { kind: "series", canonicalUrl: navigatedUrl, seriesId: "2" };
+      return { kind: "other" };
+    },
+    parseSeriesDocument: (_doc, url) => ({
+      seriesId: url === navigatedUrl ? "2" : "1", seriesUrl: url,
+      title: "Story", author: "Author", coverUrl: null, description: "", genres: [],
+      totalChapters: 0, firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+  }));
+  internals.applyRemoteRunStatus({ running: true, context: { state: { seriesId: "1" } } });
+  internals.state.running = false;
+  chrome.tabs.query = async () => [{ id: 9, url: firstUrl }];
+  chrome.scripting.executeScript = async () => [{ result: { href: navigatedUrl, html: "<html>second story</html>" } }];
+
+  await internals.detectActiveTab();
+
+  assert.equal(internals.state.seriesId, "1");
+  internals.applyRemoteRunStatus({ running: true });
+  internals.state.running = false;
+  await internals.detectActiveTab();
+  assert.equal(internals.state.seriesId, "1");
+});
+
+test("restoring a background run restores its TOC and user-selected settings", async () => {
+  const { byId, internals } = await loadSidePanel();
+  await new Promise((resolve) => setImmediate(resolve));
+  internals.state.seriesId = "123";
+  const tocEntries = [{ title: "Interlude", url: "https://www.scribblehub.com/read/example/chapter/2/" }];
+
+  internals.restoreRunnerContext({
+    state: { seriesId: "123", mode: "series", title: "Example", tocEntries },
+    startNumber: 2,
+    totalToGrab: 50,
+    chunkSize: 25,
+    delaySeconds: 3.5,
+    options: { removeAuthorNotes: false, cleanDividers: false, flattenTables: true, includeCover: false },
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.state.tocEntries)), tocEntries);
+  assert.equal(byId("tocPickerWrap").hidden, false);
+  assert.equal(byId("delaySecondsInput").value, 3.5);
+  assert.equal(byId("optRemoveAuthorNotes").checked, false);
+  assert.equal(byId("optCleanDividers").checked, false);
+  assert.equal(byId("optFlattenTables").checked, true);
+  assert.equal(byId("optIncludeCover").checked, false);
+});
+
+test("starting without a chosen chapter explains how to select a start point", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.state.mode = "chapter";
+  internals.state.seriesUrl = "";
+  internals.state.startUrl = null;
+  await internals.launchBackgroundRun();
+  assert.match(byId("statusBanner").textContent, /Choose a starting chapter first/);
+});
+
+test("side panel ignores late download and update responses after their requests are gone", async () => {
+  const { port, byId } = await loadSidePanel();
+  const bannerState = [byId("statusBanner").hidden, byId("statusBanner").textContent];
+  port.send({ type: "DOWNLOAD_RESULT", requestId: 987654, downloadId: 1 });
+  port.send({ type: "UPDATE_LOCK_RESULT", requestId: 987654, acquired: true });
+  assert.deepEqual([byId("statusBanner").hidden, byId("statusBanner").textContent], bannerState);
+});

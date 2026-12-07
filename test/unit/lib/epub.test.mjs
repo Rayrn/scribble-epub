@@ -1,0 +1,168 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "../../../extension/lib/epub.js";
+import { ZipArchive, unzipEntries } from "../../../extension/lib/zip.js";
+import { parseMiniHtml } from "../helpers/mini-dom.js";
+
+test(
+  "chunkChaptersIntoVolumes and buildEpubBytes produce valid OCF/XML 100-chapter EPUBs",
+  { timeout: 500 },
+  async () => {
+  const chapters = Array.from({ length: 235 }, (_, i) => {
+    const num = 201 + i;
+    return {
+      title: `Chapter ${num}: Step ${i + 1}`,
+      rawContentHtml: `<p>Story content for chapter ${num} with &amp; entities.</p><p>===</p><p>Second scene.</p>`,
+    };
+  });
+
+  const volumes = chunkChaptersIntoVolumes(chapters, {
+    chunkSize: 100,
+    startNumber: 201,
+    seriesTitle: "Rebirth of the Nephilim",
+  });
+
+  assert.equal(volumes.length, 3);
+  assert.equal(volumes[0].filename, "Rebirth of the Nephilim - Ch 0201-0300.epub");
+  assert.equal(volumes[1].filename, "Rebirth of the Nephilim - Ch 0301-0400.epub");
+  assert.equal(volumes[2].filename, "Rebirth of the Nephilim - Ch 0401-0435.epub");
+  assert.equal(volumes[0].chapters.length, 100);
+  assert.equal(volumes[1].chapters.length, 100);
+  assert.equal(volumes[2].chapters.length, 35);
+
+  const epubBytes = await buildEpubBytes({
+    title: volumes[0].bookTitle,
+    seriesTitle: "Rebirth of the Nephilim",
+    volumeIndex: volumes[0].volumeIndex,
+    author: "Test & Author",
+    description: "A <test> LitRPG story.",
+    genres: ["Fantasy & Magic", "LitRPG"],
+    cover: { bytes: new Uint8Array([137, 80, 78, 71]), contentType: "image/png" },
+    chapters: volumes[0].chapters,
+    parseHtml: parseMiniHtml,
+  });
+
+  // Verify OCF magic bytes: bytes 30..38 == "mimetype" and bytes 38..58 == "application/epub+zip"
+  const magicSlice = new TextDecoder().decode(epubBytes.slice(30, 58));
+  assert.equal(magicSlice, "mimetypeapplication/epub+zip");
+
+  const epubEntries = await unzipEntries(epubBytes);
+  const epubText = (entryPath) => {
+    const entry = epubEntries.find(({ path: entryName }) => entryName === entryPath);
+    assert.ok(entry, `Missing EPUB entry: ${entryPath}`);
+    return new TextDecoder().decode(entry.bytes);
+  };
+  const packageDocument = epubText("OEBPS/content.opf");
+  const navigationDocument = epubText("OEBPS/nav.xhtml");
+  const legacyNavigation = epubText("OEBPS/toc.ncx");
+  assert.match(packageDocument, /<dc:creator>Test &amp; Author<\/dc:creator>/);
+  assert.match(packageDocument, /<dc:description>A &lt;test&gt; LitRPG story\.<\/dc:description>/);
+  assert.match(packageDocument, /<dc:subject>Fantasy &amp; Magic<\/dc:subject>/);
+  assert.match(packageDocument, /properties="cover-image"/);
+  assert.match(epubText("OEBPS/cover.xhtml"), /<img src="images\/cover\.png"/);
+  assert.match(navigationDocument, /Chapter 201: Step 1/);
+  assert.match(navigationDocument, /Chapter 300: Step 100/);
+  assert.equal((legacyNavigation.match(/<navPoint /g) || []).length, 100);
+
+  // Validate ZIP integrity and parse every single XML/XHTML document inside via Python's strict XML parser!
+  const tmpFile = path.join(os.tmpdir(), `scribble-epub-test-${Date.now()}.epub`);
+  fs.writeFileSync(tmpFile, epubBytes);
+  try {
+    const pyCheck = execFileSync(
+      "python3",
+      [
+        "-c",
+        `
+import sys, zipfile, xml.etree.ElementTree as ET
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    assert zf.testzip() is None, "CRC check failed"
+    infos = zf.infolist()
+    assert infos[0].filename == "mimetype", f"First entry was {infos[0].filename}"
+    assert infos[0].compress_type == zipfile.ZIP_STORED, "mimetype must be stored uncompressed"
+    assert zf.read("mimetype") == b"application/epub+zip"
+    xml_count = 0
+    for info in infos:
+        if info.filename.endswith((".xml", ".opf", ".ncx", ".xhtml")):
+            ET.fromstring(zf.read(info.filename))
+            xml_count += 1
+    print(f"OK:{len(infos)}:{xml_count}")
+`,
+        tmpFile,
+      ],
+      { encoding: "utf8" }
+    ).trim();
+
+    assert.equal(pyCheck, "OK:108:105");
+  } finally {
+    fs.unlinkSync(tmpFile);
+  }
+  },
+);
+
+test("ZIP extraction rejects checksum corruption and path traversal", async () => {
+  const ordinary = new ZipArchive();
+  ordinary.add("chapter.txt", "x");
+  const corrupt = await ordinary.toUint8Array();
+  corrupt[30 + new TextEncoder().encode("chapter.txt").length] ^= 0xff;
+  await assert.rejects(unzipEntries(corrupt), /CRC32 checksum mismatch/);
+
+  const unsafe = new ZipArchive();
+  unsafe.add("../outside.txt", "x");
+  await assert.rejects(unzipEntries(await unsafe.toUint8Array()), /Unsafe path in ZIP archive/);
+});
+
+test("volume names are sanitised and empty EPUB builds are rejected", async () => {
+  assert.equal(sanitizeFilename('  Bad<>Name...?  '), "Bad Name");
+  assert.equal(sanitizeFilename(""), "Book");
+  assert.deepEqual(chunkChaptersIntoVolumes([]), []);
+  await assert.rejects(buildEpubBytes({ title: "Empty", chapters: [] }), /zero chapters/);
+});
+
+test("single-chapter volume labels use a singular range", () => {
+  const [volume] = chunkChaptersIntoVolumes([{ title: "Interlude" }], {
+    chunkSize: 1,
+    startNumber: 7,
+    seriesTitle: "Example",
+  });
+
+  assert.equal(volume.filename, "Example - Ch 0007.epub");
+  assert.equal(volume.bookTitle, "Example (Ch. 7)");
+  assert.equal(volume.rangeStart, volume.rangeEnd);
+});
+
+test("EPUB optional metadata defaults cleanly and cover MIME types map to supported formats", async () => {
+  const chapter = { rawContentHtml: "<p>Only chapter.</p>" };
+  const bareBytes = await buildEpubBytes({ chapters: [chapter], parseHtml: parseMiniHtml });
+  const bareEntries = await unzipEntries(bareBytes);
+  const bareOpf = new TextDecoder().decode(bareEntries.find(({ path }) => path === "OEBPS/content.opf").bytes);
+  const bareNav = new TextDecoder().decode(bareEntries.find(({ path }) => path === "OEBPS/nav.xhtml").bytes);
+  assert.match(bareOpf, /<dc:title>Untitled<\/dc:title>/);
+  assert.match(bareOpf, /<dc:creator>Unknown Author<\/dc:creator>/);
+  assert.match(bareOpf, /<dc:language>en<\/dc:language>/);
+  assert.doesNotMatch(bareOpf, /dc:description|dc:subject|cover-image|belongs-to-collection/);
+  assert.match(bareNav, /Chapter 1/);
+  assert.doesNotMatch(bareEntries.map(({ path }) => path).join("\n"), /cover\.xhtml|images\//);
+
+  for (const [contentType, extension, mediaType] of [
+    ["image/gif", "gif", "image/gif"],
+    ["image/webp", "webp", "image/webp"],
+    ["image/avif", "jpg", "image/jpeg"],
+  ]) {
+    const bytes = await buildEpubBytes({
+      title: "Covered",
+      cover: { bytes: new Uint8Array([1]), contentType },
+      chapters: [chapter],
+      parseHtml: parseMiniHtml,
+    });
+    const entries = await unzipEntries(bytes);
+    const imagePath = `OEBPS/images/cover.${extension}`;
+    assert.ok(entries.some(({ path }) => path === imagePath), `${contentType} should map to ${extension}`);
+    const opf = new TextDecoder().decode(entries.find(({ path }) => path === "OEBPS/content.opf").bytes);
+    assert.match(opf, new RegExp(`href="images/cover\\.${extension}" media-type="${mediaType}"`));
+  }
+});
+

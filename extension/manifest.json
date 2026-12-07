@@ -27,6 +27,7 @@
   },
   "permissions": [
     "sidePanel",
+    "offscreen",
     "activeTab",
     "tabs",
     "scripting",

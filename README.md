@@ -1,8 +1,8 @@
 # Scribble Hub to EPUB
 
-A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **100-chapter EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Build & Release Extension](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml) [![Release](https://img.shields.io/github/v/release/Rayrn/scribble-epub?label=Release)](https://github.com/Rayrn/scribble-epub/releases/latest)
 
-[![Build & Release Extension](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/Rayrn/scribble-epub/actions/workflows/release.yml)
+A zero-dependency Chrome Side Panel extension that exports **Scribble Hub** stories into **100-chapter EPUB 3** volumes, ordered **oldest to newest** and cleaned for **ElevenReader** text-to-speech playback.
 
 ## Purpose
 
@@ -35,11 +35,28 @@ Run the automated test suite (Node.js 24+ and Python 3 required for ZIP CRC and 
 npm test
 ```
 
+`npm test` runs unit and integration tests with coverage by default.
+The test runner also accepts layer and coverage flags directly:
+
+```bash
+node test/run.mjs --unit
+node test/run.mjs --integration
+node test/run.mjs --coverage
+node test/run.mjs --unit --coverage
+```
+
+Tests are organised by scope.
+`test/unit/lib/` mirrors `extension/lib/` and covers isolated module behaviour, including state transitions and async cache hydration with mocked cache reads.
+`test/integration/` covers the background, offscreen, and side panel entry points, plus reconnecting panel port behaviour.
+The `npm run test:unit`, `npm run test:integration`, and `npm run test:coverage` commands are shortcuts to the same runner.
+
 Syntax-check the extension entrypoints without mutating any files:
 
 ```bash
 node --check extension/background.js
 node --check extension/sidepanel.js
+node --check extension/lib/reconnecting-port.js
+node --check extension/lib/run-controller.js
 node --check extension/lib/updater.js
 ```
 

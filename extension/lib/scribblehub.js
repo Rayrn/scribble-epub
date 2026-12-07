@@ -4,7 +4,6 @@
 
 import { parseSafeHtml } from "./safe-html.js";
 
-export const DNR_RULE_ID = 7701;
 export const DEFAULT_DELAY_MS = 7500;
 
 export class ChallengeBlockedError extends Error {
@@ -442,67 +441,24 @@ export class ScribbleFetcher {
   }
 
   async setNavigationHeaders(refererUrl) {
-    if (!globalThis.chrome?.declarativeNetRequest) return;
-    const extHost = new URL(chrome.runtime.getURL("")).hostname;
-    const requestHeaders = [
-      { header: "sec-fetch-dest", operation: "set", value: "document" },
-      { header: "sec-fetch-mode", operation: "set", value: "navigate" },
-      { header: "sec-fetch-site", operation: "set", value: "same-origin" },
-    ];
-    if (refererUrl) {
-      requestHeaders.unshift({
-        header: "referer",
-        operation: "set",
-        value: refererUrl,
-      });
-    }
-
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [DNR_RULE_ID],
-      addRules: [
-        {
-          id: DNR_RULE_ID,
-          priority: 1,
-          action: {
-            type: "modifyHeaders",
-            requestHeaders,
-          },
-          condition: {
-            initiatorDomains: [extHost],
-            urlFilter: "*://*.scribblehub.com/*",
-          },
-        },
-      ],
+    const response = await chrome.runtime.sendMessage({
+      type: "FETCHER_SET_HEADERS",
+      refererUrl,
     });
+    if (response?.error) throw new Error(response.error);
   }
 
   async clearNavigationHeaders() {
-    if (!globalThis.chrome?.declarativeNetRequest) return;
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [DNR_RULE_ID],
-    });
+    const response = await chrome.runtime.sendMessage({ type: "FETCHER_CLEAR_HEADERS" });
+    if (response?.error) throw new Error(response.error);
   }
 
   async syncPartitionedCookies() {
-    if (!globalThis.chrome?.cookies) return;
     try {
-      const partitioned = await chrome.cookies.getAll({
-        domain: "scribblehub.com",
-        partitionKey: {},
+      const response = await chrome.runtime.sendMessage({
+        type: "FETCHER_SYNC_COOKIES",
       });
-      for (const c of partitioned) {
-        if (!c.partitionKey) continue;
-        const cleanDomain = c.domain.startsWith(".") ? c.domain.slice(1) : c.domain;
-        await chrome.cookies.set({
-          domain: c.domain,
-          url: `https://${cleanDomain}${c.path || "/"}`,
-          name: c.name,
-          value: c.value,
-          path: c.path,
-          secure: c.secure,
-          httpOnly: c.httpOnly,
-        });
-      }
+      if (response?.error) throw new Error(response.error);
     } catch {
       // Partitioned cookies API optional depending on Chrome flags/version.
     }
