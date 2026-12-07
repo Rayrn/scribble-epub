@@ -395,6 +395,42 @@ test("update locks renew while active, expire in other panels, and queue their r
   assert.equal(release.options.queueWhenDisconnected, true);
 });
 
+test("a late successful update-lock response releases its lock", async () => {
+  const timers = [];
+  const { port, internals } = await loadSidePanel({
+    setTimeout(callback, delay) {
+      const timer = { callback, delay };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout() {},
+  });
+  const request = internals.requestExtensionUpdateLock();
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  timers.find((timer) => timer.delay === 10_000).callback();
+  await assert.rejects(request, /Timed out while reserving/);
+
+  port.send({
+    type: "UPDATE_LOCK_RESULT",
+    requestId: lockRequest.requestId,
+    lockId: lockRequest.lockId,
+    acquired: true,
+  });
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
+});
+
+test("an unavailable worker does not queue an update-lock request that can acquire later", async () => {
+  const { internals } = await loadSidePanel();
+  let submittedOptions;
+  internals.contextConnection.post = (_message, options) => {
+    submittedOptions = options;
+    return false;
+  };
+
+  await assert.rejects(internals.requestExtensionUpdateLock(), /background connection is unavailable/i);
+  assert.equal(submittedOptions, undefined);
+});
+
 test("Stop queues its control message across worker reconnection", async () => {
   const { byId, internals } = await loadSidePanel();
   internals.applyRemoteRunStatus({ running: true, context: { state: { seriesId: "123" } } });
@@ -1050,6 +1086,31 @@ test("side panel helper branches handle empty cache states and tab inspection fa
   chrome.scripting.executeScript = async () => { throw new Error("tab access denied"); };
   await internals.detectActiveTab({ silentIfNonScribble: false });
   assert.match(byId("statusBanner").textContent, /Could not inspect tab: tab access denied/);
+});
+
+test("tab inspection compares the injected page URL with the active run story", async () => {
+  const firstUrl = "https://www.scribblehub.com/series/1/first/";
+  const navigatedUrl = "https://www.scribblehub.com/series/2/second/";
+  const { chrome, internals } = await loadSidePanel(seriesPageOptions(firstUrl, {
+    classifyScribbleUrl: (url) => {
+      if (url === firstUrl) return { kind: "series", canonicalUrl: firstUrl, seriesId: "1" };
+      if (url === navigatedUrl) return { kind: "series", canonicalUrl: navigatedUrl, seriesId: "2" };
+      return { kind: "other" };
+    },
+    parseSeriesDocument: (_doc, url) => ({
+      seriesId: url === navigatedUrl ? "2" : "1", seriesUrl: url,
+      title: "Story", author: "Author", coverUrl: null, description: "", genres: [],
+      totalChapters: 0, firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+  }));
+  internals.applyRemoteRunStatus({ running: true, context: { state: { seriesId: "1" } } });
+  internals.state.running = false;
+  chrome.tabs.query = async () => [{ id: 9, url: firstUrl }];
+  chrome.scripting.executeScript = async () => [{ result: { href: navigatedUrl, html: "<html>second story</html>" } }];
+
+  await internals.detectActiveTab();
+
+  assert.equal(internals.state.seriesId, "1");
 });
 
 test("starting without a chosen chapter explains how to select a start point", async () => {

@@ -132,9 +132,14 @@ test("offscreen retains queued messages when a reconnect send fails", async () =
 test("offscreen download requests time out and pagehide rejects pending requests", async () => {
   const { ports, pagehide, timers, internals } = await loadOffscreen();
   const timedOut = internals.download("blob:timeout", "timeout.epub");
+  const timeoutRequest = ports[0].messages.find((message) => message.type === "DOWNLOAD");
   assert.equal(timers[0].delay, 120_000);
   timers[0].callback();
   await assert.rejects(timedOut, /timed out/);
+  ports[0].send({ type: "DOWNLOAD_RESULT", requestId: timeoutRequest.requestId, downloadId: 73 });
+  assert.deepEqual(JSON.parse(JSON.stringify(ports[0].messages.at(-1))), {
+    type: "CANCEL_DOWNLOAD", downloadId: 73,
+  });
 
   const pending = internals.download("blob:closing", "closing.epub");
   pagehide.emit();

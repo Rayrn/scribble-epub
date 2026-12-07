@@ -34,7 +34,7 @@ function createPort(name) {
   };
 }
 
-function createBackgroundHarness({ createDocument, closeDocument, cookies = [], downloadError = null, dnrError = null, storageGet } = {}) {
+function createBackgroundHarness({ createDocument, closeDocument, cookies = [], downloadError = null, downloadGate = null, dnrError = null, storageGet } = {}) {
   const runtimeConnect = event();
   const runtimeMessage = event();
   const runtimeInstalled = event();
@@ -51,6 +51,7 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
   const closeCalls = [];
   const sessionRuleCalls = [];
   const downloads = [];
+  const cancelledDownloads = [];
   const copiedCookies = [];
   const badgeCalls = [];
   const panelBehaviorCalls = [];
@@ -87,11 +88,15 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
       setBadgeBackgroundColor: (value) => badgeCalls.push(["color", value]),
       setTitle: (value) => badgeCalls.push(["title", value]),
     },
-    downloads: { download: async (value) => {
-      downloads.push(value);
-      if (downloadError) throw downloadError;
-      return 42;
-    } },
+    downloads: {
+      download: async (value) => {
+        downloads.push(value);
+        if (downloadGate) await downloadGate;
+        if (downloadError) throw downloadError;
+        return 42;
+      },
+      cancel: async (id) => cancelledDownloads.push(id),
+    },
     cookies: {
       getAll: async () => cookies,
       set: async (cookie) => copiedCookies.push(cookie),
@@ -107,13 +112,14 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
       runtimeConnect.emit(port);
       return port;
     },
-    connectRunner() { runtimeConnect.emit(runner); },
+    connectRunner(port = runner) { runtimeConnect.emit(port); },
     runner,
     closeCalls,
     values,
     chrome,
     sessionRuleCalls,
     downloads,
+    cancelledDownloads,
     copiedCookies,
     badgeCalls,
     panelBehaviorCalls,
@@ -152,6 +158,36 @@ test("background runner keeps an active run alive after the side panel disconnec
   harness.runner.send({ type: "RUNNER_STATUS", status: { running: false, countText: "10 / 10" } });
   await until(() => harness.closeCalls.length === 1);
   assert.equal(harness.values.backgroundRunnerStatus.running, false);
+});
+
+test("Stop is forwarded when the offscreen runner reconnects", async () => {
+  const harness = createBackgroundHarness();
+  const panel = harness.connectPanel();
+  await new Promise((resolve) => setImmediate(resolve));
+  panel.send({ type: "START_RUN", config: startConfig });
+  await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+  harness.runner.send({ type: "RUNNER_STATUS", status: { running: true, volumes: [] } });
+  harness.runner.disconnect();
+
+  panel.send({ type: "STOP_RUN" });
+  await until(() => harness.values.backgroundRunnerStopPending === true);
+  const previousMessageCount = harness.runner.messages.length;
+  harness.connectRunner();
+  await until(() => harness.runner.messages.slice(previousMessageCount).some((message) => message.type === "STOP_RUN"));
+
+  assert.equal(harness.runner.messages.slice(previousMessageCount)[0].type, "STOP_RUN");
+  await until(() => harness.values.backgroundRunnerStopPending === false);
+});
+
+test("a stale stop marker is cleared when no offscreen runner remains", async () => {
+  const harness = createBackgroundHarness();
+  harness.values.backgroundRunnerStopPending = true;
+  const panel = harness.connectPanel();
+  await new Promise((resolve) => setImmediate(resolve));
+  panel.send({ type: "START_RUN", config: startConfig });
+
+  await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+  assert.equal(harness.values.backgroundRunnerStopPending, false);
 });
 
 test("Stop cancels a pending runner start before it is dispatched", async () => {
@@ -337,9 +373,11 @@ test("panel reconnect during offscreen teardown receives cleared volume URLs", a
 test("install and startup initialise the side panel, remove stale rules, clear locks, and set the idle badge", async () => {
   const harness = createBackgroundHarness();
   harness.values.extensionUpdateLock = { id: "stale", expiresAt: Date.now() + 60_000 };
+  harness.values.backgroundRunnerStopPending = true;
 
   harness.runtimeInstalled.emit();
   await until(() => harness.values.extensionUpdateLock === null);
+  assert.equal(harness.values.backgroundRunnerStopPending, false);
   harness.runtimeStartup.emit();
   await until(() => harness.panelBehaviorCalls.length === 2 && harness.sessionRuleCalls.length === 2);
 
@@ -435,5 +473,36 @@ test("background runner downloads return browser IDs and report failures", async
   await until(() => failed.runner.messages.some((message) => message.type === "DOWNLOAD_RESULT"));
   assert.deepEqual(JSON.parse(JSON.stringify(failed.runner.messages.find((message) => message.type === "DOWNLOAD_RESULT"))), {
     type: "DOWNLOAD_RESULT", requestId: 5, error: "download denied",
+  });
+});
+
+test("late offscreen download responses cancel the browser download", async () => {
+  const harness = createBackgroundHarness();
+  harness.connectRunner();
+  await until(() => harness.runner.messages.some((message) => message.type === "GET_RUNNER_STATUS"));
+  harness.runner.send({ type: "CANCEL_DOWNLOAD", downloadId: 73 });
+  await until(() => harness.cancelledDownloads.length === 1);
+  assert.deepEqual(harness.cancelledDownloads, [73]);
+});
+
+test("a download completing after runner reconnect is cancelled instead of becoming stale", async () => {
+  const downloadGate = deferred();
+  const harness = createBackgroundHarness({ downloadGate: downloadGate.promise });
+  const disconnectedRunner = harness.runner;
+  harness.connectRunner(disconnectedRunner);
+  await until(() => disconnectedRunner.messages.some((message) => message.type === "GET_RUNNER_STATUS"));
+  disconnectedRunner.send({ type: "DOWNLOAD", requestId: 88, url: "blob:late", filename: "Late.epub" });
+  await until(() => harness.downloads.length === 1);
+  disconnectedRunner.disconnect();
+
+  const reconnectedRunner = createPort("background-runner");
+  harness.connectRunner(reconnectedRunner);
+  downloadGate.resolve();
+  await until(() => harness.cancelledDownloads.length === 1);
+
+  assert.deepEqual(harness.cancelledDownloads, [42]);
+  assert.deepEqual(JSON.parse(JSON.stringify(reconnectedRunner.messages.find((message) => message.type === "DOWNLOAD_RESULT"))), {
+    type: "DOWNLOAD_RESULT", requestId: 88,
+    error: "The background runner reconnected before the download was confirmed.",
   });
 });

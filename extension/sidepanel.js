@@ -68,7 +68,14 @@ const contextConnection = createReconnectingPort({
     }
     if (message?.type === "UPDATE_LOCK_RESULT") {
       const pending = pendingUpdateLockRequests.get(message.requestId);
-      if (!pending) return;
+      if (!pending) {
+        // A request can complete after its caller timed out or disconnected.
+        // Release any lock it acquired so the late response cannot strand the worker.
+        if (message.acquired && message.lockId) {
+          postContextMessage({ type: "UPDATE_LOCK_END", lockId: message.lockId }, { queueWhenDisconnected: true });
+        }
+        return;
+      }
       pendingUpdateLockRequests.delete(message.requestId);
       clearTimeout(pending.timeoutId);
       if (message.acquired) {
@@ -201,7 +208,11 @@ function requestExtensionUpdateLock() {
       reject(new Error("Timed out while reserving the extension for updating."));
     }, 10000);
     pendingUpdateLockRequests.set(requestId, { resolve, reject, timeoutId, lockId });
-    postContextMessage({ type: "UPDATE_LOCK_START", requestId, lockId }, { queueWhenDisconnected: true });
+    if (!postContextMessage({ type: "UPDATE_LOCK_START", requestId, lockId })) {
+      pendingUpdateLockRequests.delete(requestId);
+      clearTimeout(timeoutId);
+      reject(new Error("The background connection is unavailable. Try again."));
+    }
   });
 }
 
@@ -930,10 +941,12 @@ async function detectActiveTab({ silentIfNonScribble = false } = {}) {
       throw new Error("Could not read active tab HTML.");
     }
 
+    const inspectedInfo = classifyScribbleUrl(inj.result.href);
+    if (inspectedInfo.kind === "other") return;
     if (
       runnerStatus?.running &&
       runnerStatus.context?.state?.seriesId &&
-      runnerStatus.context.state.seriesId !== info.seriesId
+      runnerStatus.context.state.seriesId !== inspectedInfo.seriesId
     ) return;
 
     const doc = parseSafeHtml(inj.result.html);

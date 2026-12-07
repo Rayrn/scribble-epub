@@ -5,9 +5,11 @@ let portReady = false;
 let activeController = null;
 let closing = false;
 let reconnectTimer = null;
+const requestPrefix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 let requestId = 0;
 let activeStatus = { running: false, volumes: [] };
 const pendingDownloads = new Map();
+const timedOutDownloadIds = new Set();
 const queuedMessages = [];
 
 function connect() {
@@ -21,7 +23,12 @@ function connect() {
   port.onMessage.addListener((message) => {
     if (message?.type === "DOWNLOAD_RESULT") {
       const pending = pendingDownloads.get(message.requestId);
-      if (!pending) return;
+      if (!pending) {
+        if (timedOutDownloadIds.delete(message.requestId) && Number.isInteger(message.downloadId)) {
+          send({ type: "CANCEL_DOWNLOAD", downloadId: message.downloadId }, true);
+        }
+        return;
+      }
       pendingDownloads.delete(message.requestId);
       clearTimeout(pending.timeout);
       if (message.error) pending.reject(new Error(message.error));
@@ -81,10 +88,12 @@ function publishStatus(status = {}) {
 }
 
 async function download(url, filename, saveAs = false) {
-  const id = ++requestId;
+  const id = `${requestPrefix}-${++requestId}`;
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       pendingDownloads.delete(id);
+      timedOutDownloadIds.add(id);
+      if (timedOutDownloadIds.size > 100) timedOutDownloadIds.delete(timedOutDownloadIds.values().next().value);
       reject(new Error("The browser download request timed out."));
     }, 120000);
     pendingDownloads.set(id, { resolve, reject, timeout });
@@ -141,6 +150,7 @@ window.addEventListener("pagehide", () => {
     pending.reject(new Error("The background download runner closed."));
   }
   pendingDownloads.clear();
+  timedOutDownloadIds.clear();
 });
 
 connect();

@@ -13,6 +13,9 @@ let startingRunnerRequestToken = null;
 let runnerStartToken = 0;
 let runnerLifecycleQueue = Promise.resolve();
 let restoringRunnerStatus = null;
+let pendingRunnerStop = false;
+let runnerStopStateRestored = false;
+let restoringRunnerStopState = null;
 let updateLockState = null;
 let restoringUpdateLock = null;
 let hasFreshRunnerStatus = false;
@@ -39,12 +42,14 @@ async function clearSessionRules() {
 
 chrome.runtime.onInstalled.addListener(() => {
   clearExtensionUpdateLock();
+  clearPendingRunnerStop();
   enableSidePanelOnActionClick();
   clearSessionRules();
   updateActionBadge({ running: false });
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  clearPendingRunnerStop();
   enableSidePanelOnActionClick();
   clearSessionRules();
   updateActionBadge({ running: false });
@@ -107,6 +112,13 @@ chrome.runtime.onConnect.addListener((port) => {
             pendingRunnerStartToken = null;
           }
         }
+        if (pendingRunnerStop) {
+          if (runnerStatus.running && runnerPort === port) {
+            port.postMessage({ type: "STOP_RUN" });
+          } else if (!runnerStatus.running) {
+            setPendingRunnerStop(false).catch((err) => console.warn("Failed to clear pending stop request:", err));
+          }
+        }
         persistRunnerStatus(!runnerStatus.running);
         updateActionBadge(runnerStatus);
         for (const panelPort of sidePanelPorts) {
@@ -117,13 +129,19 @@ chrome.runtime.onConnect.addListener((port) => {
         }
       } else if (message?.type === "DOWNLOAD") {
         downloadBlob(message, port);
+      } else if (message?.type === "CANCEL_DOWNLOAD") {
+        chrome.downloads.cancel(message.downloadId).catch(() => {
+          // The download may already have completed or been cancelled.
+        });
       }
     });
     port.onDisconnect.addListener(() => {
       if (runnerPort === port) runnerPort = null;
     });
-    restoreRunnerStatus().then(() => {
-      if (runnerPort === port) port.postMessage({ type: "GET_RUNNER_STATUS" });
+    Promise.all([restoreRunnerStatus(), restorePendingRunnerStop()]).then(() => {
+      if (runnerPort !== port) return;
+      if (pendingRunnerStop) port.postMessage({ type: "STOP_RUN" });
+      port.postMessage({ type: "GET_RUNNER_STATUS" });
     });
     return;
   }
@@ -152,8 +170,15 @@ chrome.runtime.onConnect.addListener((port) => {
           const startToken = ++runnerStartToken;
           startRequestToken = startToken;
           startingRunnerRequestToken = startToken;
-          await restoreUpdateLock();
+          await Promise.all([restoreUpdateLock(), restorePendingRunnerStop()]);
           if (startingRunnerRequestToken !== startToken) return;
+          if (pendingRunnerStop) {
+            if (await chrome.offscreen.hasDocument()) {
+              startingRunnerRequestToken = null;
+              throw new Error("The previous download is still stopping. Try again shortly.");
+            }
+            await setPendingRunnerStop(false);
+          }
           if (runnerStatus.running || pendingRunnerStart) {
             startingRunnerRequestToken = null;
             throw new Error("A background download is already running.");
@@ -208,7 +233,16 @@ chrome.runtime.onConnect.addListener((port) => {
             broadcastRunnerStatus();
             closeOffscreenRunner();
           }
-          runnerPort?.postMessage({ type: "STOP_RUN" });
+          if (runnerStatus.running) {
+            const persistStop = setPendingRunnerStop(true);
+            try {
+              runnerPort?.postMessage({ type: "STOP_RUN" });
+            } finally {
+              await persistStop;
+            }
+          } else {
+            runnerPort?.postMessage({ type: "STOP_RUN" });
+          }
         } else if (message?.type === "DOWNLOAD") {
           await downloadBlob(message, port);
         } else if (message?.type === "CLEAR_VOLUMES") {
@@ -218,6 +252,7 @@ chrome.runtime.onConnect.addListener((port) => {
           port.postMessage({
             type: "UPDATE_LOCK_RESULT",
             requestId: message.requestId,
+            lockId: message.lockId,
             ...result,
           });
         } else if (message?.type === "UPDATE_LOCK_END") {
@@ -358,6 +393,34 @@ async function restoreRunnerStatus() {
   await restoringRunnerStatus;
 }
 
+async function restorePendingRunnerStop() {
+  if (!runnerStopStateRestored && !restoringRunnerStopState) {
+    restoringRunnerStopState = chrome.storage.session.get("backgroundRunnerStopPending")
+      .then((stored) => {
+        pendingRunnerStop = stored.backgroundRunnerStopPending === true;
+        runnerStopStateRestored = true;
+      })
+      .finally(() => {
+        restoringRunnerStopState = null;
+      });
+  }
+  if (restoringRunnerStopState) await restoringRunnerStopState;
+}
+
+async function setPendingRunnerStop(pending) {
+  pendingRunnerStop = pending;
+  runnerStopStateRestored = true;
+  await chrome.storage.session.set({ backgroundRunnerStopPending: pending });
+}
+
+function clearPendingRunnerStop() {
+  pendingRunnerStop = false;
+  runnerStopStateRestored = true;
+  chrome.storage.session.set({ backgroundRunnerStopPending: false }).catch((err) => {
+    console.warn("Failed to clear pending stop request:", err);
+  });
+}
+
 async function restoreUpdateLock() {
   if (!restoringUpdateLock) {
     restoringUpdateLock = chrome.storage.session.get("extensionUpdateLock")
@@ -462,13 +525,50 @@ async function downloadBlob(message, responsePort = null) {
       filename: message.filename,
       saveAs: Boolean(message.saveAs),
     });
-    responsePort?.postMessage({ type: "DOWNLOAD_RESULT", requestId: message.requestId, downloadId });
+    if (responsePort?.name === "background-runner" && runnerPort !== responsePort) {
+      await cancelBrowserDownload(downloadId);
+      sendDownloadResult(runnerPort, {
+        type: "DOWNLOAD_RESULT",
+        requestId: message.requestId,
+        error: "The background runner reconnected before the download was confirmed.",
+      });
+      return;
+    }
+    const sent = sendDownloadResult(responsePort, { type: "DOWNLOAD_RESULT", requestId: message.requestId, downloadId });
+    if (!sent && responsePort?.name === "background-runner") await cancelBrowserDownload(downloadId);
   } catch (err) {
-    responsePort?.postMessage({
+    sendDownloadResult(responsePort, {
       type: "DOWNLOAD_RESULT",
       requestId: message.requestId,
       error: err?.message || String(err),
     });
+  }
+}
+
+function sendDownloadResult(responsePort, message) {
+  if (responsePort?.name !== "background-runner") {
+    try {
+      responsePort?.postMessage(message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const destination = runnerPort || responsePort;
+  if (!destination) return false;
+  try {
+    destination.postMessage(message);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function cancelBrowserDownload(downloadId) {
+  try {
+    await chrome.downloads.cancel(downloadId);
+  } catch {
+    // The download may already have completed or been cancelled.
   }
 }
 
