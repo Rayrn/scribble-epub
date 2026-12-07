@@ -232,6 +232,92 @@ test("series index resolves through the fetcher when the supplied TOC is incompl
   assert.ok(statuses.some(({ detail }) => detail.includes("Locating Chapter #4")));
 });
 
+test("an exhausted cached TOC does not stop a requested batch before the chapter chain ends", async () => {
+  const fetched = [];
+  class CacheMock {
+    async getNextUrlMapForSeries() { return new Map(); }
+    async getChapterByUrl() { return null; }
+    async getChapterById() { return null; }
+    async saveChapter(chapter) { return chapter; }
+  }
+  class FetcherMock {
+    constructor() { this.delayMs = 0; }
+    async fetchDocument(url) { fetched.push(url); return { url }; }
+    async clearNavigationHeaders() {}
+  }
+
+  const result = await runDownloadJob({
+    state: {
+      mode: "series", seriesId: "series-a", seriesUrl: "/series", title: "Story", author: "Author",
+      startUrl: "/chapter/1", totalChapters: 2,
+      tocEntries: [
+        { index: 1, url: "/chapter/1" },
+        { index: 2, url: "/chapter/2" },
+      ],
+      grabAllRemaining: false,
+    },
+    options: { includeCover: false }, startNumber: 1, totalToGrab: 3, chunkSize: 10,
+  }, {
+    dependencies: {
+      ChapterCache: CacheMock,
+      ScribbleFetcher: FetcherMock,
+      classifyScribbleUrl: (_url) => ({ kind: "chapter", seriesId: "series-a" }),
+      parseChapterDocument: (_document, url) => ({
+        seriesId: "series-a", title: url, url, rawContentHtml: "body",
+        nextUrl: url === "/chapter/3" ? null : `/chapter/${Number(url.slice(-1)) + 1}`,
+      }),
+      chunkChaptersIntoVolumes: (chapters) => [{ filename: "story.epub", chapters }],
+      buildEpubBytes: async () => new Uint8Array([1]),
+      sanitizeFilename: (name) => name,
+    },
+  });
+
+  assert.deepEqual(fetched, ["/chapter/1", "/chapter/2", "/chapter/3"]);
+  assert.equal(result.collectedCount, 3);
+});
+
+test("a failed volume delivery is not retried by the partial-volume error handler", async () => {
+  let deliveries = 0;
+  class CacheMock {
+    async getNextUrlMapForSeries() { return new Map(); }
+    async getChapterByUrl() { return null; }
+    async getChapterById() { return null; }
+    async saveChapter(chapter) { return chapter; }
+  }
+  class FetcherMock {
+    constructor() { this.delayMs = 0; }
+    async fetchDocument(url) { return { url }; }
+    async clearNavigationHeaders() {}
+  }
+
+  await assert.rejects(runDownloadJob({
+    state: {
+      mode: "chapter", seriesId: "series-a", title: "Story", author: "Author",
+      startUrl: "/chapter/1", tocEntries: [], grabAllRemaining: false,
+    },
+    options: { includeCover: false }, startNumber: 1, totalToGrab: 2, chunkSize: 2,
+  }, {
+    dependencies: {
+      ChapterCache: CacheMock,
+      ScribbleFetcher: FetcherMock,
+      classifyScribbleUrl: () => ({ kind: "chapter", seriesId: "series-a" }),
+      parseChapterDocument: (_document, url) => ({
+        seriesId: "series-a", title: url, url, rawContentHtml: "body",
+        nextUrl: url === "/chapter/1" ? "/chapter/2" : null,
+      }),
+      chunkChaptersIntoVolumes: (chapters) => [{ filename: "story.epub", chapters }],
+      buildEpubBytes: async () => new Uint8Array([1]),
+      sanitizeFilename: (name) => name,
+    },
+    onVolume: async () => {
+      deliveries += 1;
+      throw new Error("Download acknowledgement was lost.");
+    },
+  }), /Download acknowledgement was lost/);
+
+  assert.equal(deliveries, 1);
+});
+
 test("chapter challenge failure reports the actionable error and packs already collected chapters", async () => {
   const emitted = [];
   const statuses = [];

@@ -125,13 +125,19 @@ export async function runDownloadJob(config, {
       },
     });
     const filename = `${cleanFilename(volume.filename.replace(/\.epub$/i, ""))}.epub`;
-    await onVolume(bytes, filename);
+    try {
+      await onVolume(bytes, filename);
+    } catch (error) {
+      volumeDeliveryFailed = true;
+      throw error;
+    }
   };
 
   let collected = [];
   let collectedCount = 0;
   let flushedCount = 0;
   let cover = null;
+  let volumeDeliveryFailed = false;
   try {
     reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
     await fetchMetadata();
@@ -157,12 +163,15 @@ export async function runDownloadJob(config, {
 
     const toc = state.tocEntries || [];
     const tocStartIndex = toc.findIndex((entry) => entry.url === effectiveStartUrl);
-    const plannedTocSlice = tocStartIndex >= 0 ? toc.slice(tocStartIndex, tocStartIndex + maxChapters) : null;
-    const targetTotal = plannedTocSlice
-      ? plannedTocSlice.length
-      : state.grabAllRemaining
-        ? state.totalChapters ? Math.max(1, state.totalChapters - startNumber + 1) : "All"
-        : maxChapters;
+    const hasCompleteToc = Number.isInteger(state.totalChapters)
+      && state.totalChapters > 0
+      && toc.length >= state.totalChapters;
+    const plannedTocSlice = hasCompleteToc && tocStartIndex >= 0
+      ? toc.slice(tocStartIndex, tocStartIndex + maxChapters)
+      : null;
+    const targetTotal = state.grabAllRemaining
+      ? state.totalChapters ? Math.max(1, state.totalChapters - startNumber + 1) : "All"
+      : maxChapters;
     const cachedNextByUrl = !plannedTocSlice && state.seriesId
       ? await cache.getNextUrlMapForSeries(state.seriesId)
       : new Map();
@@ -182,7 +191,7 @@ export async function runDownloadJob(config, {
     let refererUrl = state.seriesUrl || "https://www.scribblehub.com/";
     for (let step = 0; step < maxChapters && currentUrl; step += 1) {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      const targetUrl = plannedTocSlice ? plannedTocSlice[step]?.url : currentUrl;
+      const targetUrl = plannedTocSlice?.[step]?.url || currentUrl;
       if (!targetUrl) break;
       let chapter = await cache.getChapterByUrl(targetUrl);
       if (!chapter) {
@@ -227,7 +236,7 @@ export async function runDownloadJob(config, {
         flushedCount += chunkSize;
         etaTracker.flushedCount = flushedCount;
       }
-      currentUrl = plannedTocSlice ? plannedTocSlice[step + 1]?.url || null : chapter.nextUrl || cachedNextUrl || null;
+      currentUrl = plannedTocSlice?.[step + 1]?.url || chapter.nextUrl || cachedNextUrl || null;
     }
 
     if (collected.length) {
@@ -243,7 +252,7 @@ export async function runDownloadJob(config, {
     reportProgress(collectedCount, collectedCount, `Finished ${collectedCount} chapter(s).`, `Done! Packed ${collectedCount} chapter(s) oldest-to-newest into EPUB.`);
     return { collectedCount };
   } catch (error) {
-    if (error?.name !== "AbortError" && collected.length) {
+    if (error?.name !== "AbortError" && !volumeDeliveryFailed && collected.length) {
       try {
         const [volume] = chunkChapters(collected, {
           chunkSize, startNumber: startNumber + flushedCount, seriesTitle: config.titleOverride || state.title || "Series",
