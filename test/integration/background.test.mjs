@@ -34,7 +34,7 @@ function createPort(name) {
   };
 }
 
-function createBackgroundHarness({ createDocument, closeDocument, cookies = [], downloadError = null, dnrError = null } = {}) {
+function createBackgroundHarness({ createDocument, closeDocument, cookies = [], downloadError = null, dnrError = null, storageGet } = {}) {
   const runtimeConnect = event();
   const runtimeMessage = event();
   const runtimeInstalled = event();
@@ -66,7 +66,7 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
       if (dnrError) throw dnrError;
     } },
     storage: { session: {
-      async get(key) { return { [key]: values[key] }; },
+      async get(key) { return storageGet ? storageGet(key, values) : { [key]: values[key] }; },
       async set(value) { Object.assign(values, value); },
     } },
     offscreen: {
@@ -254,6 +254,42 @@ test("an extension update lock prevents a second panel from starting a download"
   await until(() => secondPanel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS" && !message.inProgress));
   secondPanel.send({ type: "START_RUN", config: startConfig });
   await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+});
+
+test("update locks renew during long operations and release waits for lock restoration", async () => {
+  let finishRead;
+  const readGate = new Promise((resolve) => { finishRead = resolve; });
+  const harness = createBackgroundHarness({
+    storageGet: async (key, values) => {
+      await readGate;
+      return { [key]: values[key] };
+    },
+  });
+  harness.values.extensionUpdateLock = { id: "lease", expiresAt: Date.now() + 120_000 };
+  const panel = harness.connectPanel();
+  panel.send({ type: "UPDATE_LOCK_END", lockId: "lease" });
+  finishRead();
+  await until(() => harness.values.extensionUpdateLock === null);
+
+  panel.send({ type: "UPDATE_LOCK_START", requestId: 9, lockId: "lease" });
+  await until(() => panel.messages.some((message) => message.type === "UPDATE_LOCK_RESULT"));
+  assert.equal(harness.values.extensionUpdateLock.id, "lease");
+  const initialExpiry = harness.values.extensionUpdateLock.expiresAt;
+
+  panel.send({ type: "UPDATE_LOCK_RENEW", lockId: "lease" });
+  await until(() => panel.messages.filter((message) => message.type === "UPDATE_LOCK_STATUS" && message.inProgress).at(-1)?.expiresAt > initialExpiry);
+  assert.ok(harness.values.extensionUpdateLock.expiresAt > initialExpiry);
+
+  panel.send({ type: "UPDATE_LOCK_END", lockId: "lease" });
+  await until(() => harness.values.extensionUpdateLock === null);
+});
+
+test("an expired update lock is cleared and broadcast after worker restoration", async () => {
+  const harness = createBackgroundHarness();
+  harness.values.extensionUpdateLock = { id: "abandoned", expiresAt: Date.now() - 1 };
+  const panel = harness.connectPanel();
+  await until(() => panel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS" && !message.inProgress));
+  assert.equal(harness.values.extensionUpdateLock, null);
 });
 
 test("panel reconnect during offscreen teardown receives cleared volume URLs", async () => {

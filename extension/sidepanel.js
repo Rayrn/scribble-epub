@@ -33,6 +33,8 @@ let runnerStatus = null;
 let backgroundVolumeSignature = null;
 let remoteUpdateInProgress = false;
 let extensionUpdateLockId = null;
+let updateLockRenewalTimer = null;
+let remoteUpdateExpiryTimer = null;
 let updateLockRequestId = 0;
 const pendingUpdateLockRequests = new Map();
 
@@ -69,12 +71,25 @@ const contextConnection = createReconnectingPort({
       if (!pending) return;
       pendingUpdateLockRequests.delete(message.requestId);
       clearTimeout(pending.timeoutId);
-      if (message.acquired) extensionUpdateLockId = pending.lockId;
+      if (message.acquired) {
+        extensionUpdateLockId = pending.lockId;
+        scheduleUpdateLockRenewal();
+      }
       pending.resolve(message);
       return;
     }
     if (message?.type === "UPDATE_LOCK_STATUS") {
       remoteUpdateInProgress = Boolean(message.inProgress);
+      if (remoteUpdateExpiryTimer !== null) clearTimeout(remoteUpdateExpiryTimer);
+      remoteUpdateExpiryTimer = null;
+      if (remoteUpdateInProgress && Number.isFinite(message.expiresAt)) {
+        remoteUpdateExpiryTimer = setTimeout(() => {
+          remoteUpdateInProgress = false;
+          remoteUpdateExpiryTimer = null;
+          syncUpdateButtonDisabledState();
+        }, Math.max(0, message.expiresAt - Date.now()));
+        remoteUpdateExpiryTimer?.unref?.();
+      }
       syncUpdateButtonDisabledState();
       return;
     }
@@ -93,6 +108,18 @@ function connectContextPort() {
 
 function postContextMessage(message, options) {
   return contextConnection.post(message, options);
+}
+
+function scheduleUpdateLockRenewal() {
+  if (updateLockRenewalTimer !== null) clearTimeout(updateLockRenewalTimer);
+  if (!extensionUpdateLockId) return;
+  updateLockRenewalTimer = setTimeout(() => {
+    updateLockRenewalTimer = null;
+    if (!extensionUpdateLockId) return;
+    postContextMessage({ type: "UPDATE_LOCK_RENEW", lockId: extensionUpdateLockId }, { queueWhenDisconnected: true });
+    scheduleUpdateLockRenewal();
+  }, 60_000);
+  updateLockRenewalTimer?.unref?.();
 }
 
 connectContextPort();
@@ -180,7 +207,9 @@ function requestExtensionUpdateLock() {
 
 function releaseExtensionUpdateLock() {
   if (!extensionUpdateLockId) return;
-  postContextMessage({ type: "UPDATE_LOCK_END", lockId: extensionUpdateLockId });
+  if (updateLockRenewalTimer !== null) clearTimeout(updateLockRenewalTimer);
+  updateLockRenewalTimer = null;
+  postContextMessage({ type: "UPDATE_LOCK_END", lockId: extensionUpdateLockId }, { queueWhenDisconnected: true });
   extensionUpdateLockId = null;
 }
 
@@ -667,6 +696,9 @@ function restoreRunnerContext(context) {
   const runState = context?.state;
   if (!runState?.seriesId) return;
   const seriesChanged = state.seriesId !== runState.seriesId;
+  // A local TOC request owns this panel's story context until its response is
+  // saved. A remote run for another story must not redirect that in-flight save.
+  if (seriesChanged && state.abortController) return;
   if (seriesChanged) {
     resetRunnerSeriesState(state);
     selectedCacheChapterIds.clear();
@@ -682,6 +714,13 @@ function restoreRunnerContext(context) {
   }
   $("startNumberInput").value = context.startNumber || 1;
   if (context.totalToGrab) $("totalToGrabInput").value = context.totalToGrab;
+  $("totalToGrabInput").disabled = Boolean(state.grabAllRemaining);
+  document.querySelectorAll("[data-grab]").forEach((chip) => {
+    const selected = state.grabAllRemaining
+      ? chip.getAttribute("data-grab") === "all"
+      : chip.getAttribute("data-grab") === String(context.totalToGrab || 100);
+    chip.classList.toggle("active", selected);
+  });
   if (context.chunkSize) $("chunkSizeInput").value = context.chunkSize;
   $("startChapterLabel").textContent = state.startLabel || state.startUrl || "—";
   renderStoryState();
@@ -1056,7 +1095,26 @@ async function launchBackgroundRun() {
 }
 
 async function handleLoadFullToc() {
-  if (state.running || !state.seriesUrl) return;
+  if (state.running || updateInProgress || remoteUpdateInProgress || !state.seriesUrl) return;
+  updateInProgress = true;
+  syncUpdateButtonDisabledState();
+  let operationLockAcquired = false;
+  try {
+    const lock = await requestExtensionUpdateLock();
+    if (!lock.acquired) {
+      showBanner(lock.message || "Another operation is already running.", "info");
+      return;
+    }
+    operationLockAcquired = true;
+  } catch (err) {
+    showBanner(`Could not reserve the extension for loading the chapter list: ${err.message}`, "error");
+    return;
+  } finally {
+    if (!operationLockAcquired) {
+      updateInProgress = false;
+      syncUpdateButtonDisabledState();
+    }
+  }
   const ac = new AbortController();
   state.running = true;
   syncUpdateButtonDisabledState();
@@ -1130,6 +1188,9 @@ async function handleLoadFullToc() {
       $("progressPanel").hidden = true;
     }
     refreshCacheBadges().catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
+    releaseExtensionUpdateLock();
+    updateInProgress = false;
+    syncUpdateButtonDisabledState();
   }
 }
 
@@ -1381,7 +1442,9 @@ $("startRunBtn").addEventListener("click", launchBackgroundRun);
 
 $("stopRunBtn").addEventListener("click", () => {
   if (state.abortController) state.abortController.abort();
-  if (!state.abortController || runnerStatus?.running) postContextMessage({ type: "STOP_RUN" });
+  if (!state.abortController || runnerStatus?.running) {
+    postContextMessage({ type: "STOP_RUN" }, { queueWhenDisconnected: true });
+  }
 });
 
 $("repackCachedBtn").addEventListener("click", handleRepackCached);

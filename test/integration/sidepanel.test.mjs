@@ -71,6 +71,7 @@ function makePort() {
 function createReconnectingPort({ connectPort, onMessage, onDisconnect = () => {} }) {
   let port;
   let ready = false;
+  const postedOptions = [];
   return {
     connect() {
       if (ready) return true;
@@ -88,7 +89,8 @@ function createReconnectingPort({ connectPort, onMessage, onDisconnect = () => {
         return false;
       }
     },
-    post(message) {
+    post(message, options) {
+      postedOptions.push({ message, options });
       if (!ready && !this.connect()) return false;
       try {
         port.postMessage(message);
@@ -99,6 +101,7 @@ function createReconnectingPort({ connectPort, onMessage, onDisconnect = () => {
         return false;
       }
     },
+    postedOptions,
   };
 }
 
@@ -257,6 +260,7 @@ async function loadSidePanel(options = {}) {
       handleLoadFullToc, launchBackgroundRun, handleRepackCached,
       clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
       requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
+      contextConnection,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
       renderVolumesList, savePrefs, updateVolumePreviewHint, getCleanerOptions,
       getCachedChapterStartNumber, showBanner, rejectPendingDownloads,
@@ -295,6 +299,15 @@ function seriesPageOptions(seriesUrl, overrides = {}) {
     extractChapterNumberFromTitle: (title) => Number(String(title).match(/^Chapter (\d+)/)?.[1]) || null,
     ...overrides,
   };
+}
+
+async function runTocLoadWithGrantedOperationLock(panel) {
+  const loading = panel.internals.handleLoadFullToc();
+  await new Promise((resolve) => setImmediate(resolve));
+  const request = panel.port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
+  assert.ok(request, "TOC loading should reserve the shared operation lock");
+  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: request.requestId, acquired: true });
+  await loading;
 }
 
 test("side panel entry point connects to the worker and renders background progress", async () => {
@@ -348,6 +361,46 @@ test("side panel honors the shared update lock and releases it on a no-update re
 
   assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
   assert.equal(byId("startRunBtn").disabled, false);
+});
+
+test("update locks renew while active, expire in other panels, and queue their release", async () => {
+  const timers = [];
+  const { byId, port, internals } = await loadSidePanel({
+    setTimeout(callback, delay) {
+      const timer = { callback, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) { timer.cleared = true; },
+  });
+  const request = internals.requestExtensionUpdateLock();
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
+  await request;
+
+  const renewalTimer = timers.find((timer) => timer.delay === 60_000 && !timer.cleared);
+  assert.ok(renewalTimer);
+  renewalTimer.callback();
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_RENEW" && message.lockId === lockRequest.lockId));
+
+  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: true, expiresAt: Date.now() + 1000 });
+  const expiryTimer = timers.find((timer) => timer.delay === 1000 && !timer.cleared);
+  assert.ok(expiryTimer);
+  assert.equal(byId("startRunBtn").disabled, true);
+  expiryTimer.callback();
+  assert.equal(byId("startRunBtn").disabled, false);
+
+  internals.releaseExtensionUpdateLock();
+  const release = internals.contextConnection.postedOptions.find(({ message }) => message.type === "UPDATE_LOCK_END");
+  assert.equal(release.options.queueWhenDisconnected, true);
+});
+
+test("Stop queues its control message across worker reconnection", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.applyRemoteRunStatus({ running: true, context: { state: { seriesId: "123" } } });
+  byId("stopRunBtn").listeners.get("click")[0]();
+  const stop = internals.contextConnection.postedOptions.find(({ message }) => message.type === "STOP_RUN");
+  assert.equal(stop.options.queueWhenDisconnected, true);
 });
 
 test("side panel detects an open chapter, caches it, and dispatches the configured background run", async () => {
@@ -416,7 +469,7 @@ test("side panel loads an oldest-first TOC and resets controls after completion"
     { index: 2, title: "Interlude: Between", url: "https://www.scribblehub.com/read/story/chapter/2/" },
   ];
   const saveCalls = [];
-  const { byId, fetcherOptions } = await loadSidePanel({
+  const panel = await loadSidePanel({
     tabs: [{ id: 9, url: seriesUrl, active: true }],
     executeScript: async () => [{ result: { href: seriesUrl, html: "<html>series</html>" } }],
     parseSafeHtml: (html) => ({ html }),
@@ -445,7 +498,8 @@ test("side panel loads an oldest-first TOC and resets controls after completion"
     },
   });
 
-  await byId("loadFullTocBtn").listeners.get("click")[0]();
+  const { byId, fetcherOptions } = panel;
+  await runTocLoadWithGrantedOperationLock(panel);
 
   assert.equal(byId("tocPickerWrap").hidden, false);
   assert.equal(byId("tocStartSelect").children.length, 2);
@@ -659,14 +713,17 @@ test("side panel renders story, start point, and filtered TOC state for both pag
 
 test("remote runner status restores a changed story and keeps its UI in sync", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
-  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  const { byId, internals, chips } = await loadSidePanel({
+    ...seriesPageOptions(seriesUrl),
+    grabPresets: ["100", "200", "300", "500", "all"],
+  });
   internals.restoreRunnerContext({
     state: {
       mode: "series", seriesId: "999", seriesUrl: "https://www.scribblehub.com/series/999/story/",
       title: "Restored", author: "Author", startUrl: "/chapter/4", startLabel: "Chapter 4",
-      totalChapters: 10,
+      totalChapters: 10, grabAllRemaining: true,
     },
-    startNumber: 4, totalToGrab: 20, chunkSize: 5,
+    startNumber: 4, totalToGrab: 300, chunkSize: 5,
     titleOverride: "Override", authorOverride: "Edited Author",
   });
   await new Promise((resolve) => setImmediate(resolve));
@@ -674,7 +731,9 @@ test("remote runner status restores a changed story and keeps its UI in sync", a
   assert.equal(byId("titleInput").value, "Override");
   assert.equal(byId("authorInput").value, "Edited Author");
   assert.equal(byId("startNumberInput").value, 4);
-  assert.equal(byId("totalToGrabInput").value, 20);
+  assert.equal(byId("totalToGrabInput").value, 300);
+  assert.equal(byId("totalToGrabInput").disabled, true);
+  assert.equal(chips.find((chip) => chip.getAttribute("data-grab") === "all").classList.contains("active"), true);
   assert.equal(byId("chunkSizeInput").value, 5);
   assert.equal(byId("cacheChapterFilterInput").value, "");
 });
@@ -848,7 +907,7 @@ test("TOC loading reports fetch errors and cancellation and always restores cont
   const failed = await loadSidePanel(seriesPageOptions(seriesUrl, {
     fetcher: { async fetchSeriesTocOldestFirst() { throw new Error("TOC unavailable"); }, async clearNavigationHeaders() {} },
   }));
-  await failed.byId("loadFullTocBtn").listeners.get("click")[0]();
+  await runTocLoadWithGrantedOperationLock(failed);
   assert.match(failed.byId("statusBanner").textContent, /TOC load failed: TOC unavailable/);
   assert.equal(failed.byId("progressPanel").hidden, true);
   assert.equal(failed.internals.state.running, false);
@@ -859,9 +918,19 @@ test("TOC loading reports fetch errors and cancellation and always restores cont
       async clearNavigationHeaders() {},
     },
   }));
-  await aborted.byId("loadFullTocBtn").listeners.get("click")[0]();
+  await runTocLoadWithGrantedOperationLock(aborted);
   assert.equal(aborted.byId("statusBanner").textContent, "TOC loading stopped.");
   assert.equal(aborted.byId("loadFullTocBtn").disabled, false);
+});
+
+test("remote story context cannot replace the selected story during a local TOC load", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  internals.state.abortController = new AbortController();
+  internals.restoreRunnerContext({
+    state: { mode: "series", seriesId: "other", seriesUrl: "https://www.scribblehub.com/series/other/story/" },
+  });
+  assert.equal(internals.state.seriesId, "411747");
 });
 
 test("first, continue, cached, and TOC start controls select their corresponding chapters", async () => {

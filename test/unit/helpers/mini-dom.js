@@ -167,14 +167,22 @@ class MiniNode {
 }
 
 function serializeMiniNode(node) {
-  if (node.nodeType === 3) return node.nodeValue;
+  if (node.nodeType === 3) return escapeHtmlText(node.nodeValue);
   const tag = node.tagName.toLowerCase();
   const attrs = Object.entries(node.attrs)
-    .map(([name, value]) => ` ${name}="${value}"`)
+    .map(([name, value]) => ` ${name}="${escapeHtmlAttribute(value)}"`)
     .join("");
   const open = `<${tag}${attrs}>`;
   if (["br", "hr", "img", "meta", "input", "link"].includes(tag)) return open;
   return `${open}${node.childNodes.map(serializeMiniNode).join("")}</${tag}>`;
+}
+
+function escapeHtmlText(value) {
+  return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function escapeHtmlAttribute(value) {
+  return escapeHtmlText(value).replace(/"/g, "&quot;");
 }
 
 function decodeHtmlEntities(str) {

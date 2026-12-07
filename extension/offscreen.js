@@ -4,6 +4,7 @@ let port;
 let portReady = false;
 let activeController = null;
 let closing = false;
+let reconnectTimer = null;
 let requestId = 0;
 let activeStatus = { running: false, volumes: [] };
 const pendingDownloads = new Map();
@@ -11,6 +12,10 @@ const queuedMessages = [];
 
 function connect() {
   if (closing) return;
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   port = chrome.runtime.connect({ name: "background-runner" });
   portReady = true;
   port.onMessage.addListener((message) => {
@@ -33,9 +38,17 @@ function connect() {
   });
   port.onDisconnect.addListener(() => {
     portReady = false;
-    if (!closing) setTimeout(connect, 250);
+    scheduleReconnect();
   });
-  while (portReady && queuedMessages.length) port.postMessage(queuedMessages.shift());
+  while (portReady && queuedMessages.length) {
+    try {
+      port.postMessage(queuedMessages[0]);
+      queuedMessages.shift();
+    } catch {
+      portReady = false;
+      scheduleReconnect();
+    }
+  }
 }
 
 function send(message, queue = false) {
@@ -49,8 +62,17 @@ function send(message, queue = false) {
   } catch {
     portReady = false;
     if (queue) queuedMessages.push(message);
+    scheduleReconnect();
     return false;
   }
+}
+
+function scheduleReconnect() {
+  if (closing || reconnectTimer !== null) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, 250);
 }
 
 function publishStatus(status = {}) {

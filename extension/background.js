@@ -135,7 +135,11 @@ chrome.runtime.onConnect.addListener((port) => {
       runnerPort?.postMessage({ type: "GET_RUNNER_STATUS" });
     });
     restoreUpdateLock().then(() => {
-      port.postMessage({ type: "UPDATE_LOCK_STATUS", inProgress: Boolean(updateLockState) });
+      port.postMessage({
+        type: "UPDATE_LOCK_STATUS",
+        inProgress: Boolean(updateLockState),
+        expiresAt: updateLockState?.expiresAt || null,
+      });
     });
     port.onMessage.addListener(async (message) => {
       let ownsPendingRunnerStart = false;
@@ -210,6 +214,8 @@ chrome.runtime.onConnect.addListener((port) => {
           });
         } else if (message?.type === "UPDATE_LOCK_END") {
           await releaseExtensionUpdateLock(message.lockId);
+        } else if (message?.type === "UPDATE_LOCK_RENEW") {
+          await renewExtensionUpdateLock(message.lockId);
         }
       } catch (err) {
         if (startRequestToken !== null && startingRunnerRequestToken === startRequestToken) {
@@ -351,7 +357,9 @@ async function restoreUpdateLock() {
         const lock = stored.extensionUpdateLock;
         updateLockState = lock?.expiresAt > Date.now() ? lock : null;
         if (!updateLockState && lock) {
-          return chrome.storage.session.set({ extensionUpdateLock: null });
+          return chrome.storage.session.set({ extensionUpdateLock: null }).then(() => {
+            broadcastUpdateLockStatus();
+          });
         }
       })
       .finally(() => {
@@ -381,7 +389,17 @@ async function acquireExtensionUpdateLock(lockId) {
   }
 }
 
+async function renewExtensionUpdateLock(lockId) {
+  await restoreUpdateLock();
+  if (!updateLockState || updateLockState.id !== lockId) return false;
+  updateLockState = { ...updateLockState, expiresAt: Date.now() + 10 * 60 * 1000 };
+  await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
+  broadcastUpdateLockStatus();
+  return true;
+}
+
 async function releaseExtensionUpdateLock(lockId) {
+  await restoreUpdateLock();
   if (!updateLockState || updateLockState.id !== lockId) return;
   updateLockState = null;
   await chrome.storage.session.set({ extensionUpdateLock: null });
@@ -395,7 +413,11 @@ function clearExtensionUpdateLock() {
 
 function broadcastUpdateLockStatus() {
   for (const panelPort of sidePanelPorts) {
-    panelPort.postMessage({ type: "UPDATE_LOCK_STATUS", inProgress: Boolean(updateLockState) });
+    panelPort.postMessage({
+      type: "UPDATE_LOCK_STATUS",
+      inProgress: Boolean(updateLockState),
+      expiresAt: updateLockState?.expiresAt || null,
+    });
   }
 }
 

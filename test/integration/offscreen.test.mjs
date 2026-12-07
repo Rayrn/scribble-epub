@@ -108,6 +108,27 @@ test("offscreen reconnects and flushes queued messages after a runner port disco
   assert.deepEqual(JSON.parse(JSON.stringify(ports[1].messages)), [{ type: "QUEUED" }]);
 });
 
+test("offscreen retains queued messages when a reconnect send fails", async () => {
+  let connection = 0;
+  const { ports, timers, internals } = await loadOffscreen({
+    createPort: () => {
+      connection += 1;
+      const port = createPort();
+      if (connection === 2) port.postMessage = () => { throw new Error("port disconnected during reconnect"); };
+      return port;
+    },
+  });
+  ports[0].onDisconnect.emit();
+  internals.send({ type: "DOWNLOAD", requestId: 7 }, true);
+  timers[0].callback();
+  assert.equal(ports.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.queuedMessages)), [{ type: "DOWNLOAD", requestId: 7 }]);
+  timers[1].callback();
+  assert.equal(ports.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(ports[2].messages)), [{ type: "DOWNLOAD", requestId: 7 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.queuedMessages)), []);
+});
+
 test("offscreen download requests time out and pagehide rejects pending requests", async () => {
   const { ports, pagehide, timers, internals } = await loadOffscreen();
   const timedOut = internals.download("blob:timeout", "timeout.epub");
