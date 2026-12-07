@@ -111,9 +111,12 @@ async function download(url, filename, saveAs = false, signal) {
       reject(createAbortError());
     };
     const timeout = setTimeout(() => {
+      if (!pendingDownloads.has(id)) return;
       pendingDownloads.delete(id);
       signal?.removeEventListener("abort", abandon);
-      abandonedDownloadIds.add(id);
+      const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
+      if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
+      else abandonedDownloadIds.add(id);
       reject(new Error("The browser download request timed out."));
     }, 120000);
     pendingDownloads.set(id, {

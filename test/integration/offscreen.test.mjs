@@ -149,6 +149,20 @@ test("offscreen download requests time out and pagehide rejects pending requests
   assert.equal(timers.length, 2);
 });
 
+test("a timed-out download queued during disconnect is not sent after reconnect", async () => {
+  const { ports, timers, internals } = await loadOffscreen();
+  ports[0].onDisconnect.emit();
+  const timedOut = internals.download("blob:queued-timeout", "queued-timeout.epub");
+  assert.equal(internals.queuedMessages[0].type, "DOWNLOAD");
+  timers[1].callback();
+  await assert.rejects(timedOut, /timed out/);
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.queuedMessages)), []);
+
+  timers[0].callback();
+  assert.equal(ports.length, 2);
+  assert.equal(ports[1].messages.some((message) => message.type === "DOWNLOAD"), false);
+});
+
 test("late results for old timed-out downloads are still cancelled after many timeouts", async () => {
   const { ports, timers, internals } = await loadOffscreen();
   const failedRequests = [];
