@@ -135,9 +135,7 @@ chrome.runtime.onConnect.addListener((port) => {
         if (preserveClearedVolumes) runnerStatus.volumes = [];
         persistRunnerStatus(!runnerStatus.running);
         updateActionBadge(runnerStatus);
-        for (const panelPort of sidePanelPorts) {
-          panelPort.postMessage({ type: "RUNNER_STATUS", status: runnerStatus });
-        }
+        postToSidePanels({ type: "RUNNER_STATUS", status: runnerStatus });
         if (!runnerStatus.running && sidePanelPorts.size === 0) {
           closeOffscreenRunner();
         }
@@ -650,13 +648,11 @@ function clearExtensionUpdateLock() {
 }
 
 function broadcastUpdateLockStatus() {
-  for (const panelPort of sidePanelPorts) {
-    panelPort.postMessage({
-      type: "UPDATE_LOCK_STATUS",
-      inProgress: Boolean(updateLockState),
-      expiresAt: updateLockState?.expiresAt || null,
-    });
-  }
+  postToSidePanels({
+    type: "UPDATE_LOCK_STATUS",
+    inProgress: Boolean(updateLockState),
+    expiresAt: updateLockState?.expiresAt || null,
+  });
 }
 
 function persistRunnerStatus(force = false) {
@@ -666,8 +662,17 @@ function persistRunnerStatus(force = false) {
 }
 
 function broadcastRunnerStatus() {
+  postToSidePanels({ type: "RUNNER_STATUS", status: runnerStatus });
+}
+
+function postToSidePanels(message) {
   for (const panelPort of sidePanelPorts) {
-    panelPort.postMessage({ type: "RUNNER_STATUS", status: runnerStatus });
+    try {
+      panelPort.postMessage(message);
+    } catch (err) {
+      sidePanelPorts.delete(panelPort);
+      console.warn("Removing disconnected side panel port after failed broadcast:", err);
+    }
   }
 }
 

@@ -199,7 +199,8 @@ export async function runDownloadJob(config, {
         if (info.kind === "chapter") chapter = await cache.getChapterById(info.seriesId, info.chapterId);
       }
       const cachedNextUrl = cachedNextByUrl.get(targetUrl) || null;
-      const needsNextRefresh = !plannedTocSlice && chapter && !chapter.nextUrl && !cachedNextUrl && step + 1 < maxChapters;
+      const hasPlannedNextUrl = Boolean(plannedTocSlice?.[step + 1]?.url);
+      const needsNextRefresh = chapter && !chapter.nextUrl && !cachedNextUrl && !hasPlannedNextUrl && step + 1 < maxChapters;
       const fromCache = Boolean(chapter?.rawContentHtml && !needsNextRefresh);
       if (!fromCache) {
         etaTracker.waitTotalMs = 0;

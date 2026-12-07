@@ -156,6 +156,7 @@ test("background runner keeps an active run alive after the side panel disconnec
   await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
 
   harness.runner.send({ type: "RUNNER_STATUS", status: { running: true, countText: "1 / 10" } });
+  await until(() => panel.messages.some((message) => message.type === "RUNNER_STATUS" && message.status.running));
   panel.disconnect();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(harness.closeCalls, []);
@@ -337,6 +338,23 @@ test("an extension update lock prevents a second panel from starting a download"
   await until(() => secondPanel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS" && !message.inProgress));
   secondPanel.send({ type: "START_RUN", config: startConfig });
   await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+});
+
+test("a disconnected panel cannot interrupt lock persistence or prevent other panels receiving status", async () => {
+  const harness = createBackgroundHarness();
+  const disconnectedPanel = harness.connectPanel();
+  const activePanel = harness.connectPanel();
+  await until(() => disconnectedPanel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS"));
+  await until(() => activePanel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS"));
+  disconnectedPanel.postMessage = () => { throw new Error("Attempting to use a disconnected port object"); };
+
+  activePanel.send({ type: "UPDATE_LOCK_START", requestId: 1, lockId: "update-a" });
+  await until(() => activePanel.messages.some((message) => message.type === "UPDATE_LOCK_RESULT"));
+
+  assert.equal(activePanel.messages.find((message) => message.type === "UPDATE_LOCK_RESULT").acquired, true);
+  assert.equal(harness.values.extensionUpdateLock.id, "update-a");
+  assert.equal(activePanel.messages.filter((message) => message.type === "UPDATE_LOCK_STATUS").at(-1).inProgress, true);
+
 });
 
 test("a later stale update-lock restoration cannot overwrite an acquired lock", async () => {

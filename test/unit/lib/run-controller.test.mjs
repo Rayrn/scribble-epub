@@ -232,11 +232,15 @@ test("series index resolves through the fetcher when the supplied TOC is incompl
   assert.ok(statuses.some(({ detail }) => detail.includes("Locating Chapter #4")));
 });
 
-test("an exhausted cached TOC does not stop a requested batch before the chapter chain ends", async () => {
+test("an exhausted cached TOC refreshes its last cached chapter to find newer chapters", async () => {
   const fetched = [];
+  const cachedChapters = new Map([
+    ["/chapter/1", { seriesId: "series-a", title: "Chapter 1", url: "/chapter/1", rawContentHtml: "cached", nextUrl: "/chapter/2" }],
+    ["/chapter/2", { seriesId: "series-a", title: "Chapter 2", url: "/chapter/2", rawContentHtml: "cached", nextUrl: null }],
+  ]);
   class CacheMock {
     async getNextUrlMapForSeries() { return new Map(); }
-    async getChapterByUrl() { return null; }
+    async getChapterByUrl(url) { return cachedChapters.get(url) || null; }
     async getChapterById() { return null; }
     async saveChapter(chapter) { return chapter; }
   }
@@ -272,7 +276,7 @@ test("an exhausted cached TOC does not stop a requested batch before the chapter
     },
   });
 
-  assert.deepEqual(fetched, ["/chapter/1", "/chapter/2", "/chapter/3"]);
+  assert.deepEqual(fetched, ["/chapter/2", "/chapter/3"]);
   assert.equal(result.collectedCount, 3);
 });
 
