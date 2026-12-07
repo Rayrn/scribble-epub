@@ -228,7 +228,7 @@ chrome.runtime.onConnect.addListener((port) => {
             running: true,
             countText: "Preparing…",
             detail: "Starting background download…",
-            context: getRunnerContext(message.config),
+            context: getRunnerContext(message.config, `${Date.now()}-${startToken}`),
           });
           await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
           lastStatusPersistAt = Date.now();
@@ -355,7 +355,7 @@ function queueRunnerLifecycle(operation) {
   return result;
 }
 
-function getRunnerContext(config = {}) {
+function getRunnerContext(config = {}, runId = null) {
   const state = config.state || {};
   const {
     mode,
@@ -377,6 +377,7 @@ function getRunnerContext(config = {}) {
     tocEntries,
   } = state;
   return {
+    runId,
     state: {
       mode,
       seriesId,

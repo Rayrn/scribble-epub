@@ -197,6 +197,7 @@ function syncUpdateButtonDisabledState() {
   const canStart = canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress);
   $("updateExtBtn").disabled = !canStart;
   $("startRunBtn").disabled = !canStart;
+  $("loadManualUrlBtn").disabled = !canStart;
 }
 
 function requestExtensionUpdateLock() {
@@ -226,9 +227,10 @@ function releaseExtensionUpdateLock() {
 
 function applyRemoteRunStatus(status) {
   if (!status) return;
-  const wasRunnerRunning = Boolean(runnerStatus?.running);
+  const previousRunnerStatus = runnerStatus;
+  const wasRunnerRunning = Boolean(previousRunnerStatus?.running);
   runnerStatus = status;
-  restoreContextForNewRunnerRun({ running: wasRunnerRunning }, status, restoreRunnerContext);
+  restoreContextForNewRunnerRun(previousRunnerStatus, status, restoreRunnerContext);
   const localOperationOwnsUi = localOperationOwnsPanel(Boolean(state.abortController), status.running);
   if (!localOperationOwnsUi) {
     state.running = Boolean(status.running) || Boolean(state.abortController);
@@ -1308,13 +1310,23 @@ $("updateExtBtn").addEventListener("click", async (event) => {
 });
 
 $("loadManualUrlBtn").addEventListener("click", async () => {
+  if (!canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress)) return;
   const url = $("manualUrlInput").value.trim();
   const info = classifyScribbleUrl(url);
   if (info.kind === "other") {
     showBanner("Please enter a valid scribblehub.com series or chapter URL.", "error");
     return;
   }
+  updateInProgress = true;
+  syncUpdateButtonDisabledState();
+  let operationLockAcquired = false;
   try {
+    const lock = await requestExtensionUpdateLock();
+    if (!lock.acquired) {
+      showBanner(lock.message || "Another operation is already running.", "info");
+      return;
+    }
+    operationLockAcquired = true;
     showBanner("Loading page…", "info");
     const doc = await fetcher.fetchDocument(info.canonicalUrl, { skipRateLimit: true });
     await applyParsedDocument(doc, info.canonicalUrl, null, null);
@@ -1322,7 +1334,16 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
     showBanner(`Failed to load URL: ${err.message}`, "error");
   } finally {
     $("etaText").hidden = true;
-    await fetcher.clearNavigationHeaders();
+    if (operationLockAcquired) {
+      try {
+        await fetcher.clearNavigationHeaders();
+      } catch (err) {
+        showBanner(`Could not clear temporary navigation headers: ${err.message}`, "error");
+      }
+      releaseExtensionUpdateLock();
+    }
+    updateInProgress = false;
+    syncUpdateButtonDisabledState();
   }
 });
 

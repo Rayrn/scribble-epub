@@ -22,6 +22,15 @@ test("same-story reruns restore settings on every idle-to-running transition", (
   assert.deepEqual(restored, [firstContext, nextContext]);
 });
 
+test("a reconnecting panel restores context when it missed the idle status between different runs", () => {
+  const previous = { running: true, context: { runId: "run-old", state: { seriesId: "series-a" } } };
+  const next = { running: true, context: { runId: "run-new", state: { seriesId: "series-b" } } };
+  const restored = [];
+
+  assert.equal(restoreContextForNewRunnerRun(previous, next, (context) => restored.push(context)), true);
+  assert.deepEqual(restored, [next.context]);
+});
+
 test("update and local TOC work own the controls while background status is idle", () => {
   assert.equal(canStartBackgroundRun(false, false), true);
   assert.equal(canStartBackgroundRun(true, false), false);

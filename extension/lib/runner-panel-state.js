@@ -1,7 +1,10 @@
 import { extractChapterNumberFromTitle } from "./scribblehub.js";
 
 export function restoreContextForNewRunnerRun(previousStatus, nextStatus, restoreContext) {
-  if (!nextStatus?.running || previousStatus?.running || !nextStatus.context?.state?.seriesId) {
+  const nextRunId = nextStatus?.context?.runId;
+  const isNewRun = !previousStatus?.running
+    || (nextRunId != null && nextRunId !== previousStatus?.context?.runId);
+  if (!nextStatus?.running || !isNewRun || !nextStatus.context?.state?.seriesId) {
     return false;
   }
   restoreContext(nextStatus.context);

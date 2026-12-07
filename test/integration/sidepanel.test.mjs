@@ -107,7 +107,9 @@ function createReconnectingPort({ connectPort, onMessage, onDisconnect = () => {
 
 const panelState = {
   restoreContextForNewRunnerRun(previous, next, restore) {
-    if (!next?.running || previous?.running || !next.context?.state?.seriesId) return false;
+    const nextRunId = next?.context?.runId;
+    const isNewRun = !previous?.running || (nextRunId != null && nextRunId !== previous?.context?.runId);
+    if (!next?.running || !isNewRun || !next.context?.state?.seriesId) return false;
     restore(next.context);
     return true;
   },
@@ -831,7 +833,7 @@ test("side panel cover handling is optional and ignores fetch failures", async (
 test("manual URLs, custom starts, grab presets, and setting changes update the panel state", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   const fetched = [];
-  const { byId, chips, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+  const { port, byId, chips, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
     grabPresets: ["100", "all"],
     fetcher: {
       async fetchDocument(url, options) { fetched.push({ url, options }); return { html: "manual" }; },
@@ -844,9 +846,15 @@ test("manual URLs, custom starts, grab presets, and setting changes update the p
   assert.match(byId("statusBanner").textContent, /valid scribblehub.com/);
 
   byId("manualUrlInput").value = seriesUrl;
-  await byId("loadManualUrlBtn").listeners.get("click")[0]();
+  const manualLoad = byId("loadManualUrlBtn").listeners.get("click")[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  assert.ok(lockRequest);
+  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, lockId: lockRequest.lockId, acquired: true });
+  await manualLoad;
   assert.equal(fetched[0].url, seriesUrl);
   assert.equal(fetched[0].options.skipRateLimit, true);
+  assert.equal(port.messages.some((message) => message.type === "UPDATE_LOCK_END"), true);
   assert.equal(internals.state.mode, "series");
 
   byId("toggleCustomUrlBtn").listeners.get("click")[0]();
