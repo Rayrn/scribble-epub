@@ -179,6 +179,28 @@ test("Stop is forwarded when the offscreen runner reconnects", async () => {
   await until(() => harness.values.backgroundRunnerStopPending === false);
 });
 
+test("Stop during worker restoration is retained and forwarded after the runner reconnects", async () => {
+  const statusGate = deferred();
+  const stopGate = deferred();
+  const harness = createBackgroundHarness({
+    storageGet: async (key, values) => {
+      const storedValue = values[key];
+      if (key === "backgroundRunnerStatus") await statusGate.promise;
+      if (key === "backgroundRunnerStopPending") await stopGate.promise;
+      return { [key]: storedValue };
+    },
+  });
+  harness.values.backgroundRunnerStatus = { running: true, volumes: [] };
+  const panel = harness.connectPanel();
+  harness.connectRunner();
+  panel.send({ type: "STOP_RUN" });
+  await until(() => harness.values.backgroundRunnerStopPending === true);
+
+  statusGate.resolve();
+  stopGate.resolve();
+  await until(() => harness.runner.messages.some((message) => message.type === "STOP_RUN"));
+});
+
 test("a stale stop marker is cleared when no offscreen runner remains", async () => {
   const harness = createBackgroundHarness();
   harness.values.backgroundRunnerStopPending = true;
@@ -309,6 +331,33 @@ test("an extension update lock prevents a second panel from starting a download"
   await until(() => secondPanel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS" && !message.inProgress));
   secondPanel.send({ type: "START_RUN", config: startConfig });
   await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+});
+
+test("a later stale update-lock restoration cannot overwrite an acquired lock", async () => {
+  let lockReads = 0;
+  const harness = createBackgroundHarness({
+    storageGet: async (key, values) => {
+      if (key === "extensionUpdateLock") {
+        lockReads += 1;
+        if (lockReads > 1) return { extensionUpdateLock: null };
+      }
+      return { [key]: values[key] };
+    },
+  });
+  const firstPanel = harness.connectPanel();
+  await until(() => firstPanel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS"));
+  firstPanel.send({ type: "UPDATE_LOCK_START", requestId: 1, lockId: "update-a" });
+  await until(() => firstPanel.messages.some((message) => message.type === "UPDATE_LOCK_RESULT"));
+  assert.equal(firstPanel.messages.find((message) => message.type === "UPDATE_LOCK_RESULT").acquired, true);
+
+  const secondPanel = harness.connectPanel();
+  await until(() => secondPanel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS"));
+  secondPanel.send({ type: "UPDATE_LOCK_START", requestId: 2, lockId: "update-b" });
+  await until(() => secondPanel.messages.some((message) => message.type === "UPDATE_LOCK_RESULT"));
+
+  assert.equal(lockReads, 1);
+  assert.equal(secondPanel.messages.find((message) => message.type === "UPDATE_LOCK_RESULT").acquired, false);
+  assert.equal(harness.values.extensionUpdateLock.id, "update-a");
 });
 
 test("update locks renew during long operations and release waits for lock restoration", async () => {

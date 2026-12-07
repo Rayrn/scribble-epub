@@ -16,8 +16,12 @@ let restoringRunnerStatus = null;
 let pendingRunnerStop = false;
 let runnerStopStateRestored = false;
 let restoringRunnerStopState = null;
+let runnerStopStateRevision = 0;
 let updateLockState = null;
 let restoringUpdateLock = null;
+let updateLockStateRestored = false;
+let updateLockStateRevision = 0;
+let updateLockMutationQueue = Promise.resolve();
 let hasFreshRunnerStatus = false;
 let lastStatusPersistAt = 0;
 let actionBadgeKey = null;
@@ -233,10 +237,10 @@ chrome.runtime.onConnect.addListener((port) => {
             broadcastRunnerStatus();
             closeOffscreenRunner();
           }
-          if (runnerStatus.running) {
+          if (runnerStatus.running || !hasFreshRunnerStatus) {
             const persistStop = setPendingRunnerStop(true);
             try {
-              runnerPort?.postMessage({ type: "STOP_RUN" });
+              if (runnerPort) runnerPort.postMessage({ type: "STOP_RUN" });
             } finally {
               await persistStop;
             }
@@ -395,8 +399,10 @@ async function restoreRunnerStatus() {
 
 async function restorePendingRunnerStop() {
   if (!runnerStopStateRestored && !restoringRunnerStopState) {
+    const revision = runnerStopStateRevision;
     restoringRunnerStopState = chrome.storage.session.get("backgroundRunnerStopPending")
       .then((stored) => {
+        if (revision !== runnerStopStateRevision) return;
         pendingRunnerStop = stored.backgroundRunnerStopPending === true;
         runnerStopStateRestored = true;
       })
@@ -408,12 +414,14 @@ async function restorePendingRunnerStop() {
 }
 
 async function setPendingRunnerStop(pending) {
+  runnerStopStateRevision += 1;
   pendingRunnerStop = pending;
   runnerStopStateRestored = true;
   await chrome.storage.session.set({ backgroundRunnerStopPending: pending });
 }
 
 function clearPendingRunnerStop() {
+  runnerStopStateRevision += 1;
   pendingRunnerStop = false;
   runnerStopStateRestored = true;
   chrome.storage.session.set({ backgroundRunnerStopPending: false }).catch((err) => {
@@ -422,15 +430,23 @@ function clearPendingRunnerStop() {
 }
 
 async function restoreUpdateLock() {
+  if (updateLockStateRestored) return;
   if (!restoringUpdateLock) {
+    const revision = updateLockStateRevision;
     restoringUpdateLock = chrome.storage.session.get("extensionUpdateLock")
-      .then((stored) => {
+      .then(async (stored) => {
+        if (revision !== updateLockStateRevision) return;
         const lock = stored.extensionUpdateLock;
         updateLockState = lock?.expiresAt > Date.now() ? lock : null;
+        updateLockStateRevision += 1;
+        updateLockStateRestored = true;
         if (!updateLockState && lock) {
-          return chrome.storage.session.set({ extensionUpdateLock: null }).then(() => {
-            broadcastUpdateLockStatus();
-          });
+          try {
+            await chrome.storage.session.set({ extensionUpdateLock: null });
+          } catch (err) {
+            console.warn("Failed to clear expired extension update lock:", err);
+          }
+          broadcastUpdateLockStatus();
         }
       })
       .finally(() => {
@@ -440,46 +456,79 @@ async function restoreUpdateLock() {
   await restoringUpdateLock;
 }
 
+function queueUpdateLockMutation(operation) {
+  const result = updateLockMutationQueue.then(operation, operation);
+  updateLockMutationQueue = result.catch(() => {});
+  return result;
+}
+
 async function acquireExtensionUpdateLock(lockId) {
   try {
     await Promise.all([restoreRunnerStatus(), restoreUpdateLock()]);
-    if (updateLockState?.expiresAt <= Date.now()) updateLockState = null;
-    if (updateLockState && updateLockState.id !== lockId) {
-      return { acquired: false, message: "An extension update is already in progress." };
-    }
-    if (runnerStatus.running || pendingRunnerStart || startingRunnerRequestToken !== null) {
-      return { acquired: false, message: "Wait for the current download to finish before updating." };
-    }
-    updateLockState = { id: lockId, expiresAt: Date.now() + 10 * 60 * 1000 };
-    await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
-    broadcastUpdateLockStatus();
-    return { acquired: true };
+    return await queueUpdateLockMutation(async () => {
+      if (updateLockState?.expiresAt <= Date.now()) {
+        updateLockState = null;
+        updateLockStateRevision += 1;
+      }
+      if (updateLockState && updateLockState.id !== lockId) {
+        return { acquired: false, message: "An extension update is already in progress." };
+      }
+      if (runnerStatus.running || pendingRunnerStart || startingRunnerRequestToken !== null) {
+        return { acquired: false, message: "Wait for the current download to finish before updating." };
+      }
+      const requestedLock = { id: lockId, expiresAt: Date.now() + 10 * 60 * 1000 };
+      updateLockState = requestedLock;
+      updateLockStateRevision += 1;
+      try {
+        await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
+      } catch (err) {
+        if (updateLockState === requestedLock) {
+          updateLockState = null;
+          updateLockStateRevision += 1;
+        }
+        return { acquired: false, message: err?.message || "Could not reserve the extension for updating." };
+      }
+      broadcastUpdateLockStatus();
+      return { acquired: true };
+    });
   } catch (err) {
-    updateLockState = null;
     return { acquired: false, message: err?.message || "Could not reserve the extension for updating." };
   }
 }
 
 async function renewExtensionUpdateLock(lockId) {
   await restoreUpdateLock();
-  if (!updateLockState || updateLockState.id !== lockId) return false;
-  updateLockState = { ...updateLockState, expiresAt: Date.now() + 10 * 60 * 1000 };
-  await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
-  broadcastUpdateLockStatus();
-  return true;
+  return queueUpdateLockMutation(async () => {
+    if (!updateLockState || updateLockState.id !== lockId) return false;
+    updateLockState = { ...updateLockState, expiresAt: Date.now() + 10 * 60 * 1000 };
+    updateLockStateRevision += 1;
+    await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
+    broadcastUpdateLockStatus();
+    return true;
+  });
 }
 
 async function releaseExtensionUpdateLock(lockId) {
   await restoreUpdateLock();
-  if (!updateLockState || updateLockState.id !== lockId) return;
-  updateLockState = null;
-  await chrome.storage.session.set({ extensionUpdateLock: null });
-  broadcastUpdateLockStatus();
+  return queueUpdateLockMutation(async () => {
+    if (!updateLockState || updateLockState.id !== lockId) return;
+    updateLockState = null;
+    updateLockStateRevision += 1;
+    await chrome.storage.session.set({ extensionUpdateLock: null });
+    broadcastUpdateLockStatus();
+  });
 }
 
 function clearExtensionUpdateLock() {
+  updateLockStateRevision += 1;
   updateLockState = null;
-  chrome.storage.session.set({ extensionUpdateLock: null });
+  updateLockStateRestored = true;
+  queueUpdateLockMutation(async () => {
+    updateLockState = null;
+    updateLockStateRevision += 1;
+    await chrome.storage.session.set({ extensionUpdateLock: null });
+    broadcastUpdateLockStatus();
+  }).catch((err) => console.warn("Failed to clear extension update lock:", err));
 }
 
 function broadcastUpdateLockStatus() {
