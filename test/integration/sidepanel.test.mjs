@@ -923,6 +923,22 @@ test("TOC loading reports fetch errors and cancellation and always restores cont
   assert.equal(aborted.byId("loadFullTocBtn").disabled, false);
 });
 
+test("TOC cleanup failure still releases the shared operation lock and restores controls", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    fetcher: {
+      async fetchSeriesTocOldestFirst() { return []; },
+      async clearNavigationHeaders() { throw new Error("header cleanup unavailable"); },
+    },
+  }));
+
+  await runTocLoadWithGrantedOperationLock(panel);
+
+  assert.match(panel.byId("statusBanner").textContent, /Could not clear temporary navigation headers/);
+  assert.equal(panel.byId("loadFullTocBtn").disabled, false);
+  assert.ok(panel.port.messages.some((message) => message.type === "UPDATE_LOCK_END"));
+});
+
 test("remote story context cannot replace the selected story during a local TOC load", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   const { internals } = await loadSidePanel(seriesPageOptions(seriesUrl));

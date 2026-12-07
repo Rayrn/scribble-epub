@@ -146,14 +146,22 @@ chrome.runtime.onConnect.addListener((port) => {
       let startRequestToken = null;
       try {
         if (message?.type === "START_RUN") {
-          await restoreUpdateLock();
           if (startingRunnerRequestToken !== null || runnerStatus.running || pendingRunnerStart) {
             throw new Error("A background download is already running.");
           }
-          if (updateLockState) throw new Error("An extension update is in progress.");
           const startToken = ++runnerStartToken;
           startRequestToken = startToken;
           startingRunnerRequestToken = startToken;
+          await restoreUpdateLock();
+          if (startingRunnerRequestToken !== startToken) return;
+          if (runnerStatus.running || pendingRunnerStart) {
+            startingRunnerRequestToken = null;
+            throw new Error("A background download is already running.");
+          }
+          if (updateLockState) {
+            startingRunnerRequestToken = null;
+            throw new Error("An extension update is in progress.");
+          }
           await restoreRunnerStatus();
           await restoreUpdateLock();
           if (startingRunnerRequestToken !== startToken) return;

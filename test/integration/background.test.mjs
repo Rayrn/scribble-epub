@@ -173,6 +173,25 @@ test("Stop cancels a pending runner start before it is dispatched", async () => 
   assert.equal(harness.values.backgroundRunnerStatus.detail, "Background start cancelled.");
 });
 
+test("Stop cancels a start while the stored update lock is being restored", async () => {
+  const restoreGate = deferred();
+  const harness = createBackgroundHarness({
+    storageGet: async (key, values) => {
+      if (key === "extensionUpdateLock") await restoreGate.promise;
+      return { [key]: values[key] };
+    },
+  });
+  const panel = harness.connectPanel();
+  panel.send({ type: "START_RUN", config: startConfig });
+  await new Promise((resolve) => setImmediate(resolve));
+  panel.send({ type: "STOP_RUN" });
+  restoreGate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(harness.runner.messages.some((message) => message.type === "START_RUN"), false);
+  assert.equal(harness.values.backgroundRunnerStatus?.running, undefined);
+});
+
 test("a failed cancelled start cannot roll back a newer pending start", async () => {
   const firstCreateGate = deferred();
   let createCalls = 0;

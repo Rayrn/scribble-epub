@@ -1174,7 +1174,11 @@ async function handleLoadFullToc() {
     }
   } finally {
     $("etaText").hidden = true;
-    await fetcher.clearNavigationHeaders();
+    try {
+      await fetcher.clearNavigationHeaders();
+    } catch (err) {
+      showBanner(`Could not clear temporary navigation headers: ${err.message}`, "error");
+    }
     $("waitCountdownText").hidden = true;
     state.abortController = null;
     if (runnerStatus?.running) applyRemoteRunStatus(runnerStatus);
