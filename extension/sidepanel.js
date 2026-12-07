@@ -719,7 +719,7 @@ function restoreRunnerContext(context) {
   for (const key of [
     "mode", "seriesId", "seriesUrl", "title", "author", "coverUrl", "description", "genres",
     "totalChapters", "firstChapterUrl", "continueChapterUrl", "continueChapterLabel",
-    "startBySeriesIndex", "startUrl", "startLabel", "grabAllRemaining",
+    "tocEntries", "startBySeriesIndex", "startUrl", "startLabel", "grabAllRemaining",
   ]) {
     if (Object.hasOwn(runState, key)) state[key] = runState[key];
   }
@@ -733,8 +733,19 @@ function restoreRunnerContext(context) {
     chip.classList.toggle("active", selected);
   });
   if (context.chunkSize) $("chunkSizeInput").value = context.chunkSize;
+  if (Number.isFinite(context.delaySeconds)) $("delaySecondsInput").value = context.delaySeconds;
+  if (context.options) {
+    if (typeof context.options.removeAuthorNotes === "boolean") $("optRemoveAuthorNotes").checked = context.options.removeAuthorNotes;
+    if (typeof context.options.cleanDividers === "boolean") $("optCleanDividers").checked = context.options.cleanDividers;
+    if (typeof context.options.flattenTables === "boolean") $("optFlattenTables").checked = context.options.flattenTables;
+    if (typeof context.options.includeCover === "boolean") $("optIncludeCover").checked = context.options.includeCover;
+  }
   $("startChapterLabel").textContent = state.startLabel || state.startUrl || "—";
   renderStoryState();
+  if (Array.isArray(state.tocEntries) && state.tocEntries.length > 0) {
+    $("tocPickerWrap").hidden = false;
+    renderTocDropdown($("tocFilterInput").value);
+  }
   const applyOverrides = () => {
     if (context.titleOverride) $("titleInput").value = context.titleOverride;
     if (context.authorOverride) $("authorInput").value = context.authorOverride;
@@ -943,11 +954,10 @@ async function detectActiveTab({ silentIfNonScribble = false } = {}) {
 
     const inspectedInfo = classifyScribbleUrl(inj.result.href);
     if (inspectedInfo.kind === "other") return;
-    if (
-      runnerStatus?.running &&
-      runnerStatus.context?.state?.seriesId &&
-      runnerStatus.context.state.seriesId !== inspectedInfo.seriesId
-    ) return;
+    if (runnerStatus?.running) {
+      const runningSeriesId = runnerStatus.context?.state?.seriesId;
+      if (!runningSeriesId || runningSeriesId !== inspectedInfo.seriesId) return;
+    }
 
     const doc = parseSafeHtml(inj.result.html);
     await applyParsedDocument(doc, inj.result.href, inj.result.html, tab.id);
@@ -1024,7 +1034,7 @@ function clearGeneratedVolumes() {
   }
   state.generatedBlobs.length = 0;
   renderVolumesList();
-  postContextMessage({ type: "CLEAR_VOLUMES" });
+  postContextMessage({ type: "CLEAR_VOLUMES" }, { queueWhenDisconnected: true });
 }
 
 async function maybeFetchCoverBytes(signal) {

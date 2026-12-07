@@ -91,6 +91,7 @@ test("offscreen entry point runs a job, brokers browser downloads, and clears ge
 
   port.send({ type: "CLEAR_VOLUMES" });
   assert.deepEqual(revoked, ["blob:generated-epub"]);
+  assert.equal(port.messages.some((message) => message.type === "VOLUMES_CLEARED"), true);
   releaseRun();
   await new Promise((resolve) => setImmediate(resolve));
   const statuses = port.messages.filter((message) => message.type === "RUNNER_STATUS");
@@ -146,6 +147,25 @@ test("offscreen download requests time out and pagehide rejects pending requests
   await assert.rejects(pending, /runner closed/);
   ports[0].onDisconnect.emit();
   assert.equal(timers.length, 2);
+});
+
+test("late results for old timed-out downloads are still cancelled after many timeouts", async () => {
+  const { ports, timers, internals } = await loadOffscreen();
+  const failedRequests = [];
+  let oldestRequestId;
+  for (let index = 0; index < 101; index += 1) {
+    const request = internals.download(`blob:timeout-${index}`, `timeout-${index}.epub`);
+    const message = ports[0].messages.filter((item) => item.type === "DOWNLOAD").at(-1);
+    failedRequests.push(assert.rejects(request, /timed out/));
+    timers[index].callback();
+    if (index === 0) oldestRequestId = message.requestId;
+  }
+  await Promise.all(failedRequests);
+
+  ports[0].send({ type: "DOWNLOAD_RESULT", requestId: oldestRequestId, downloadId: 731 });
+  assert.deepEqual(JSON.parse(JSON.stringify(ports[0].messages.at(-1))), {
+    type: "CANCEL_DOWNLOAD", downloadId: 731,
+  });
 });
 
 test("offscreen handles a failed browser download response and ends the run", async () => {

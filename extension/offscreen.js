@@ -93,7 +93,6 @@ async function download(url, filename, saveAs = false) {
     const timeout = setTimeout(() => {
       pendingDownloads.delete(id);
       timedOutDownloadIds.add(id);
-      if (timedOutDownloadIds.size > 100) timedOutDownloadIds.delete(timedOutDownloadIds.values().next().value);
       reject(new Error("The browser download request timed out."));
     }, 120000);
     pendingDownloads.set(id, { resolve, reject, timeout });
@@ -141,6 +140,7 @@ function clearVolumes() {
   for (const volume of activeStatus.volumes || []) URL.revokeObjectURL(volume.url);
   activeStatus.volumes = [];
   publishStatus();
+  send({ type: "VOLUMES_CLEARED" }, true);
 }
 
 window.addEventListener("pagehide", () => {

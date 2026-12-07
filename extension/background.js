@@ -17,6 +17,12 @@ let pendingRunnerStop = false;
 let runnerStopStateRestored = false;
 let restoringRunnerStopState = null;
 let runnerStopStateRevision = 0;
+let pendingRunnerVolumeClear = false;
+let runnerVolumeClearRestored = false;
+let restoringRunnerVolumeClear = null;
+let runnerVolumeClearRevision = 0;
+let runnerVolumeClearBarrier = null;
+let resolveRunnerVolumeClearBarrier = null;
 let updateLockState = null;
 let restoringUpdateLock = null;
 let updateLockStateRestored = false;
@@ -103,6 +109,9 @@ chrome.runtime.onConnect.addListener((port) => {
       if (message?.type === "RUNNER_STATUS") {
         hasFreshRunnerStatus = true;
         const reportedStatus = message.status || {};
+        const preserveClearedVolumes = pendingRunnerVolumeClear
+          && Array.isArray(reportedStatus.volumes)
+          && reportedStatus.volumes.length > 0;
         if (pendingRunnerStart && !reportedStatus.running) {
           runnerStatus = {
             ...runnerStatus,
@@ -123,6 +132,7 @@ chrome.runtime.onConnect.addListener((port) => {
             setPendingRunnerStop(false).catch((err) => console.warn("Failed to clear pending stop request:", err));
           }
         }
+        if (preserveClearedVolumes) runnerStatus.volumes = [];
         persistRunnerStatus(!runnerStatus.running);
         updateActionBadge(runnerStatus);
         for (const panelPort of sidePanelPorts) {
@@ -137,14 +147,17 @@ chrome.runtime.onConnect.addListener((port) => {
         chrome.downloads.cancel(message.downloadId).catch(() => {
           // The download may already have completed or been cancelled.
         });
+      } else if (message?.type === "VOLUMES_CLEARED") {
+        setPendingRunnerVolumeClear(false).catch((err) => console.warn("Failed to acknowledge cleared runner volumes:", err));
       }
     });
     port.onDisconnect.addListener(() => {
       if (runnerPort === port) runnerPort = null;
     });
-    Promise.all([restoreRunnerStatus(), restorePendingRunnerStop()]).then(() => {
+    Promise.all([restoreRunnerStatus(), restorePendingRunnerStop(), restorePendingRunnerVolumeClear()]).then(() => {
       if (runnerPort !== port) return;
       if (pendingRunnerStop) port.postMessage({ type: "STOP_RUN" });
+      if (pendingRunnerVolumeClear) port.postMessage({ type: "CLEAR_VOLUMES" });
       port.postMessage({ type: "GET_RUNNER_STATUS" });
     });
     return;
@@ -174,7 +187,11 @@ chrome.runtime.onConnect.addListener((port) => {
           const startToken = ++runnerStartToken;
           startRequestToken = startToken;
           startingRunnerRequestToken = startToken;
-          await Promise.all([restoreUpdateLock(), restorePendingRunnerStop()]);
+          await Promise.all([
+            restoreUpdateLock(),
+            restorePendingRunnerStop(),
+            restorePendingRunnerVolumeClear(),
+          ]);
           await expireUpdateLockIfNeeded();
           if (startingRunnerRequestToken !== startToken) return;
           if (pendingRunnerStop) {
@@ -220,6 +237,7 @@ chrome.runtime.onConnect.addListener((port) => {
           broadcastRunnerStatus();
           await ensureOffscreenRunner();
           await waitForRunner();
+          await waitForPendingRunnerVolumeClear();
           if (pendingRunnerStartToken !== startToken || !pendingRunnerStart) return;
           pendingRunnerStartDispatched = true;
           runnerPort.postMessage({
@@ -252,7 +270,7 @@ chrome.runtime.onConnect.addListener((port) => {
         } else if (message?.type === "DOWNLOAD") {
           await downloadBlob(message, port);
         } else if (message?.type === "CLEAR_VOLUMES") {
-          runnerPort?.postMessage({ type: "CLEAR_VOLUMES" });
+          await requestRunnerVolumeClear();
         } else if (message?.type === "UPDATE_LOCK_START") {
           const result = await acquireExtensionUpdateLock(message.lockId);
           port.postMessage({
@@ -357,6 +375,7 @@ function getRunnerContext(config = {}) {
     startUrl,
     startLabel,
     grabAllRemaining,
+    tocEntries,
   } = state;
   return {
     state: {
@@ -376,10 +395,13 @@ function getRunnerContext(config = {}) {
       startUrl,
       startLabel,
       grabAllRemaining,
+      tocEntries,
     },
     startNumber: config.startNumber,
     totalToGrab: config.totalToGrab,
     chunkSize: config.chunkSize,
+    delaySeconds: config.delaySeconds,
+    options: config.options,
     titleOverride: config.titleOverride,
     authorOverride: config.authorOverride,
   };
@@ -414,6 +436,70 @@ async function restorePendingRunnerStop() {
       });
   }
   if (restoringRunnerStopState) await restoringRunnerStopState;
+}
+
+async function restorePendingRunnerVolumeClear() {
+  if (!runnerVolumeClearRestored && !restoringRunnerVolumeClear) {
+    const revision = runnerVolumeClearRevision;
+    restoringRunnerVolumeClear = chrome.storage.session.get("backgroundRunnerVolumeClearPending")
+      .then((stored) => {
+        if (revision !== runnerVolumeClearRevision) return;
+        pendingRunnerVolumeClear = stored.backgroundRunnerVolumeClearPending === true;
+        runnerVolumeClearRestored = true;
+        if (pendingRunnerVolumeClear) createRunnerVolumeClearBarrier();
+      })
+      .finally(() => {
+        restoringRunnerVolumeClear = null;
+      });
+  }
+  if (restoringRunnerVolumeClear) await restoringRunnerVolumeClear;
+}
+
+async function setPendingRunnerVolumeClear(pending) {
+  runnerVolumeClearRevision += 1;
+  pendingRunnerVolumeClear = pending;
+  runnerVolumeClearRestored = true;
+  if (pending) createRunnerVolumeClearBarrier();
+  try {
+    await chrome.storage.session.set({ backgroundRunnerVolumeClearPending: pending });
+  } finally {
+    if (!pending) {
+      resolveRunnerVolumeClearBarrier?.();
+      runnerVolumeClearBarrier = null;
+      resolveRunnerVolumeClearBarrier = null;
+    }
+  }
+}
+
+function createRunnerVolumeClearBarrier() {
+  if (runnerVolumeClearBarrier) return;
+  runnerVolumeClearBarrier = new Promise((resolve) => {
+    resolveRunnerVolumeClearBarrier = resolve;
+  });
+}
+
+async function waitForPendingRunnerVolumeClear() {
+  if (!runnerVolumeClearRestored) await restorePendingRunnerVolumeClear();
+  if (pendingRunnerVolumeClear) {
+    createRunnerVolumeClearBarrier();
+    await runnerVolumeClearBarrier;
+  }
+}
+
+async function requestRunnerVolumeClear() {
+  await restoreRunnerStatus();
+  await restorePendingRunnerVolumeClear();
+  runnerStatus = { ...runnerStatus, volumes: [] };
+  await Promise.all([
+    chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus }),
+    setPendingRunnerVolumeClear(true),
+  ]);
+  broadcastRunnerStatus();
+  try {
+    runnerPort?.postMessage({ type: "CLEAR_VOLUMES" });
+  } catch (err) {
+    console.warn("Failed to clear volumes in the background runner:", err);
+  }
 }
 
 async function setPendingRunnerStop(pending) {

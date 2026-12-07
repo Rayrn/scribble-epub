@@ -45,6 +45,11 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
     originalRunnerPost(message);
     if (message?.type === "GET_RUNNER_STATUS") {
       queueMicrotask(() => runner.send({ type: "RUNNER_STATUS", status: { running: false, volumes: [] } }));
+    } else if (message?.type === "CLEAR_VOLUMES") {
+      queueMicrotask(() => {
+        runner.send({ type: "RUNNER_STATUS", status: { running: false, volumes: [] } });
+        runner.send({ type: "VOLUMES_CLEARED" });
+      });
     }
   };
   let offscreenExists = false;
@@ -437,6 +442,71 @@ test("panel cleanup waits for restored runner state before closing the offscreen
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(harness.closeCalls, []);
   assert.equal(harness.values.backgroundRunnerStatus.running, true);
+});
+
+test("clearing generated volumes survives runner disconnect and is replayed on reconnect", async () => {
+  const harness = createBackgroundHarness();
+  harness.values.backgroundRunnerStatus = {
+    running: false,
+    volumes: [{ filename: "Old.epub", url: "blob:old" }],
+  };
+  const panel = harness.connectPanel();
+  await until(() => panel.messages.some((message) => message.type === "RUNNER_STATUS"));
+  harness.runner.disconnect();
+
+  panel.send({ type: "CLEAR_VOLUMES" });
+  await until(() => harness.values.backgroundRunnerVolumeClearPending === true);
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.values.backgroundRunnerStatus.volumes)), []);
+
+  const reconnectedRunner = createPort("background-runner");
+  harness.connectRunner(reconnectedRunner);
+  await until(() => reconnectedRunner.messages.some((message) => message.type === "GET_RUNNER_STATUS"));
+  assert.deepEqual(reconnectedRunner.messages.map((message) => message.type), ["CLEAR_VOLUMES", "GET_RUNNER_STATUS"]);
+
+  reconnectedRunner.send({ type: "VOLUMES_CLEARED" });
+  await until(() => harness.values.backgroundRunnerVolumeClearPending === false);
+});
+
+test("a new run waits for a pending volume clear to finish before dispatch", async () => {
+  const harness = createBackgroundHarness();
+  harness.values.backgroundRunnerStatus = { running: false, volumes: [{ filename: "Old.epub", url: "blob:old" }] };
+  harness.values.backgroundRunnerVolumeClearPending = true;
+  harness.setDocumentOpen(true);
+  const panel = harness.connectPanel();
+  const reconnectedRunner = createPort("background-runner");
+  harness.connectRunner(reconnectedRunner);
+  await until(() => reconnectedRunner.messages.some((message) => message.type === "GET_RUNNER_STATUS"));
+
+  panel.send({ type: "START_RUN", config: startConfig });
+  await until(() => reconnectedRunner.messages.some((message) => message.type === "CLEAR_VOLUMES"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reconnectedRunner.messages.some((message) => message.type === "START_RUN"), false);
+
+  reconnectedRunner.send({ type: "VOLUMES_CLEARED" });
+  await until(() => reconnectedRunner.messages.some((message) => message.type === "START_RUN"));
+});
+
+test("persisted runner context retains all settings needed to restore the panel", async () => {
+  const harness = createBackgroundHarness();
+  const panel = harness.connectPanel();
+  await new Promise((resolve) => setImmediate(resolve));
+  const config = {
+    ...startConfig,
+    delaySeconds: 3.5,
+    options: { removeAuthorNotes: false, cleanDividers: false, flattenTables: true, includeCover: false },
+    state: {
+      ...startConfig.state,
+      tocEntries: [{ url: "https://www.scribblehub.com/read/example/chapter/1/", title: "Chapter 1" }],
+    },
+  };
+  panel.send({ type: "START_RUN", config });
+  await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+
+  const context = harness.values.backgroundRunnerStatus.context;
+  assert.deepEqual(context.state.tocEntries, config.state.tocEntries);
+  assert.equal(context.delaySeconds, 3.5);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.options)), config.options);
+  assert.equal(context.chunkSize, 10);
 });
 
 test("panel reconnect during offscreen teardown receives cleared volume URLs", async () => {

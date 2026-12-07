@@ -803,6 +803,7 @@ test("side panel resolves and rejects browser download requests and clears local
   internals.state.generatedBlobs.push({ filename: "one.epub", blobUrl: "blob:one" });
   internals.clearGeneratedVolumes();
   assert.deepEqual(JSON.parse(JSON.stringify(port.messages.at(-1))), { type: "CLEAR_VOLUMES" });
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.contextConnection.postedOptions.at(-1).options)), { queueWhenDisconnected: true });
   assert.equal(internals.state.generatedBlobs.length, 0);
   assert.equal(byId("volumesListWrap").hidden, true);
 });
@@ -1111,6 +1112,34 @@ test("tab inspection compares the injected page URL with the active run story", 
   await internals.detectActiveTab();
 
   assert.equal(internals.state.seriesId, "1");
+  internals.applyRemoteRunStatus({ running: true });
+  internals.state.running = false;
+  await internals.detectActiveTab();
+  assert.equal(internals.state.seriesId, "1");
+});
+
+test("restoring a background run restores its TOC and user-selected settings", async () => {
+  const { byId, internals } = await loadSidePanel();
+  await new Promise((resolve) => setImmediate(resolve));
+  internals.state.seriesId = "123";
+  const tocEntries = [{ title: "Interlude", url: "https://www.scribblehub.com/read/example/chapter/2/" }];
+
+  internals.restoreRunnerContext({
+    state: { seriesId: "123", mode: "series", title: "Example", tocEntries },
+    startNumber: 2,
+    totalToGrab: 50,
+    chunkSize: 25,
+    delaySeconds: 3.5,
+    options: { removeAuthorNotes: false, cleanDividers: false, flattenTables: true, includeCover: false },
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(internals.state.tocEntries)), tocEntries);
+  assert.equal(byId("tocPickerWrap").hidden, false);
+  assert.equal(byId("delaySecondsInput").value, 3.5);
+  assert.equal(byId("optRemoveAuthorNotes").checked, false);
+  assert.equal(byId("optCleanDividers").checked, false);
+  assert.equal(byId("optFlattenTables").checked, true);
+  assert.equal(byId("optIncludeCover").checked, false);
 });
 
 test("starting without a chosen chapter explains how to select a start point", async () => {
