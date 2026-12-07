@@ -386,14 +386,16 @@ test("a later stale update-lock restoration cannot overwrite an acquired lock", 
 
 test("update locks renew during long operations and release waits for lock restoration", async () => {
   let finishRead;
+  let now = Date.now();
   const readGate = new Promise((resolve) => { finishRead = resolve; });
   const harness = createBackgroundHarness({
+    now: () => now,
     storageGet: async (key, values) => {
       await readGate;
       return { [key]: values[key] };
     },
   });
-  harness.values.extensionUpdateLock = { id: "lease", expiresAt: Date.now() + 120_000 };
+  harness.values.extensionUpdateLock = { id: "lease", expiresAt: now + 120_000 };
   const panel = harness.connectPanel();
   panel.send({ type: "UPDATE_LOCK_END", lockId: "lease" });
   finishRead();
@@ -404,6 +406,7 @@ test("update locks renew during long operations and release waits for lock resto
   assert.equal(harness.values.extensionUpdateLock.id, "lease");
   const initialExpiry = harness.values.extensionUpdateLock.expiresAt;
 
+  now += 1;
   panel.send({ type: "UPDATE_LOCK_RENEW", lockId: "lease" });
   await until(() => panel.messages.filter((message) => message.type === "UPDATE_LOCK_STATUS" && message.inProgress).at(-1)?.expiresAt > initialExpiry);
   assert.ok(harness.values.extensionUpdateLock.expiresAt > initialExpiry);
