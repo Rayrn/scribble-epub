@@ -34,6 +34,8 @@ test("classifyScribbleUrl parses series and chapter URLs accurately", () => {
   assert.equal(classifyScribbleUrl("not a URL").kind, "other");
   assert.equal(classifyScribbleUrl("https://scribblehub.com/account/").kind, "other");
   assert.equal(extractChapterNumberFromTitle("Chapter 3.5: The Return"), 3.5);
+  assert.equal(extractChapterNumberFromTitle("Chapter Sixty-Nine — Carve-Out"), 69);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Hundred and Five: New Book"), 105);
   assert.equal(extractChapterNumberFromTitle("Interlude: No number"), null);
 });
 

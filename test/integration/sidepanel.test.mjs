@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { discoverVolumeBoundarySuggestions, getVolumeBoundaryWindow } from "../../extension/lib/epub.js";
 
 function event() {
   const listeners = [];
@@ -27,6 +28,7 @@ function makeElement() {
     textContent: "",
     innerHTML: "",
     style: {},
+    dataset: {},
     listeners,
     children,
     classList: {
@@ -46,6 +48,9 @@ function makeElement() {
     click() { this.clicked = true; },
     getAttribute(name) { return attributes.get(name) ?? null; },
     setAttribute(name, value) { attributes.set(name, String(value)); },
+    closest(selector) {
+      return selector === "input[data-chapter-url]" && this.dataset.chapterUrl ? this : null;
+    },
     querySelector(selector) {
       if (!queriedElements.has(selector)) queriedElements.set(selector, makeElement());
       return queriedElements.get(selector);
@@ -239,6 +244,8 @@ async function loadSidePanel(options = {}) {
     console,
     confirm: options.confirm || (() => true),
     ChapterCache,
+    discoverVolumeBoundarySuggestions,
+    getVolumeBoundaryWindow,
     parseSafeHtml: options.parseSafeHtml || (() => null),
     buildEpubBytes: options.buildEpubBytes || (async () => new Uint8Array()),
     chunkChaptersIntoVolumes: options.chunkChaptersIntoVolumes || (() => []),
@@ -820,7 +827,7 @@ test("side panel handles preference storage failures and keeps safe defaults", a
   await internals.savePrefs();
   internals.updateVolumePreviewHint();
   assert.equal(internals.state.running, false);
-  assert.match(byId("volumePreviewHint").textContent, /100 per book/);
+  assert.match(byId("volumePreviewHint").textContent, /around 100 chapters each, up to 110/);
 });
 
 test("side panel resolves and rejects browser download requests and clears local volumes", async () => {
@@ -977,7 +984,7 @@ test("repacking reports an empty cache and downloads EPUBs from cached chapters"
   assert.equal(download.filename, "Story.epub");
   port.send({ type: "DOWNLOAD_RESULT", requestId: download.requestId, downloadId: 81 });
   await repacking;
-  assert.match(byId("statusBanner").textContent, /Re-packed 1 cached chapter/);
+  assert.match(byId("statusBanner").textContent, /Re-packed 1 chapter\(s\) into 1 EPUB volume/);
 });
 
 test("TOC loading reports fetch errors and cancellation and always restores controls", async () => {
@@ -1048,6 +1055,51 @@ test("first, continue, cached, and TOC start controls select their corresponding
   byId("tocStartSelect").listeners.get("change")[0]({ target: { value: "0" } });
   assert.equal(state.startUrl, "/chapter/4");
   assert.equal(byId("startNumberInput").value, 4);
+});
+
+test("auto-discovered split points are editable run settings", async () => {
+  const { byId, internals } = await loadSidePanel();
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.startUrl = "/chapter/1";
+  state.tocEntries = Array.from({ length: 225 }, (_, index) => ({
+    index: index + 1,
+    title: `Chapter ${index + 1}: Story`,
+    url: `/chapter/${index + 1}`,
+  }));
+  state.tocEntries[96].title = "Interlude – Royalty";
+  state.tocEntries[199].title = "Chapter One – New Book";
+  byId("totalToGrabInput").value = "225";
+  byId("chunkSizeInput").value = "100";
+  byId("discoverVolumeBoundariesBtn").listeners.get("click")[0]();
+
+  assert.equal(byId("volumeBreaksInput").value, "96, 199");
+  assert.match(byId("volumeBoundaryPreview").textContent, /Interlude.*Interlude – Royalty/);
+  assert.match(byId("volumeBoundaryPreview").textContent, /New book.*Chapter One – New Book/);
+
+  byId("volumeBreaksInput").value = "90, 190";
+  const config = internals.buildBackgroundRunConfig();
+  assert.deepEqual(Array.from(config.manualBreaks), [90, 190]);
+});
+
+test("announcement discovery selects per-series chapters to skip and clears the selection", async () => {
+  const { byId, internals, savedPrefs } = await loadSidePanel();
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.tocEntries = [
+    { index: 1, title: "Chapter 1: Story", url: "/chapter/1" },
+    { index: 2, title: "Announcement! Bite the Stars", url: "/chapter/2" },
+  ];
+  await byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
+
+  assert.equal(byId("skipChapterSelectionSummary").textContent, "1 skipped");
+  assert.equal(byId("skipChapterList").children[1].children[0].checked, true);
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/2"]);
+  assert.deepEqual(Array.from(savedPrefs.skippedChapterUrlsBySeries["series-a"]), ["/chapter/2"]);
+
+  await byId("clearSkippedChaptersBtn").listeners.get("click")[0]();
+  assert.equal(byId("skipChapterSelectionSummary").textContent, "0 skipped");
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), []);
 });
 
 test("extension update handles a denied lock and an explicit force install", async () => {
@@ -1170,6 +1222,8 @@ test("restoring a background run restores its TOC and user-selected settings", a
     startNumber: 2,
     totalToGrab: 50,
     chunkSize: 25,
+    manualBreaks: [20, 41],
+    skipUrls: ["https://www.scribblehub.com/read/example/chapter/3/"],
     delaySeconds: 3.5,
     options: { removeAuthorNotes: false, cleanDividers: false, flattenTables: true, includeCover: false },
   });
@@ -1181,6 +1235,8 @@ test("restoring a background run restores its TOC and user-selected settings", a
   assert.equal(byId("optCleanDividers").checked, false);
   assert.equal(byId("optFlattenTables").checked, true);
   assert.equal(byId("optIncludeCover").checked, false);
+  assert.equal(byId("volumeBreaksInput").value, "20, 41");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["https://www.scribblehub.com/read/example/chapter/3/"]);
 });
 
 test("starting without a chosen chapter explains how to select a start point", async () => {

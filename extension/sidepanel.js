@@ -787,6 +787,9 @@ function restoreRunnerContext(context) {
     resetRunnerSeriesState(state);
     selectedCacheChapterIds.clear();
     $("cacheChapterFilterInput").value = "";
+    $("volumeBreaksInput").value = "";
+    $("volumeBoundaryPreview").textContent = "";
+    state.skippedChapterUrls = new Set();
     $("tocPickerWrap").hidden = true;
   }
   for (const key of [
@@ -806,6 +809,14 @@ function restoreRunnerContext(context) {
     chip.classList.toggle("active", selected);
   });
   if (context.chunkSize) $("chunkSizeInput").value = context.chunkSize;
+  if (Array.isArray(context.manualBreaks)) {
+    $("volumeBreaksInput").value = context.manualBreaks.join(", ");
+    $("volumeBoundaryPreview").textContent = context.manualBreaks.length
+      ? "Restored split positions for the active run."
+      : "Automatic title-aware splitting is active for this run.";
+  }
+  if (Array.isArray(context.skipUrls)) state.skippedChapterUrls = new Set(context.skipUrls);
+  renderSkippedChapterList();
   if (Number.isFinite(context.delaySeconds)) $("delaySecondsInput").value = context.delaySeconds;
   if (context.options) {
     if (typeof context.options.removeAuthorNotes === "boolean") $("optRemoveAuthorNotes").checked = context.options.removeAuthorNotes;

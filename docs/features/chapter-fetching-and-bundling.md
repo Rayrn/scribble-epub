@@ -9,8 +9,10 @@ Fetches Scribble Hub chapters strictly **oldest to newest** from any starting po
 - Scribble Hub lists chapters newest-first (`15` per page), which makes scraping long series slow and error-prone.
 - Raw web-novel HTML includes author promos, ASCII dividers (`***`, `===`), and LitRPG `<table>` stat boxes that sound awkward in **ElevenReader**.
 - Streaming out each volume as it finishes lets you import Volume 1 and start listening while later volumes finish downloading.
-- Title-aware dividers prefer nearby interludes and new-book chapter resets. The default target is 100 chapters; a title search can extend a volume by up to 10 chapters to reach a nearby marker.
+- Title-aware dividers prefer nearby interludes and new-book chapter resets, including chapter numbers written as words.
+  The default target is 100 chapters; the title search checks up to 10 chapters before or after that point.
 - Editable suggestions appear after loading the full chapter list. Choose **Auto-discover split points**, then edit the comma-separated chapter positions before starting the run. Leave the field empty to use automatic title-aware splitting during fetch and re-pack.
+- Skip unwanted chapters by selecting them from the loaded list or using **Find announcements**. Skipped chapters are still cached, but are left out of new and re-packed EPUBs.
 
 ## How it works
 
@@ -48,6 +50,7 @@ Each chapter is sanitised into strict XHTML (`OEBPS/chapters/ch-NNNN.xhtml`) wit
 - Click the toolbar icon to open `extension/sidepanel.html`.
 - Set **Start Ch. #**, **Chapters to grab** (`100`, `200`, `300`, `500`, or `All remaining`), and **Per EPUB** (default `100`).
 - Optionally load the full chapter list, auto-discover split points, and edit the suggested positions.
+- Optionally open **Skip chapters from EPUBs** to remove announcements or other selected chapters from generated volumes.
 - Click **Fetch & Download EPUBs**.
 
 The run continues if you close the Side Panel. The toolbar icon shows `RUN` while it is active; click the icon again to reopen the panel and see its current progress or stop it.

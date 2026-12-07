@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildEpubBytes, chunkChaptersIntoVolumes, sanitizeFilename } from "../../../extension/lib/epub.js";
+import {
+  buildEpubBytes,
+  chunkChaptersIntoVolumes,
+  discoverVolumeBoundarySuggestions,
+  getVolumeBoundaryWindow,
+  sanitizeFilename,
+} from "../../../extension/lib/epub.js";
 import { ZipArchive, unzipEntries } from "../../../extension/lib/zip.js";
 import { parseMiniHtml } from "../helpers/mini-dom.js";
 
@@ -120,6 +126,45 @@ test("volume names are sanitised and empty EPUB builds are rejected", async () =
   assert.equal(sanitizeFilename(""), "Book");
   assert.deepEqual(chunkChaptersIntoVolumes([]), []);
   await assert.rejects(buildEpubBytes({ title: "Empty", chapters: [] }), /zero chapters/);
+});
+
+test("volume suggestions prefer nearby interludes and chapter-number resets", () => {
+  const chapters = Array.from({ length: 225 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
+  chapters[97] = { title: "Interlude – Royalty" };
+  chapters[199] = { title: "Chapter One – New Book" };
+
+  assert.equal(getVolumeBoundaryWindow(100), 10);
+  assert.deepEqual(discoverVolumeBoundarySuggestions(chapters, { chunkSize: 100 }).map(({ afterIndex, type }) => ({ afterIndex, type })), [
+    { afterIndex: 97, type: "interlude" },
+    { afterIndex: 199, type: "book" },
+  ]);
+});
+
+test("manual volume breaks override automatic splits and retain every chapter", () => {
+  const chapters = Array.from({ length: 24 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
+  const volumes = chunkChaptersIntoVolumes(chapters, { chunkSize: 10, manualBreaks: [6, 15] });
+
+  assert.deepEqual(volumes.map(({ chapters: volume }) => volume.length), [6, 9, 9]);
+  assert.deepEqual(volumes.flatMap(({ chapters: volume }) => volume), chapters);
+});
+
+test("EPUB output omits selected chapters from its spine and navigation", async () => {
+  const bytes = await buildEpubBytes({
+    title: "Example",
+    chapters: [
+      { title: "Chapter 1", rawContentHtml: "<p>Keep this</p>" },
+      { title: "Announcement!", rawContentHtml: "<p>Skip this</p>", omitFromEpub: true },
+    ],
+    parseHtml: parseMiniHtml,
+  });
+  const entries = await unzipEntries(bytes);
+  const paths = entries.map(({ path }) => path);
+  const navigation = new TextDecoder().decode(entries.find(({ path }) => path === "OEBPS/nav.xhtml").bytes);
+
+  assert.ok(paths.includes("OEBPS/chapters/ch-0001.xhtml"));
+  assert.equal(paths.includes("OEBPS/chapters/ch-0002.xhtml"), false);
+  assert.match(navigation, /Chapter 1/);
+  assert.doesNotMatch(navigation, /Announcement!/);
 });
 
 test("single-chapter volume labels use a singular range", () => {

@@ -11,7 +11,8 @@ Importing serialised web novels into ElevenReader one chapter at a time is tedio
 This extension runs alongside your normal Chrome session to solve three things cleanly:
 
 - **Start anywhere, read chronologically:** Walk forward from whichever chapter tab you have open, or pick a starting chapter from an oldest-first table of contents.
-- **Ready for ElevenReader:** Emits `.epub` volumes of about 100 chapters, preferring nearby book starts and interludes as split points, with native chapter navigation, stripped author notes, silent scene breaks instead of `***` spam, and flattened LitRPG stat tables.
+- **Ready for ElevenReader:** Emits `.epub` volumes of about 100 chapters, preferring nearby book starts and interludes as split points.
+  Offers editable split positions and announcement skipping, plus native chapter navigation, stripped author notes, silent scene breaks instead of `***` spam, and flattened LitRPG stat tables.
 - **Resumable by default:** Caches every fetched chapter locally in `IndexedDB` so interrupted runs resume instantly and re-packing costs zero network requests.
 
 ## Quick Install (Chrome)
