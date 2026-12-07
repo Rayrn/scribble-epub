@@ -84,11 +84,13 @@ export function applyNewestCachedChapterIfCurrent(state, seriesId, selectedSerie
 }
 
 export function compareCachedChapterOrder(a, b) {
-  const aNumber = extractChapterNumberFromTitle(a.title);
-  const bNumber = extractChapterNumberFromTitle(b.title);
-  if (aNumber != null && bNumber != null && aNumber !== bNumber) return aNumber - bNumber;
+  // Scribble Hub chapter numbers can restart in each book and are absent on interludes.
+  // The series chapter ID is the stable sequence across those boundaries.
   const aId = Number(a.chapterId);
   const bId = Number(b.chapterId);
   if (Number.isFinite(aId) && Number.isFinite(bId) && aId !== bId) return aId - bId;
+  const aNumber = extractChapterNumberFromTitle(a.title);
+  const bNumber = extractChapterNumberFromTitle(b.title);
+  if (aNumber != null && bNumber != null && aNumber !== bNumber) return aNumber - bNumber;
   return (Number(a.fetchedAt) || 0) - (Number(b.fetchedAt) || 0);
 }

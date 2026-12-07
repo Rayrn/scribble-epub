@@ -190,6 +190,24 @@ test("offscreen handles a failed browser download response and ends the run", as
   assert.equal(port.messages.filter((message) => message.type === "RUNNER_STATUS").at(-1).status.running, false);
 });
 
+test("stopping during a browser download cancels it when the download ID arrives", async () => {
+  const { ports, internals } = await loadOffscreen({
+    runDownloadJob: async (_config, { onVolume }) => onVolume(new Uint8Array([1]), "cancelled.epub"),
+  });
+  const [port] = ports;
+  port.send({ type: "START_RUN", config: {}, context: {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  const request = port.messages.find((message) => message.type === "DOWNLOAD");
+
+  port.send({ type: "STOP_RUN" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(internals.pendingDownloads.size, 0);
+  assert.equal(port.messages.filter((message) => message.type === "RUNNER_STATUS").at(-1).status.running, false);
+
+  port.send({ type: "DOWNLOAD_RESULT", requestId: request.requestId, downloadId: 91 });
+  assert.deepEqual(JSON.parse(JSON.stringify(port.messages.at(-1))), { type: "CANCEL_DOWNLOAD", downloadId: 91 });
+});
+
 test("offscreen ignores duplicate starts, aborts active runs, and clears volume URLs", async () => {
   let releaseRun;
   let receivedSignal;

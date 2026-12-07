@@ -208,6 +208,26 @@ test("Stop during worker restoration is retained and forwarded after the runner 
   await until(() => harness.runner.messages.some((message) => message.type === "STOP_RUN"));
 });
 
+test("a fresh runner status received during storage restoration wins over the stale snapshot", async () => {
+  const statusGate = deferred();
+  const harness = createBackgroundHarness({
+    storageGet: async (key, values) => {
+      const storedValue = values[key];
+      if (key === "backgroundRunnerStatus") await statusGate.promise;
+      return { [key]: storedValue };
+    },
+  });
+  harness.values.backgroundRunnerStatus = { running: true, detail: "stale", volumes: [] };
+  const panel = harness.connectPanel();
+  harness.connectRunner();
+  harness.runner.send({ type: "RUNNER_STATUS", status: { running: false, detail: "current", volumes: [] } });
+  statusGate.resolve();
+  await until(() => panel.messages.some((message) => message.type === "RUNNER_STATUS"));
+
+  assert.equal(harness.values.backgroundRunnerStatus.running, false);
+  assert.equal(harness.values.backgroundRunnerStatus.detail, "current");
+});
+
 test("a stale stop marker is cleared when no offscreen runner remains", async () => {
   const harness = createBackgroundHarness();
   harness.values.backgroundRunnerStopPending = true;

@@ -125,17 +125,17 @@ test("newest cached chapter refresh is scoped to the still-selected story", () =
   assert.equal(state.newestCachedChapter.url, "/series-b/10");
 });
 
-test("newest cached ordering uses the shared parser's supported title formats", () => {
+test("newest cached ordering follows series chapter IDs across book numbering resets and interludes", () => {
   const state = { newestCachedChapter: null };
   const result = applyNewestCachedChapterIfCurrent(state, "series-a", "series-a", [
-    { title: "Chapter 12: Later", chapterId: "2", url: "/chapter/12" },
-    { title: "Ch. 10: Earlier", chapterId: "99", url: "/chapter/10" },
-    { title: "11: Middle", chapterId: "1", url: "/chapter/11" },
-    { title: "Chapter10: Alternate", chapterId: "3", url: "/chapter/10-alt" },
+    { title: "Chapter 69: Earlier Book", chapterId: "120", url: "/chapter/120" },
+    { title: "Interlude – Royalty", chapterId: "121", url: "/chapter/121" },
+    { title: "Chapter 1: New Book", chapterId: "122", url: "/chapter/122" },
+    { title: "Announcement!", chapterId: "123", url: "/chapter/123" },
   ]);
 
-  assert.equal(result.chapter.url, "/chapter/12");
-  assert.equal(state.newestCachedChapter.url, "/chapter/12");
+  assert.equal(result.chapter.url, "/chapter/123");
+  assert.equal(state.newestCachedChapter.url, "/chapter/123");
 });
 
 test("cache hydration refreshes chapters when a chapter-tab series has no metadata record", async () => {

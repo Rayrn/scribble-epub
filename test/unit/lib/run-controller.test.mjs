@@ -198,6 +198,40 @@ test("series TOC runs fetch missing metadata and covers while emitting each conf
   });
 });
 
+test("metadata verification challenges are surfaced instead of treated as optional metadata failures", async () => {
+  class VerificationRequired extends Error {}
+  const challenge = new VerificationRequired("Verify your browser before continuing.");
+  class CacheMock {
+    async getChapterByUrl() {
+      return { seriesId: "series-a", chapterId: "1", title: "Chapter 1", url: "/chapter/1", rawContentHtml: "cached" };
+    }
+    async getNextUrlMapForSeries() { return new Map(); }
+    async saveSeries() {}
+  }
+  class FetcherMock {
+    constructor() { this.delayMs = 0; }
+    async fetchDocument() { throw challenge; }
+    async clearNavigationHeaders() {}
+  }
+
+  await assert.rejects(runDownloadJob({
+    state: {
+      mode: "series", seriesId: "series-a", seriesUrl: "/series", startUrl: "/chapter/1",
+      title: "", author: "Unknown Author", tocEntries: [], grabAllRemaining: false,
+    },
+    options: { includeCover: false }, startNumber: 1, totalToGrab: 1, chunkSize: 1,
+  }, {
+    dependencies: {
+      ChapterCache: CacheMock,
+      ScribbleFetcher: FetcherMock,
+      ChallengeBlockedError: VerificationRequired,
+      chunkChaptersIntoVolumes: () => [{ filename: "volume.epub", chapters: [] }],
+      buildEpubBytes: async () => new Uint8Array(),
+      sanitizeFilename: (name) => name,
+    },
+  }), /Verify your browser/);
+});
+
 test("series index resolves through the fetcher when the supplied TOC is incomplete", async () => {
   const requested = [];
   const statuses = [];

@@ -94,14 +94,20 @@ export async function runDownloadJob(config, {
         author: state.author, coverUrl: state.coverUrl, description: state.description,
         genres: state.genres, totalChapters: state.totalChapters,
       });
-    } catch { /* Metadata is optional; continue with the supplied story details. */ }
+    } catch (error) {
+      // A challenge or Stop must not be mistaken for an optional metadata failure.
+      if (error instanceof ChallengeError || error?.name === "AbortError" || signal?.aborted) throw error;
+    }
   };
 
   const getCover = async () => {
     if (!options.includeCover || !state.coverUrl) return null;
     try {
       return await fetcher.fetchBinary(state.coverUrl, { referer: state.seriesUrl || "https://www.scribblehub.com/", signal });
-    } catch { return null; }
+    } catch (error) {
+      if (error instanceof ChallengeError || error?.name === "AbortError" || signal?.aborted) throw error;
+      return null;
+    }
   };
 
   const emitVolume = async (volume, cover) => {

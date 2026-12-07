@@ -13,6 +13,7 @@ let startingRunnerRequestToken = null;
 let runnerStartToken = 0;
 let runnerLifecycleQueue = Promise.resolve();
 let restoringRunnerStatus = null;
+let runnerStatusRevision = 0;
 let pendingRunnerStop = false;
 let runnerStopStateRestored = false;
 let restoringRunnerStopState = null;
@@ -113,12 +114,12 @@ chrome.runtime.onConnect.addListener((port) => {
           && Array.isArray(reportedStatus.volumes)
           && reportedStatus.volumes.length > 0;
         if (pendingRunnerStart && !reportedStatus.running) {
-          runnerStatus = {
+          setRunnerStatus({
             ...runnerStatus,
             ...(Array.isArray(reportedStatus.volumes) ? { volumes: reportedStatus.volumes } : {}),
-          };
+          });
         } else {
-          runnerStatus = { ...runnerStatus, ...reportedStatus };
+          setRunnerStatus({ ...runnerStatus, ...reportedStatus });
           if (reportedStatus.running) {
             pendingRunnerStart = false;
             pendingRunnerStartDispatched = false;
@@ -222,13 +223,13 @@ chrome.runtime.onConnect.addListener((port) => {
           pendingRunnerStartDispatched = false;
           pendingRunnerStartToken = startToken;
           ownsPendingRunnerStart = true;
-          runnerStatus = {
+          setRunnerStatus({
             ...runnerStatus,
             running: true,
             countText: "Preparing…",
             detail: "Starting background download…",
             context: getRunnerContext(message.config),
-          };
+          });
           await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
           lastStatusPersistAt = Date.now();
           updateActionBadge(runnerStatus);
@@ -249,7 +250,7 @@ chrome.runtime.onConnect.addListener((port) => {
           } else if (pendingRunnerStart && !pendingRunnerStartDispatched) {
             pendingRunnerStart = false;
             pendingRunnerStartToken = null;
-            runnerStatus = { ...runnerStatus, running: false, detail: "Background start cancelled." };
+            setRunnerStatus({ ...runnerStatus, running: false, detail: "Background start cancelled." });
             persistRunnerStatus(true);
             updateActionBadge(runnerStatus);
             broadcastRunnerStatus();
@@ -294,7 +295,7 @@ chrome.runtime.onConnect.addListener((port) => {
           pendingRunnerStart = false;
           pendingRunnerStartDispatched = false;
           pendingRunnerStartToken = null;
-          runnerStatus = { ...runnerStatus, running: false, detail: err?.message || String(err) };
+          setRunnerStatus({ ...runnerStatus, running: false, detail: err?.message || String(err) });
           persistRunnerStatus(true);
           updateActionBadge(runnerStatus);
           broadcastRunnerStatus();
@@ -338,7 +339,7 @@ async function closeOffscreenRunner() {
         runnerPort?.postMessage({ type: "CLOSE_RUNNER" });
         await chrome.offscreen.closeDocument();
       }
-      runnerStatus = { ...runnerStatus, volumes: [] };
+      setRunnerStatus({ ...runnerStatus, volumes: [] });
       await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
       updateActionBadge(runnerStatus);
       broadcastRunnerStatus();
@@ -407,10 +408,12 @@ function getRunnerContext(config = {}) {
 
 async function restoreRunnerStatus() {
   if (!restoringRunnerStatus) {
+    const revision = runnerStatusRevision;
     restoringRunnerStatus = chrome.storage.session.get("backgroundRunnerStatus")
       .then((stored) => {
-        if (stored.backgroundRunnerStatus && !hasFreshRunnerStatus) {
-          runnerStatus = stored.backgroundRunnerStatus;
+        // A local transition can happen while session storage is being read.
+        if (stored.backgroundRunnerStatus && !hasFreshRunnerStatus && revision === runnerStatusRevision) {
+          setRunnerStatus(stored.backgroundRunnerStatus);
         }
       })
       .finally(() => {
@@ -487,7 +490,7 @@ async function waitForPendingRunnerVolumeClear() {
 async function requestRunnerVolumeClear() {
   await restoreRunnerStatus();
   await restorePendingRunnerVolumeClear();
-  runnerStatus = { ...runnerStatus, volumes: [] };
+  setRunnerStatus({ ...runnerStatus, volumes: [] });
   await Promise.all([
     chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus }),
     setPendingRunnerVolumeClear(true),
@@ -659,6 +662,11 @@ function persistRunnerStatus(force = false) {
   if (!force && Date.now() - lastStatusPersistAt < 2000) return;
   lastStatusPersistAt = Date.now();
   chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
+}
+
+function setRunnerStatus(status) {
+  runnerStatus = status;
+  runnerStatusRevision += 1;
 }
 
 function broadcastRunnerStatus() {

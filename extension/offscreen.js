@@ -9,8 +9,14 @@ const requestPrefix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 let requestId = 0;
 let activeStatus = { running: false, volumes: [] };
 const pendingDownloads = new Map();
-const timedOutDownloadIds = new Set();
+const abandonedDownloadIds = new Set();
 const queuedMessages = [];
+
+function createAbortError() {
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
 
 function connect() {
   if (closing) return;
@@ -24,7 +30,7 @@ function connect() {
     if (message?.type === "DOWNLOAD_RESULT") {
       const pending = pendingDownloads.get(message.requestId);
       if (!pending) {
-        if (timedOutDownloadIds.delete(message.requestId) && Number.isInteger(message.downloadId)) {
+        if (abandonedDownloadIds.delete(message.requestId) && Number.isInteger(message.downloadId)) {
           send({ type: "CANCEL_DOWNLOAD", downloadId: message.downloadId }, true);
         }
         return;
@@ -87,15 +93,35 @@ function publishStatus(status = {}) {
   send({ type: "RUNNER_STATUS", status: activeStatus });
 }
 
-async function download(url, filename, saveAs = false) {
+async function download(url, filename, saveAs = false, signal) {
   const id = `${requestPrefix}-${++requestId}`;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+    const abandon = () => {
+      const pending = pendingDownloads.get(id);
+      if (!pending) return;
+      pendingDownloads.delete(id);
+      clearTimeout(pending.timeout);
+      const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
+      if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
+      else abandonedDownloadIds.add(id);
+      reject(createAbortError());
+    };
     const timeout = setTimeout(() => {
       pendingDownloads.delete(id);
-      timedOutDownloadIds.add(id);
+      signal?.removeEventListener("abort", abandon);
+      abandonedDownloadIds.add(id);
       reject(new Error("The browser download request timed out."));
     }, 120000);
-    pendingDownloads.set(id, { resolve, reject, timeout });
+    pendingDownloads.set(id, {
+      resolve: (downloadId) => { signal?.removeEventListener("abort", abandon); resolve(downloadId); },
+      reject: (error) => { signal?.removeEventListener("abort", abandon); reject(error); },
+      timeout,
+    });
+    signal?.addEventListener("abort", abandon, { once: true });
     if (!send({ type: "DOWNLOAD", requestId: id, url, filename, saveAs }, true)) return;
   });
 }
@@ -125,7 +151,7 @@ async function start(config, context) {
         const blobUrl = URL.createObjectURL(new Blob([bytes], { type: "application/epub+zip" }));
         activeStatus.volumes = [...(activeStatus.volumes || []), { filename, url: blobUrl }];
         publishStatus();
-        await download(blobUrl, filename);
+        await download(blobUrl, filename, false, activeController.signal);
       },
     });
   } catch {
@@ -150,7 +176,7 @@ window.addEventListener("pagehide", () => {
     pending.reject(new Error("The background download runner closed."));
   }
   pendingDownloads.clear();
-  timedOutDownloadIds.clear();
+  abandonedDownloadIds.clear();
 });
 
 connect();
