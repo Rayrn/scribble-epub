@@ -155,6 +155,7 @@ async function loadSidePanel(options = {}) {
   const savedPrefs = {};
   const createdElements = [];
   const revokedUrls = [];
+  const windowListeners = new Map();
   const URLApi = class TestURL extends URL {};
   URLApi.createObjectURL = () => "blob:test-" + (revokedUrls.length + createdElements.length + 1);
   URLApi.revokeObjectURL = (url) => revokedUrls.push(url);
@@ -223,7 +224,10 @@ async function loadSidePanel(options = {}) {
   const sandbox = {
     chrome,
     document,
-    window: { location: { href: "chrome-extension://test/sidepanel.html" } },
+    window: {
+      location: { href: "chrome-extension://test/sidepanel.html" },
+      addEventListener: (type, callback) => windowListeners.set(type, callback),
+    },
     URL: URLApi,
     Blob,
     AbortController,
@@ -269,7 +273,7 @@ async function loadSidePanel(options = {}) {
       rejectPendingUpdateLockRequests,
     };
   })()`, sandbox, { filename: fileURLToPath(sourceUrl) });
-  return { port, byId, chrome, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, internals };
+  return { port, byId, chrome, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
 }
 
 function seriesPageOptions(seriesUrl, overrides = {}) {
@@ -363,6 +367,35 @@ test("side panel honors the shared update lock and releases it on a no-update re
 
   assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
   assert.equal(byId("startRunBtn").disabled, false);
+});
+
+test("closing the side panel releases an abandoned update lock", async () => {
+  const { port, windowListeners, internals } = await loadSidePanel();
+  const request = internals.requestExtensionUpdateLock();
+  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
+  await request;
+
+  windowListeners.get("pagehide")();
+
+  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
+});
+
+test("closing the side panel keeps the update lock during extension file writes", async () => {
+  const panel = await loadSidePanel({
+    checkLatestRelease: async () => ({ latestVersion: "0.1.21", updateAvailable: true }),
+    downloadAndInstallLatestUpdate: async ({ onStatus }) => onStatus("Writing v0.1.21 files…"),
+  });
+  const update = panel.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  const lockRequest = panel.port.messages.find((message) => message.type === "UPDATE_LOCK_START");
+  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
+  await update;
+
+  panel.windowListeners.get("pagehide")();
+
+  assert.equal(panel.port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId), false);
+  panel.internals.releaseExtensionUpdateLock();
 });
 
 test("update locks renew while active, expire in other panels, and queue their release", async () => {

@@ -79,7 +79,8 @@ export async function runDownloadJob(config, {
   };
 
   const fetchMetadata = async () => {
-    if (!state.seriesUrl || (state.title && state.author !== "Unknown Author" && (!options.includeCover || state.coverUrl))) return;
+    const hasKnownAuthor = Boolean(state.author && state.author !== "Unknown Author");
+    if (!state.seriesUrl || (state.title && hasKnownAuthor && (!options.includeCover || state.coverUrl))) return;
     try {
       const doc = await fetcher.fetchDocument(state.seriesUrl, { referer: state.startUrl || "https://www.scribblehub.com/", signal });
       const meta = parseSeries(doc, state.seriesUrl);

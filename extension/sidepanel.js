@@ -192,6 +192,11 @@ const state = {
 };
 
 let updateInProgress = false;
+let preserveUpdateLockOnHide = false;
+
+window.addEventListener("pagehide", () => {
+  if (!preserveUpdateLockOnHide) releaseExtensionUpdateLock();
+});
 
 function syncUpdateButtonDisabledState() {
   const canStart = canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress);
@@ -1268,6 +1273,7 @@ $("updateExtBtn").addEventListener("click", async (event) => {
   if (!canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress)) return;
   const btn = $("updateExtBtn");
   updateInProgress = true;
+  preserveUpdateLockOnHide = false;
   syncUpdateButtonDisabledState();
   let installationScheduled = false;
   try {
@@ -1293,7 +1299,10 @@ $("updateExtBtn").addEventListener("click", async (event) => {
     }
     await downloadAndInstallLatestUpdate({
       forcePickFolder: event.shiftKey,
-      onStatus: (msg) => showBanner(msg, "info"),
+      onStatus: (msg) => {
+        if (msg.startsWith("Writing v")) preserveUpdateLockOnHide = true;
+        showBanner(msg, "info");
+      },
     });
     installationScheduled = true;
   } catch (err) {
@@ -1302,6 +1311,7 @@ $("updateExtBtn").addEventListener("click", async (event) => {
     }
   } finally {
     if (!installationScheduled) {
+      preserveUpdateLockOnHide = false;
       releaseExtensionUpdateLock();
       updateInProgress = false;
       syncUpdateButtonDisabledState();

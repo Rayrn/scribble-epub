@@ -198,6 +198,47 @@ test("series TOC runs fetch missing metadata and covers while emitting each conf
   });
 });
 
+test("series TOC fetches missing author metadata even when the title is already known", async () => {
+  const fetched = [];
+  let epubAuthor;
+  class CacheMock {
+    async getChapterByUrl() { return null; }
+    async getChapterById() { return null; }
+    async saveChapter(chapter) { return chapter; }
+    async saveSeries() {}
+  }
+  class FetcherMock {
+    constructor() {}
+    async fetchDocument(url) { fetched.push(url); return { url }; }
+    async clearNavigationHeaders() {}
+  }
+
+  await runDownloadJob({
+    state: {
+      mode: "series", seriesId: "series-a", seriesUrl: "/series", title: "Known Story", author: "",
+      coverUrl: null, description: "", genres: [], totalChapters: 1, startBySeriesIndex: true,
+      tocEntries: [{ index: 1, title: "Chapter 1", url: "/chapter/1" }], grabAllRemaining: false,
+    },
+    options: { includeCover: false },
+    startNumber: 1, totalToGrab: 1, chunkSize: 1, delaySeconds: 0,
+  }, {
+    dependencies: {
+      ChapterCache: CacheMock,
+      ScribbleFetcher: FetcherMock,
+      parseSeriesDocument: () => ({ title: "Known Story", author: "Fetched Author", genres: [] }),
+      parseChapterDocument: (_document, url) => ({
+        seriesId: "series-a", chapterId: "1", title: "Chapter 1", url, rawContentHtml: "body",
+      }),
+      chunkChaptersIntoVolumes: (chapters) => [{ bookTitle: "Known Story", filename: "story.epub", chapters }],
+      buildEpubBytes: async (options) => { epubAuthor = options.author; return new Uint8Array([1]); },
+      sanitizeFilename: (name) => name,
+    },
+  });
+
+  assert.equal(fetched[0], "/series");
+  assert.equal(epubAuthor, "Fetched Author");
+});
+
 test("metadata verification challenges are surfaced instead of treated as optional metadata failures", async () => {
   class VerificationRequired extends Error {}
   const challenge = new VerificationRequired("Verify your browser before continuing.");
