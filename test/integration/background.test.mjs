@@ -34,7 +34,7 @@ function createPort(name) {
   };
 }
 
-function createBackgroundHarness({ createDocument, closeDocument, cookies = [], downloadError = null, downloadGate = null, dnrError = null, storageGet } = {}) {
+function createBackgroundHarness({ createDocument, closeDocument, cookies = [], downloadError = null, downloadGate = null, dnrError = null, storageGet, now = () => Date.now() } = {}) {
   const runtimeConnect = event();
   const runtimeMessage = event();
   const runtimeInstalled = event();
@@ -104,7 +104,7 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
   };
   const sourceUrl = new URL("../../extension/background.js", import.meta.url);
   const source = fs.readFileSync(sourceUrl, "utf8");
-  const sandbox = { chrome, URL, Date, Promise, setTimeout, console };
+  const sandbox = { chrome, URL, Date: { now }, Promise, setTimeout, console };
   vm.runInNewContext(source, sandbox, { filename: fileURLToPath(sourceUrl) });
   return {
     connectPanel() {
@@ -113,6 +113,7 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
       return port;
     },
     connectRunner(port = runner) { runtimeConnect.emit(port); },
+    setDocumentOpen(value) { offscreenExists = value; },
     runner,
     closeCalls,
     values,
@@ -394,6 +395,48 @@ test("an expired update lock is cleared and broadcast after worker restoration",
   const panel = harness.connectPanel();
   await until(() => panel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS" && !message.inProgress));
   assert.equal(harness.values.extensionUpdateLock, null);
+});
+
+test("an update lock that expires after restoration no longer blocks a run", async () => {
+  let now = 10_000;
+  const harness = createBackgroundHarness({ now: () => now });
+  harness.values.extensionUpdateLock = { id: "abandoned", expiresAt: now + 100 };
+  const panel = harness.connectPanel();
+  await until(() => panel.messages.some((message) => message.type === "UPDATE_LOCK_STATUS" && message.inProgress));
+
+  now += 101;
+  panel.send({ type: "START_RUN", config: startConfig });
+  await until(() => harness.runner.messages.some((message) => message.type === "START_RUN"));
+
+  assert.equal(harness.values.extensionUpdateLock, null);
+  assert.equal(panel.messages.filter((message) => message.type === "UPDATE_LOCK_STATUS").at(-1).inProgress, false);
+});
+
+test("panel cleanup waits for restored runner state before closing the offscreen document", async () => {
+  const restoreGate = deferred();
+  let restoreStarted = false;
+  const harness = createBackgroundHarness({
+    storageGet: async (key, values) => {
+      if (key === "backgroundRunnerStatus") {
+        restoreStarted = true;
+        await restoreGate.promise;
+      }
+      return { [key]: values[key] };
+    },
+  });
+  harness.values.backgroundRunnerStatus = { running: true, volumes: [] };
+  harness.setDocumentOpen(true);
+
+  const panel = harness.connectPanel();
+  await until(() => restoreStarted);
+  panel.disconnect();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(harness.closeCalls, []);
+
+  restoreGate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(harness.closeCalls, []);
+  assert.equal(harness.values.backgroundRunnerStatus.running, true);
 });
 
 test("panel reconnect during offscreen teardown receives cleared volume URLs", async () => {

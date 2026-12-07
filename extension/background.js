@@ -175,6 +175,7 @@ chrome.runtime.onConnect.addListener((port) => {
           startRequestToken = startToken;
           startingRunnerRequestToken = startToken;
           await Promise.all([restoreUpdateLock(), restorePendingRunnerStop()]);
+          await expireUpdateLockIfNeeded();
           if (startingRunnerRequestToken !== startToken) return;
           if (pendingRunnerStop) {
             if (await chrome.offscreen.hasDocument()) {
@@ -193,6 +194,7 @@ chrome.runtime.onConnect.addListener((port) => {
           }
           await restoreRunnerStatus();
           await restoreUpdateLock();
+          await expireUpdateLockIfNeeded();
           if (startingRunnerRequestToken !== startToken) return;
           if (runnerStatus.running || pendingRunnerStart || updateLockState) {
             startingRunnerRequestToken = null;
@@ -311,6 +313,7 @@ async function waitForRunner() {
 
 async function closeOffscreenRunner() {
   await queueRunnerLifecycle(async () => {
+    await restoreRunnerStatus();
     if (runnerStatus.running || pendingRunnerStart || sidePanelPorts.size > 0) return;
     try {
       const hasDocument = await chrome.offscreen.hasDocument();
@@ -462,6 +465,22 @@ function queueUpdateLockMutation(operation) {
   return result;
 }
 
+async function expireUpdateLockIfNeeded() {
+  await restoreUpdateLock();
+  return queueUpdateLockMutation(async () => {
+    if (!updateLockState || updateLockState.expiresAt > Date.now()) return false;
+    updateLockState = null;
+    updateLockStateRevision += 1;
+    try {
+      await chrome.storage.session.set({ extensionUpdateLock: null });
+    } catch (err) {
+      console.warn("Failed to clear expired extension update lock:", err);
+    }
+    broadcastUpdateLockStatus();
+    return true;
+  });
+}
+
 async function acquireExtensionUpdateLock(lockId) {
   try {
     await Promise.all([restoreRunnerStatus(), restoreUpdateLock()]);
@@ -469,6 +488,12 @@ async function acquireExtensionUpdateLock(lockId) {
       if (updateLockState?.expiresAt <= Date.now()) {
         updateLockState = null;
         updateLockStateRevision += 1;
+        try {
+          await chrome.storage.session.set({ extensionUpdateLock: null });
+        } catch (err) {
+          console.warn("Failed to clear expired extension update lock:", err);
+        }
+        broadcastUpdateLockStatus();
       }
       if (updateLockState && updateLockState.id !== lockId) {
         return { acquired: false, message: "An extension update is already in progress." };
@@ -500,6 +525,13 @@ async function renewExtensionUpdateLock(lockId) {
   await restoreUpdateLock();
   return queueUpdateLockMutation(async () => {
     if (!updateLockState || updateLockState.id !== lockId) return false;
+    if (updateLockState.expiresAt <= Date.now()) {
+      updateLockState = null;
+      updateLockStateRevision += 1;
+      await chrome.storage.session.set({ extensionUpdateLock: null });
+      broadcastUpdateLockStatus();
+      return false;
+    }
     updateLockState = { ...updateLockState, expiresAt: Date.now() + 10 * 60 * 1000 };
     updateLockStateRevision += 1;
     await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
