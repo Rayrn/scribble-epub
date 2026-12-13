@@ -48,13 +48,11 @@ const OPERATION_BUSY_MESSAGE = "Another download, update or chapter-list load is
 const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:${encodeURIComponent(seriesId)}`;
 // Every story's saved skip selection, loaded at boot and kept current from storage changes.
 const savedSkipSelections = new Map();
-let startingRun = false;
 let runnerStatusCount = 0;
 let activeLaunch = null;
 let runnerStatus = null;
 let tabInspectionGeneration = 0;
 let backgroundVolumeSignature = null;
-let releaseHeldOperationLock = null;
 let runnerVolumeClear = Promise.resolve();
 
 /** Send a request to the service worker or runner, turning an `{ error }` reply into a rejection. */
@@ -122,61 +120,45 @@ const state = {
 let updateInProgress = false;
 
 function syncUpdateButtonDisabledState() {
-  const canStart = canStartBackgroundRun(state.running || startingRun, updateInProgress);
+  const canStart = canStartBackgroundRun(state.running || Boolean(activeLaunch), updateInProgress);
   $("updateExtBtn").disabled = !canStart;
   $("startRunBtn").disabled = !canStart;
   $("loadManualUrlBtn").disabled = !canStart;
 }
 
 /**
- * Take the extension-wide operation lock without waiting. The background runner holds it for a
- * whole run, so downloads, updates and chapter-list loads never overlap. Chrome releases it if
- * this panel closes.
+ * Run an exclusive local operation (TOC load, manual URL fetch, re-pack, update) under the
+ * extension-wide operation lock, without waiting for it. The background runner holds the lock for
+ * a whole run, so downloads, updates and chapter-list loads never overlap. Chrome releases it
+ * if this panel closes. `clearHeaders` drops the temporary request-header rule when `work` ends.
  */
-function requestOperationLock() {
-  return new Promise((resolve) => {
-    navigator.locks.request(OPERATION_LOCK, { ifAvailable: true }, (lock) => {
-      if (!lock) {
-        resolve({ acquired: false, message: OPERATION_BUSY_MESSAGE });
-        return undefined;
-      }
-      return new Promise((release) => {
-        releaseHeldOperationLock = release;
-        resolve({ acquired: true });
-      });
-    }).catch((err) => resolve({
-      acquired: false,
-      failed: true,
-      message: `Could not reserve the extension for this operation: ${err.message}`,
-    }));
-  });
-}
-
-function releaseOperationLock() {
-  releaseHeldOperationLock?.();
-  releaseHeldOperationLock = null;
-}
-
-/** Run an exclusive local operation (TOC load, manual URL fetch, update) under the shared lock. */
-async function withOperationLock(work) {
+async function withOperationLock(work, { clearHeaders = false } = {}) {
   updateInProgress = true;
   syncUpdateButtonDisabledState();
-  let acquired = false;
-  let keepLocked = false;
+  let reserved = false;
   try {
-    const lock = await requestOperationLock();
-    if (!lock.acquired) {
-      showBanner(lock.message, lock.failed ? "error" : "info");
-      return undefined;
-    }
-    acquired = true;
-    return await work({ keepLock: () => { keepLocked = true; } });
+    return await navigator.locks.request(OPERATION_LOCK, { ifAvailable: true }, async (lock) => {
+      if (!lock) {
+        showBanner(OPERATION_BUSY_MESSAGE, "info");
+        return undefined;
+      }
+      reserved = true;
+      let keepLocked = false;
+      try {
+        return await work({ keepLock: () => { keepLocked = true; } });
+      } finally {
+        if (clearHeaders) await clearNavigationHeadersSafe();
+        // A started update keeps the lock, and the controls disabled, until the extension reloads.
+        if (keepLocked) await new Promise(() => {});
+      }
+    });
+  } catch (err) {
+    if (reserved) throw err;
+    showBanner(`Could not reserve the extension for this operation: ${err.message}`, "error");
+    return undefined;
   } finally {
-    if (!keepLocked) {
-      if (acquired) releaseOperationLock();
-      updateInProgress = false;
-      syncUpdateButtonDisabledState();
-    }
+    updateInProgress = false;
+    syncUpdateButtonDisabledState();
   }
 }
 
@@ -196,13 +178,13 @@ function applyRemoteRunStatus(status) {
   const wasRunnerRunning = Boolean(previousRunnerStatus?.running);
   runnerStatus = status;
   // The panel starting a run already shows its settings, including edits made since the click.
-  if (!startingRun) restoreContextForNewRunnerRun(previousRunnerStatus, status, restoreRunnerContext);
+  if (!activeLaunch) restoreContextForNewRunnerRun(previousRunnerStatus, status, restoreRunnerContext);
   const localOperationOwnsUi = localOperationOwnsPanel(Boolean(state.abortController), status.running);
   if (!localOperationOwnsUi) {
     state.running = Boolean(status.running) || Boolean(state.abortController);
     syncUpdateButtonDisabledState();
     // Stop stays available while this panel is still preparing its own start.
-    $("stopRunBtn").hidden = !state.running && !startingRun;
+    $("stopRunBtn").hidden = !state.running && !activeLaunch;
     $("progressPanel").hidden = !state.running && !status.detail;
     if (status.running) $("actionCard").hidden = false;
     if (status.countText) $("progressCountText").textContent = status.countText;
@@ -1309,7 +1291,7 @@ function buildBackgroundRunConfig(manualBreaks = getManualVolumeBreaks(getSelect
 }
 
 async function launchBackgroundRun() {
-  if (startingRun || !canStartBackgroundRun(state.running, updateInProgress)) return;
+  if (activeLaunch || !canStartBackgroundRun(state.running, updateInProgress)) return;
   if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
@@ -1321,7 +1303,6 @@ async function launchBackgroundRun() {
   const launch = { cancelled: false };
   const statusesBefore = runnerStatusCount;
   activeLaunch = launch;
-  startingRun = true;
   syncUpdateButtonDisabledState();
   $("stopRunBtn").hidden = false;
   showBanner("Starting background download…", "info");
@@ -1339,7 +1320,6 @@ async function launchBackgroundRun() {
     showBanner(err.message, "error");
   } finally {
     if (activeLaunch === launch) activeLaunch = null;
-    startingRun = false;
     if (!state.running) $("stopRunBtn").hidden = true;
     syncUpdateButtonDisabledState();
   }
@@ -1415,7 +1395,6 @@ async function handleLoadFullToc({ keepStartPoint = false } = {}) {
       return false;
     } finally {
       $("etaText").hidden = true;
-      await clearNavigationHeadersSafe();
       $("waitCountdownText").hidden = true;
       state.abortController = null;
       if (runnerStatus?.running) applyRemoteRunStatus(runnerStatus);
@@ -1430,7 +1409,7 @@ async function handleLoadFullToc({ keepStartPoint = false } = {}) {
       }
       refreshCacheBadges().catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
     }
-  })) ?? false;
+  }, { clearHeaders: true })) ?? false;
 }
 
 async function handleRepackCached() {
@@ -1446,20 +1425,16 @@ async function handleRepackCached() {
   const chunkSize = getChunkSize();
   const seriesTitle = readMetadataInputs().title || state.title || "Series";
   const epubConfig = { ...metadataOverrides(), options: readEpubOptions() };
-  const includeCover = $("optIncludeCover").checked;
 
   // The cover fetch rewrites the shared request-header rule, so re-packing takes the same lock
   // as a run, a chapter-list load, and an update.
-  await withOperationLock(async () => {
-    try {
-      await repackCachedChapters({ story, selectionLimit, breaks, skippedUrls, chunkSize, seriesTitle, epubConfig, includeCover });
-    } finally {
-      await clearNavigationHeadersSafe();
-    }
-  });
+  await withOperationLock(
+    () => repackCachedChapters({ story, selectionLimit, breaks, skippedUrls, chunkSize, seriesTitle, epubConfig }),
+    { clearHeaders: true }
+  );
 }
 
-async function repackCachedChapters({ story, selectionLimit, breaks, skippedUrls, chunkSize, seriesTitle, epubConfig, includeCover }) {
+async function repackCachedChapters({ story, selectionLimit, breaks, skippedUrls, chunkSize, seriesTitle, epubConfig }) {
   const { seriesId, tocEntries } = story;
   const cachedChapters = await cache.getChaptersForSeries(seriesId);
   if (cachedChapters.length === 0) {
@@ -1494,7 +1469,7 @@ async function repackCachedChapters({ story, selectionLimit, breaks, skippedUrls
     manualBreaks,
   });
 
-  const coverAsset = await maybeFetchCoverBytes(story, includeCover);
+  const coverAsset = await maybeFetchCoverBytes(story, epubConfig.options.includeCover);
   let emittedVolumes = 0;
   for (const vol of volumes) {
     if (await emitVolume(vol, coverAsset, { story, config: epubConfig })) emittedVolumes += 1;
@@ -1558,9 +1533,8 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
       showBanner(`Failed to load URL: ${err.message}`, "error");
     } finally {
       $("etaText").hidden = true;
-      await clearNavigationHeadersSafe();
     }
-  });
+  }, { clearHeaders: true });
 });
 
 $("useFirstChBtn").addEventListener("click", () => {

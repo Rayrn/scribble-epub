@@ -238,7 +238,7 @@ async function loadSidePanel(options = {}) {
       handleLoadFullToc, launchBackgroundRun, handleRepackCached,
       saveSkippedChapterUrls, resetSkippedChapterSelectionForStoryChange, autoDiscoverVolumeBoundaries,
       clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
-      requestBackgroundDownload, requestOperationLock, releaseOperationLock,
+      requestBackgroundDownload, withOperationLock,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
       renderVolumesList, savePrefs, updateVolumePreviewHint,
       getCachedChapterStartNumber, showBanner, renderSkippedChapterList,
@@ -334,18 +334,33 @@ test("side panel takes the shared operation lock for an update and releases it o
   assert.match(panel.byId("statusBanner").textContent, /Up to date/);
   assert.equal(panel.byId("startRunBtn").disabled, false);
 });
-test("an operation lock held elsewhere refuses a second holder until it is released", async () => {
-  const { internals, locks } = await loadSidePanel();
-  assert.deepEqual(JSON.parse(JSON.stringify(await internals.requestOperationLock())), { acquired: true });
-  const refused = await internals.requestOperationLock();
-  assert.equal(refused.acquired, false);
-  assert.match(refused.message, /in progress/);
+test("an operation lock held by one operation refuses a second until it is released", async () => {
+  const { byId, internals, locks } = await loadSidePanel();
+  let nested = "not run";
+  const outer = await internals.withOperationLock(async () => {
+    assert.equal(locks.held.has("scribble-epub-operation"), true);
+    nested = await internals.withOperationLock(async () => "ran");
+    assert.match(byId("statusBanner").textContent, /in progress/);
+    return "outer done";
+  });
 
-  internals.releaseOperationLock();
-  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(outer, "outer done");
+  assert.equal(nested, undefined);
   assert.equal(locks.held.size, 0);
-  assert.equal((await internals.requestOperationLock()).acquired, true);
-  internals.releaseOperationLock();
+  assert.equal(await internals.withOperationLock(async () => "again"), "again");
+});
+test("a started update keeps the operation lock and the controls disabled until reload", async () => {
+  const { byId, locks } = await loadSidePanel({
+    checkLatestRelease: async () => ({ latestVersion: "0.2.0", currentVersion: "0.1.20", updateAvailable: true }),
+    downloadAndInstallLatestUpdate: async () => {},
+  });
+
+  // The handler never settles: the panel is expected to reload while it waits.
+  byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.equal(locks.held.has("scribble-epub-operation"), true);
+  assert.equal(byId("startRunBtn").disabled, true);
 });
 test("Stop asks the background to stop a remote run", async () => {
   const { byId, port, internals } = await loadSidePanel();
@@ -1525,7 +1540,9 @@ test("extension update handles a denied lock and an explicit force install", asy
     checkLatestRelease: async () => ({ latestVersion: "0.2.0", currentVersion: "0.1.20", updateAvailable: true }),
     downloadAndInstallLatestUpdate: async (options) => { installOptions = options; },
   });
-  await install.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: true });
+  // A successful install keeps the lock until reload, so the handler does not settle.
+  install.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: true });
+  await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(installOptions.forcePickFolder, true);
   assert.equal(typeof installOptions.onStatus, "function");
 });
