@@ -14,14 +14,17 @@ export function nextVersion(manifestVersion, tags) {
   const [, major, minor] = parts;
   const tagPattern = new RegExp(`^v${major}\\.${minor}\\.(\\d+)$`);
   let latest = null;
-  for (const tag of tags) {
-    const match = tagPattern.exec(tag.replace(/^refs\/tags\//, "").trim());
-    if (match && (latest === null || Number(match[1]) > latest)) latest = Number(match[1]);
+  let latestTag = null;
+  for (const raw of tags) {
+    const tag = raw.replace(/^refs\/tags\//, "").trim();
+    const match = tagPattern.exec(tag);
+    // latestTag keeps the tag's own spelling, so a zero-padded tag is reported as it exists.
+    if (match && (latest === null || Number(match[1]) > latest)) {
+      latest = Number(match[1]);
+      latestTag = tag;
+    }
   }
-  return {
-    version: `${major}.${minor}.${latest === null ? 0 : latest + 1}`,
-    latestTag: latest === null ? null : `v${major}.${minor}.${latest}`,
-  };
+  return { version: `${major}.${minor}.${latest === null ? 0 : latest + 1}`, latestTag };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

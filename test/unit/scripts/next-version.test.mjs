@@ -30,6 +30,8 @@ test("only exact vMAJOR.MINOR.N tags count", () => {
 test("zero-padded patches are read as decimal and refs/tags/ prefixes are ignored", () => {
   assert.equal(nextVersion("0.2.0", ["refs/tags/v0.2.010", "refs/tags/v0.2.9"]).version, "0.2.11");
   assert.equal(nextVersion("0.2.0", ["v0.2.08", "v0.2.09"]).version, "0.2.10");
+  // The reported latest tag is the one that exists, not one rebuilt from its number.
+  assert.deepEqual(nextVersion("0.2.0", ["refs/tags/v0.2.010", "v0.2.9"]), { version: "0.2.11", latestTag: "v0.2.010" });
 });
 
 test("a manifest version that is not major.minor.patch is rejected", () => {
