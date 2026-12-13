@@ -933,6 +933,7 @@ async function loadSkippedChapterUrls(seriesId, inspectionGeneration = null) {
       selectionRevision !== skippedChapterSelectionRevision ||
       (inspectionGeneration !== null && !isCurrentIdleInspection(inspectionGeneration))) return false;
   state.skippedChapterUrls = new Set(Array.isArray(stored[key]) ? stored[key] : []);
+  markSkippedChapterSelectionChanged();
   renderSkippedChapterList();
   return true;
 }

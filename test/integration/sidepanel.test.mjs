@@ -1471,6 +1471,32 @@ test("a pending skip-storage read cannot overwrite a newly selected announcement
   assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/announcement"]);
 });
 
+test("a skip selection loaded while launch saves preferences cancels the stale config", async () => {
+  let resolveStoredSelection;
+  let releasePreferencesSave;
+  const { port, internals } = await loadSidePanel({
+    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
+      ? new Promise((resolve) => { resolveStoredSelection = resolve; })
+      : Promise.resolve(typeof key === "string" ? { [key]: undefined } : key),
+    storageSet: () => new Promise((resolve) => { releasePreferencesSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  const loading = internals.loadSkippedChapterUrls("series-a");
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": ["/chapter/announcement"] });
+  await loading;
+  releasePreferencesSave();
+  await starting;
+
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/announcement"]);
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+});
+
 test("skip saves capture the initiating series and keep series settings independent", async () => {
   const { internals, savedPrefs } = await loadSidePanel();
   internals.state.seriesId = "series-a";
