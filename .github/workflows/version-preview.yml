@@ -50,7 +50,8 @@ jobs:
           LAST_PATCH=""
           while IFS= read -r ref; do
             if [[ "$ref" =~ ^refs/tags/v${MAJOR}\.${MINOR}\.([0-9]+)$ ]]; then
-              patch="${BASH_REMATCH[1]}"
+              # 10# forces base 10: bash would read a zero-padded patch such as 010 as octal.
+              patch=$((10#${BASH_REMATCH[1]}))
               if [[ -z "$LAST_PATCH" || "$patch" -gt "$LAST_PATCH" ]]; then LAST_PATCH="$patch"; fi
             fi
           done <<< "$TAG_REFS"
