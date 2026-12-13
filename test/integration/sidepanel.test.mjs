@@ -2203,6 +2203,30 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   assert.match(byId("dockSummaryText").textContent, /^60 chapters → about 6 EPUBs · /);
 });
 
+test("the exact count follows what the run selects: fewer chapters than asked, and a start past the list", async () => {
+  const { byId, internals } = await loadSidePanel({ chunkChaptersIntoVolumes: realChunkChaptersIntoVolumes });
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.totalChapters = 30;
+  state.tocEntries = Array.from({ length: 30 }, (_, index) => ({
+    index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
+  }));
+  byId("chunkSizeInput").value = "100";
+  byId("totalToGrabInput").value = "100";
+  internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
+  // The default 100-chapter grab of a 30-chapter story only selects 30.
+  assert.match(byId("dockSummaryText").textContent, /^30 chapters → 1 EPUB · /);
+  assert.match(byId("volumePreviewHint").textContent, /^Will output 1 EPUB \(Ch\. 1–30,/);
+
+  // Chapter 35 is past the list: the run clamps it, so the panel must not claim zero EPUBs.
+  state.mode = "series";
+  byId("startNumberInput").value = "35";
+  await byId("startNumberInput").listeners.get("change")[0]();
+  assert.notEqual(byId("startRunBtn").textContent, "Download 0 EPUBs");
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs");
+  assert.match(byId("dockSummaryText").textContent, /about/);
+});
+
 test("Options is the visible panel in the page markup, so the updater works before any story renders", () => {
   const html = fs.readFileSync(new URL("../../extension/sidepanel.html", import.meta.url), "utf8");
   const hiddenInMarkup = (id) => new RegExp(`<[^>]*id="${id}"[^>]*\\shidden[\\s>]`).test(html);

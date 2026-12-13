@@ -446,15 +446,21 @@ function showBanner(message, kind = "info") {
  * skip logic as the run. Without it, edited splits are honoured and the rest is sized by chunk.
  */
 function planVolumeCount(grabCount, chunkSize) {
-  // Exact only when the whole chapter list is loaded, the start is in it and the splits parse.
-  // A fully skipped grab is still exact: the run makes no EPUB.
+  // Exact only when the whole chapter list is loaded, the start is a real position in it and the
+  // splits parse. A fully skipped grab is still exact: the run makes no EPUB. An index past the
+  // end is left to the run to clamp, so it stays an estimate.
   const listComplete = state.totalChapters > 0 && state.tocEntries.length >= state.totalChapters;
-  if (listComplete && getGrabStartIndex() >= 0 && getManualVolumeBreaks(getSelectionLimit(), { quiet: true }) !== null) {
-    return { count: getVolumeStartsByUrl().size, exact: true };
+  const startIndex = getGrabStartIndex();
+  const limit = getSelectionLimit();
+  if (listComplete && startIndex >= 0 && startIndex < state.tocEntries.length
+    && getManualVolumeBreaks(limit, { quiet: true }) !== null) {
+    // The list can hold fewer chapters than were asked for, and the run only selects those.
+    const chapters = Math.min(limit, state.tocEntries.length - startIndex);
+    return { count: getVolumeStartsByUrl().size, exact: true, chapters };
   }
   const breaks = getManualVolumeBreaks(grabCount, { quiet: true }) || [];
   const tail = grabCount - (breaks.at(-1) ?? 0);
-  return { count: breaks.length + (tail > 0 ? Math.ceil(tail / chunkSize) : 0), exact: false };
+  return { count: breaks.length + (tail > 0 ? Math.ceil(tail / chunkSize) : 0), exact: false, chapters: grabCount };
 }
 
 function updateVolumePreviewHint() {
@@ -475,14 +481,14 @@ function updateVolumePreviewHint() {
     return;
   }
 
-  const { count: volCount, exact } = planVolumeCount(grabCount, chunkSize);
-  const endNum = startNum + grabCount - 1;
-  const estMs = Math.max(0, grabCount - 1) * (getDelaySeconds() * 1000 + 650) + 800;
+  const { count: volCount, exact, chapters } = planVolumeCount(grabCount, chunkSize);
+  const endNum = startNum + chapters - 1;
+  const estMs = Math.max(0, chapters - 1) * (getDelaySeconds() * 1000 + 650) + 800;
   $("volumePreviewHint").textContent = `${exact ? "Will output" : "About"} ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
   // Only a count taken from the loaded chapter list matches what the run produces, so the
   // button stays generic and the summary says "about" until then.
   $("startRunBtn").textContent = exact ? `Download ${volCount} EPUB${volCount === 1 ? "" : "s"}` : "Download EPUBs";
-  planSummary = `${grabCount} chapter${grabCount === 1 ? "" : "s"} → ${exact ? "" : "about "}${volCount} EPUB${volCount === 1 ? "" : "s"} · ~${formatDuration(estMs)} uncached`;
+  planSummary = `${chapters} chapter${chapters === 1 ? "" : "s"} → ${exact ? "" : "about "}${volCount} EPUB${volCount === 1 ? "" : "s"} · ~${formatDuration(estMs)} uncached`;
   updateDockSummary();
 }
 
