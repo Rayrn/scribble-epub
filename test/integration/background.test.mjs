@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { RUN_CONFIG_KEYS, RUN_STATE_KEYS } from "../../extension/lib/run-context.js";
 
 function event() {
   const listeners = [];
@@ -108,8 +109,8 @@ function createBackgroundHarness({ createDocument, closeDocument, cookies = [], 
     },
   };
   const sourceUrl = new URL("../../extension/background.js", import.meta.url);
-  const source = fs.readFileSync(sourceUrl, "utf8");
-  const sandbox = { chrome, URL, Date: { now }, Promise, setTimeout, console };
+  const source = fs.readFileSync(sourceUrl, "utf8").replace(/^import[\s\S]*?;\s*/gm, "");
+  const sandbox = { chrome, URL, Date: { now }, Promise, setTimeout, console, RUN_CONFIG_KEYS, RUN_STATE_KEYS };
   vm.runInNewContext(source, sandbox, { filename: fileURLToPath(sourceUrl) });
   return {
     connectPanel() {

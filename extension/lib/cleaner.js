@@ -13,37 +13,13 @@ export const DEFAULT_CLEANER_OPTIONS = {
 };
 
 const ALLOWED_TAGS = new Set([
-  "p",
-  "div",
-  "span",
-  "em",
-  "i",
-  "strong",
-  "b",
-  "u",
-  "s",
-  "sub",
-  "sup",
-  "blockquote",
-  "ul",
-  "ol",
-  "li",
-  "br",
-  "hr",
-  "h2",
-  "h3",
-  "h4",
-  "pre",
-  "code",
-  "details",
-  "summary",
-  "table",
-  "thead",
-  "tbody",
-  "tr",
-  "th",
-  "td",
+  "p", "div", "span", "em", "i", "strong", "b", "u", "s", "sub", "sup", "blockquote",
+  "ul", "ol", "li", "br", "hr", "h2", "h3", "h4", "pre", "code", "details", "summary",
+  "table", "thead", "tbody", "tr", "th", "td",
 ]);
+
+// Elements whose content is never readable chapter text.
+const DROPPED_TAGS = new Set(["script", "style", "iframe", "noscript", "svg", "canvas", "button", "input"]);
 
 const VOID_TAGS = new Set(["br", "hr"]);
 
@@ -134,18 +110,7 @@ function serializeNodeToXhtml(node) {
     tag = "h2";
   }
 
-  if (
-    tag === "script" ||
-    tag === "style" ||
-    tag === "iframe" ||
-    tag === "noscript" ||
-    tag === "svg" ||
-    tag === "canvas" ||
-    tag === "button" ||
-    tag === "input"
-  ) {
-    return "";
-  }
+  if (DROPPED_TAGS.has(tag)) return "";
 
   if (!ALLOWED_TAGS.has(tag)) {
     // Unwrap unknown elements while preserving their text/children
@@ -177,11 +142,7 @@ export function cleanChapterToXhtml({
   parseHtml = null,
 }) {
   const cfg = { ...DEFAULT_CLEANER_OPTIONS, ...options };
-  const parserFn =
-    parseHtml ||
-    parseSafeHtml;
-
-  const doc = parserFn(`<div id="sh-root">${rawContentHtml || ""}</div>`);
+  const doc = (parseHtml || parseSafeHtml)(`<div id="sh-root">${rawContentHtml || ""}</div>`);
   const root = doc.querySelector("#sh-root") || doc.body;
 
   // Always remove avatars, scripts, and stray navigation controls
@@ -190,12 +151,9 @@ export function cleanChapterToXhtml({
     .forEach((el) => el.remove());
 
   // Author notes & announcements
-  if (cfg.removeAuthorNotes) {
-    root.querySelectorAll(".wi_authornotes, .wi_news").forEach((el) => el.remove());
-  } else {
-    root.querySelectorAll(".wi_authornotes, .wi_news").forEach((el) => {
-      el.setAttribute("class", "author-note");
-    });
+  for (const el of [...root.querySelectorAll(".wi_authornotes, .wi_news")]) {
+    if (cfg.removeAuthorNotes) el.remove();
+    else el.setAttribute("class", "author-note");
   }
 
   // Spoilers (.sp-wrap on Scribble Hub)
@@ -267,23 +225,36 @@ export function cleanChapterToXhtml({
     bodyXhtml = "<p>[Empty chapter]</p>";
   }
 
-  const safeTitle = escapeXml(chapterTitle || "Chapter");
-  const safeLang = escapeXml(lang || "en");
+  const title = chapterTitle || "Chapter";
+  return xhtmlDocument({
+    lang,
+    title,
+    stylesheetHref: "../styles.css",
+    epubNamespace: true,
+    bodyLines: [
+      '  <section epub:type="chapter" role="doc-chapter">',
+      `    <h1>${escapeXml(title)}</h1>`,
+      `    ${bodyXhtml}`,
+      "  </section>",
+    ],
+  });
+}
 
+/** Wrap pre-escaped body lines in a complete XHTML document for an EPUB package. */
+export function xhtmlDocument({ lang, title, stylesheetHref, bodyLines, epubNamespace = false }) {
+  const safeLang = escapeXml(lang || "en");
+  const epubXmlns = epubNamespace ? ' xmlns:epub="http://www.idpf.org/2007/ops"' : "";
   return [
     '<?xml version="1.0" encoding="utf-8"?>',
     "<!DOCTYPE html>",
-    `<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}">`,
+    `<html xmlns="http://www.w3.org/1999/xhtml"${epubXmlns} xml:lang="${safeLang}" lang="${safeLang}">`,
     "<head>",
-    `  <meta charset="utf-8" />`,
-    `  <title>${safeTitle}</title>`,
-    '  <link rel="stylesheet" type="text/css" href="../styles.css" />',
+    '  <meta charset="utf-8" />',
+    `  <title>${escapeXml(title)}</title>`,
+    `  <link rel="stylesheet" type="text/css" href="${stylesheetHref}" />`,
     "</head>",
     "<body>",
-    '  <section epub:type="chapter" role="doc-chapter">',
-    `    <h1>${safeTitle}</h1>`,
-    `    ${bodyXhtml}`,
-    "  </section>",
+    ...bodyLines,
     "</body>",
     "</html>",
   ].join("\n");

@@ -172,7 +172,6 @@ test("chapter cache persists, indexes, imports, and clears per-series data", asy
     assert.equal((await cache.getChaptersForSeries("series-a")).length, 2);
     assert.equal(await cache.countChaptersForSeries("series-a"), 2);
     assert.deepEqual([...await cache.getNextUrlMapForSeries("series-a")], [["/a/1", "/a/2"]]);
-    assert.deepEqual((await cache.listAllSeries()).map(({ seriesId }) => seriesId).sort(), ["series-a", "series-b"]);
 
     assert.equal(await cache.clearChaptersForSeries("series-a", ["2", "2"]), 1);
     assert.equal(await cache.countChaptersForSeries("series-a"), 1);

@@ -4,6 +4,14 @@ import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { discoverVolumeBoundarySuggestions, getVolumeBoundaryWindow } from "../../extension/lib/epub.js";
+import {
+  MAX_CHAPTERS_PER_RUN,
+  buildVolumeEpub,
+  createChapterSkipMatcher,
+  formatDuration,
+  toCleanerOptions,
+} from "../../extension/lib/run-controller.js";
+import { RUN_STATE_KEYS } from "../../extension/lib/run-context.js";
 
 function event() {
   const listeners = [];
@@ -251,6 +259,11 @@ async function loadSidePanel(options = {}) {
     ChapterCache,
     discoverVolumeBoundarySuggestions,
     getVolumeBoundaryWindow,
+    MAX_CHAPTERS_PER_RUN,
+    RUN_STATE_KEYS,
+    buildVolumeEpub,
+    createChapterSkipMatcher,
+    formatDuration,
     parseSafeHtml: options.parseSafeHtml || (() => null),
     buildEpubBytes: options.buildEpubBytes || (async () => new Uint8Array()),
     chunkChaptersIntoVolumes: options.chunkChaptersIntoVolumes || (() => []),
@@ -281,9 +294,8 @@ async function loadSidePanel(options = {}) {
       requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
       contextConnection,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
-      renderVolumesList, savePrefs, updateVolumePreviewHint, getCleanerOptions,
-      getCachedChapterStartNumber, showBanner, rejectPendingDownloads,
-      rejectPendingUpdateLockRequests,
+      renderVolumesList, savePrefs, updateVolumePreviewHint,
+      getCachedChapterStartNumber, showBanner,
     };
   })()`, sandbox, { filename: fileURLToPath(sourceUrl) });
   return { port, byId, chrome, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
@@ -1684,7 +1696,7 @@ test("side panel helper branches handle empty cache states and tab inspection fa
   internals.showBanner("visible", "error");
   internals.showBanner("");
   assert.equal(byId("statusBanner").hidden, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(internals.getCleanerOptions())), {
+  assert.deepEqual(JSON.parse(JSON.stringify(toCleanerOptions(internals.buildBackgroundRunConfig().options))), {
     removeAuthorNotes: true, cleanDividersForTts: true, flattenTablesForTts: true,
     dedupeTitleHeading: true, unwrapSpoilers: true,
   });

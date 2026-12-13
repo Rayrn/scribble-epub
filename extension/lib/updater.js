@@ -16,14 +16,12 @@ const HANDLE_STORE = "handles";
 const INSTALL_DIR_KEY = "extensionInstallDir";
 
 export function compareVersions(a, b) {
-  const pa = String(a || "0")
+  const parse = (version) => String(version || "0")
     .replace(/^v/i, "")
     .split(".")
     .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
   const len = Math.max(pa.length, pb.length);
   for (let i = 0; i < len; i++) {
     const diff = (pa[i] || 0) - (pb[i] || 0);

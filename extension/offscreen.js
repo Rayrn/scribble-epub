@@ -100,33 +100,33 @@ async function download(url, filename, saveAs = false, signal) {
       reject(createAbortError());
       return;
     }
-    const abandon = () => {
-      const pending = pendingDownloads.get(id);
-      if (!pending) return;
-      pendingDownloads.delete(id);
-      clearTimeout(pending.timeout);
-      const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
-      if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
-      else abandonedDownloadIds.add(id);
-      reject(createAbortError());
-    };
-    const timeout = setTimeout(() => {
+    // Stop waiting for the browser download ID (on Stop or timeout).
+    const giveUp = (error) => {
       if (!pendingDownloads.has(id)) return;
       pendingDownloads.delete(id);
+      clearTimeout(timeout);
       signal?.removeEventListener("abort", abandon);
-      const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
-      if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
-      else abandonedDownloadIds.add(id);
-      reject(new Error("The browser download request timed out."));
-    }, 120000);
+      withdrawDownloadRequest(id);
+      reject(error);
+    };
+    const abandon = () => giveUp(createAbortError());
+    const timeout = setTimeout(() => giveUp(new Error("The browser download request timed out.")), 120000);
     pendingDownloads.set(id, {
       resolve: (downloadId) => { signal?.removeEventListener("abort", abandon); resolve(downloadId); },
       reject: (error) => { signal?.removeEventListener("abort", abandon); reject(error); },
       timeout,
     });
     signal?.addEventListener("abort", abandon, { once: true });
-    if (!send({ type: "DOWNLOAD", requestId: id, url, filename, saveAs }, true)) return;
+    send({ type: "DOWNLOAD", requestId: id, url, filename, saveAs }, true);
   });
+}
+
+// Drop a download request that is still queued, or remember it so a late browser
+// download ID is cancelled instead of leaving an unwanted file.
+function withdrawDownloadRequest(id) {
+  const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
+  if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
+  else abandonedDownloadIds.add(id);
 }
 
 async function start(config, context) {

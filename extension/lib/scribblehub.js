@@ -82,49 +82,45 @@ export function extractChapterNumberFromTitle(title) {
   return null;
 }
 
+const NUMBER_UNITS = {
+  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+  ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
+  seventeen: 17, eighteen: 18, nineteen: 19,
+};
+const NUMBER_TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+
 function parseEnglishChapterNumber(raw) {
-  const units = {
-    zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
-    ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
-    seventeen: 17, eighteen: 18, nineteen: 19,
+  const unit = (word) => (Object.hasOwn(NUMBER_UNITS, word) ? NUMBER_UNITS[word] : null);
+  const ten = (word) => (Object.hasOwn(NUMBER_TENS, word) ? NUMBER_TENS[word] : null);
+  const digit = (word) => {
+    const value = unit(word);
+    return value > 0 && value < 10 ? value : null;
   };
-  const tens = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
-  const words = raw.toLowerCase().replace(/-/g, " ").split(/\s+/).filter((word) => word !== "and");
-  const parseUnderThousand = (parts) => {
-    if (parts.length === 1 && Object.hasOwn(units, parts[0])) return units[parts[0]];
-    if (parts.length === 1 && Object.hasOwn(tens, parts[0])) return tens[parts[0]];
-    if (parts.length === 2 && Object.hasOwn(tens, parts[0]) &&
-        Object.hasOwn(units, parts[1]) && units[parts[1]] > 0 && units[parts[1]] < 10) {
-      return tens[parts[0]] + units[parts[1]];
-    }
-    if (parts.length >= 2 && parts[1] === "hundred" &&
-        Object.hasOwn(units, parts[0]) && units[parts[0]] > 0 && units[parts[0]] < 10) {
-      if (parts.length === 2) return units[parts[0]] * 100;
-      if (parts.length === 3 && Object.hasOwn(units, parts[2])) {
-        return units[parts[0]] * 100 + units[parts[2]];
-      }
-      if (parts.length === 3 && Object.hasOwn(tens, parts[2])) {
-        return units[parts[0]] * 100 + tens[parts[2]];
-      }
-      if (parts.length === 4 && Object.hasOwn(tens, parts[2]) &&
-          Object.hasOwn(units, parts[3]) && units[parts[3]] > 0 && units[parts[3]] < 10) {
-        return units[parts[0]] * 100 + tens[parts[2]] + units[parts[3]];
-      }
+  // Parse "seven", "twenty", "twenty-one" (1-99 phrases without "hundred").
+  const parseUnderHundred = (parts) => {
+    if (parts.length === 1) return unit(parts[0]) ?? ten(parts[0]);
+    if (parts.length === 2 && ten(parts[0]) != null && digit(parts[1]) != null) {
+      return ten(parts[0]) + digit(parts[1]);
     }
     return null;
   };
+  const parseUnderThousand = (parts) => {
+    if (parts[1] !== "hundred") return parseUnderHundred(parts);
+    if (digit(parts[0]) == null) return null;
+    const remainder = parts.length === 2 ? 0 : parseUnderHundred(parts.slice(2));
+    return remainder == null ? null : digit(parts[0]) * 100 + remainder;
+  };
 
+  const words = raw.toLowerCase().replace(/-/g, " ").split(/\s+/).filter((word) => word !== "and");
   const thousandIndex = words.indexOf("thousand");
-  if (thousandIndex >= 0) {
-    if (words.indexOf("thousand", thousandIndex + 1) >= 0) return null;
-    const thousands = parseUnderThousand(words.slice(0, thousandIndex));
-    const remainderWords = words.slice(thousandIndex + 1);
-    const remainder = remainderWords.length ? parseUnderThousand(remainderWords) : 0;
-    return thousands != null && thousands > 0 && remainder != null
-      ? thousands * 1000 + remainder
-      : null;
-  }
-  return parseUnderThousand(words);
+  if (thousandIndex < 0) return parseUnderThousand(words);
+  if (words.indexOf("thousand", thousandIndex + 1) >= 0) return null;
+  const thousands = parseUnderThousand(words.slice(0, thousandIndex));
+  const remainderWords = words.slice(thousandIndex + 1);
+  const remainder = remainderWords.length ? parseUnderThousand(remainderWords) : 0;
+  return thousands != null && thousands > 0 && remainder != null
+    ? thousands * 1000 + remainder
+    : null;
 }
 
 /**
@@ -205,51 +201,43 @@ export function normalizeTocOldestFirst(entries, firstChapterUrl = null) {
     deduped.push({ ...item });
   }
 
-  if (deduped.length <= 1) {
-    return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
-  }
+  const withIndexes = () => deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+  if (deduped.length <= 1) return withIndexes();
 
   // 1. Scribble Hub <li class="toc_w" order="N"> carries explicit 1-based chronological order.
-  const allHaveOrder = deduped.every((e) => Number.isFinite(e.order));
-  if (allHaveOrder) {
-    const uniqueOrders = new Set(deduped.map((e) => e.order));
-    if (uniqueOrders.size === deduped.length) {
-      deduped.sort((a, b) => a.order - b.order);
-      return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
-    }
+  if (deduped.every((e) => Number.isFinite(e.order)) && new Set(deduped.map((e) => e.order)).size === deduped.length) {
+    deduped.sort((a, b) => a.order - b.order);
+    return withIndexes();
   }
 
-  // 2. If we know the canonical First Chapter URL and it sits at the end, reverse.
+  const first = deduped[0];
+  const last = deduped[deduped.length - 1];
+  // 2. If we know the canonical First Chapter URL, it decides the direction.
   if (firstChapterUrl) {
     const canonicalFirst = classifyScribbleUrl(firstChapterUrl).canonicalUrl || firstChapterUrl;
-    if (deduped[deduped.length - 1].url === canonicalFirst && deduped[0].url !== canonicalFirst) {
+    if (first.url === canonicalFirst) return withIndexes();
+    if (last.url === canonicalFirst) {
       deduped.reverse();
-      return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
-    }
-    if (deduped[0].url === canonicalFirst) {
-      return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+      return withIndexes();
     }
   }
 
-  // Chapter IDs are WordPress post IDs and remain chronological when book chapter numbers reset.
-  const firstId = Number(deduped[0].chapterId);
-  const lastId = Number(deduped[deduped.length - 1].chapterId);
-  if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId) {
-    if (firstId > lastId) deduped.reverse();
-    return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
-  }
+  // 3. Chapter IDs are WordPress post IDs and remain chronological when book chapter numbers reset.
+  // 4. Fall back to chapter numbers in titles when chronological IDs are unavailable.
+  const firstId = Number(first.chapterId);
+  const lastId = Number(last.chapterId);
+  const firstNum = extractChapterNumberFromTitle(first.title);
+  const lastNum = extractChapterNumberFromTitle(last.title);
+  const isNewestFirst = Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId
+    ? firstId > lastId
+    : firstNum !== null && lastNum !== null && firstNum > lastNum;
+  if (isNewestFirst) deduped.reverse();
+  return withIndexes();
+}
 
-  // 3. Fall back to chapter numbers in titles when chronological IDs are unavailable.
-  const firstNum = extractChapterNumberFromTitle(deduped[0].title);
-  const lastNum = extractChapterNumberFromTitle(deduped[deduped.length - 1].title);
-  if (firstNum !== null && lastNum !== null && firstNum !== lastNum) {
-    if (firstNum > lastNum) {
-      deduped.reverse();
-    }
-    return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
-  }
-
-  return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+/** Read the series page's displayed chapter count, or 0 when absent. */
+function readTocCount(doc) {
+  return parseInt(doc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "0", 10) || 0;
 }
 
 /**
@@ -292,10 +280,8 @@ export function parseSeriesDocument(doc, pageUrl) {
     .map((el) => el.textContent.trim())
     .filter(Boolean);
 
-  const cntText = doc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "";
   const chpCounter = doc.querySelector("#chpcounter")?.getAttribute("value") || "";
-  const totalChapters =
-    parseInt(cntText, 10) || parseInt(chpCounter, 10) || null;
+  const totalChapters = readTocCount(doc) || parseInt(chpCounter, 10) || null;
 
   let firstChapterUrl = null;
   let continueChapterUrl = null;
@@ -439,7 +425,7 @@ export function parseChapterDocument(doc, pageUrl) {
  */
 export class ScribbleFetcher {
   constructor({ delayMs = DEFAULT_DELAY_MS, onWaitTick = null } = {}) {
-    this.delayMs = Math.max(1500, Number(delayMs) || DEFAULT_DELAY_MS);
+    this.setDelayMs(delayMs);
     this.lastNetworkFetchAt = 0;
     this.onWaitTick = onWaitTick;
   }
@@ -577,10 +563,7 @@ export class ScribbleFetcher {
       throw new Error("Could not find any Table of Contents entries on this Series page.");
     }
 
-    const total =
-      totalChapters ||
-      parseInt(page1Doc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "0", 10) ||
-      page1Entries.length;
+    const total = totalChapters || readTocCount(page1Doc) || page1Entries.length;
 
     let clampedTarget = Math.max(1, Math.min(total, Math.floor(Number(targetIndex) || 1)));
 
@@ -748,15 +731,11 @@ export class ScribbleFetcher {
         if (injResult?.result) {
           const ajaxDoc = parseSafeHtml(injResult.result);
           const ajaxEntries = parseTocEntriesFromDoc(ajaxDoc, baseUrl);
-          if (
-            ajaxEntries.length > 0 &&
-            (!expectedTotal || ajaxEntries.length >= Math.min(expectedTotal, 16))
-          ) {
-            if (!expectedTotal || ajaxEntries.length >= expectedTotal) {
-              const sorted = normalizeTocOldestFirst(ajaxEntries, seriesMeta.firstChapterUrl);
-              onProgress?.({ phase: "done", loaded: sorted.length, total: sorted.length });
-              return sorted;
-            }
+          // Use AJAX only when it returned the whole TOC; otherwise paginate.
+          if (ajaxEntries.length > 0 && (!expectedTotal || ajaxEntries.length >= expectedTotal)) {
+            const sorted = normalizeTocOldestFirst(ajaxEntries, seriesMeta.firstChapterUrl);
+            onProgress?.({ phase: "done", loaded: sorted.length, total: sorted.length });
+            return sorted;
           }
         }
       } catch {
@@ -774,10 +753,7 @@ export class ScribbleFetcher {
     }
 
     let collected = parseTocEntriesFromDoc(firstDoc, baseUrl);
-    const totalCount =
-      expectedTotal ||
-      parseInt(firstDoc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "0", 10) ||
-      collected.length;
+    const totalCount = expectedTotal || readTocCount(firstDoc) || collected.length;
 
     onProgress?.({ phase: "paginate", loaded: collected.length, total: totalCount });
 

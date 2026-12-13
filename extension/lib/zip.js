@@ -16,7 +16,7 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-export function crc32(bytes) {
+function crc32(bytes) {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i++) {
     crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
@@ -24,54 +24,22 @@ export function crc32(bytes) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-async function deflateRaw(bytes) {
-  const cs = new CompressionStream("deflate-raw");
-  const writer = cs.writable.getWriter();
-  writer.write(bytes);
-  writer.close();
-
-  const chunks = [];
-  let total = 0;
-  const reader = cs.readable.getReader();
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
-  }
-
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
+async function transformBytes(bytes, stream) {
+  const output = new Blob([bytes]).stream().pipeThrough(stream);
+  return new Uint8Array(await new Response(output).arrayBuffer());
 }
 
-async function inflateRaw(bytes) {
-  const ds = new DecompressionStream("deflate-raw");
-  const writer = ds.writable.getWriter();
-  writer.write(bytes);
-  writer.close();
+const deflateRaw = (bytes) => transformBytes(bytes, new CompressionStream("deflate-raw"));
+const inflateRaw = (bytes) => transformBytes(bytes, new DecompressionStream("deflate-raw"));
 
-  const chunks = [];
-  let total = 0;
-  const reader = ds.readable.getReader();
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
+function concatBytes(parts) {
+  const result = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0));
+  let cursor = 0;
+  for (const part of parts) {
+    result.set(part, cursor);
+    cursor += part.byteLength;
   }
-
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
+  return result;
 }
 
 function dateToDos(date = new Date()) {
@@ -175,10 +143,7 @@ export class ZipArchive {
       localOffset += localHeaderBytes.byteLength + compLen;
     }
 
-    let centralSize = 0;
-    for (const part of centralParts) {
-      centralSize += part.byteLength;
-    }
+    const centralSize = centralParts.reduce((total, part) => total + part.byteLength, 0);
 
     // End of central directory record (22 bytes)
     const eocd = new ArrayBuffer(22);
@@ -191,22 +156,7 @@ export class ZipArchive {
     ev.setUint32(12, centralSize, true);
     ev.setUint32(16, localOffset, true);
     ev.setUint16(20, 0, true); // Comment length
-    const eocdBytes = new Uint8Array(eocd);
-
-    const totalSize = localOffset + centralSize + eocdBytes.byteLength;
-    const result = new Uint8Array(totalSize);
-    let cursor = 0;
-    for (const part of localParts) {
-      result.set(part, cursor);
-      cursor += part.byteLength;
-    }
-    for (const part of centralParts) {
-      result.set(part, cursor);
-      cursor += part.byteLength;
-    }
-    result.set(eocdBytes, cursor);
-
-    return result;
+    return concatBytes([...localParts, ...centralParts, new Uint8Array(eocd)]);
   }
 }
 

@@ -1,3 +1,5 @@
+import { RUN_CONFIG_KEYS, RUN_STATE_KEYS } from "./lib/run-context.js";
+
 const DNR_RULE_ID = 7701;
 
 let runnerPort = null;
@@ -11,27 +13,71 @@ let pendingRunnerStartDispatched = false;
 let pendingRunnerStartToken = null;
 let startingRunnerRequestToken = null;
 let runnerStartToken = 0;
-let runnerLifecycleQueue = Promise.resolve();
+const queueRunnerLifecycle = createSerialQueue();
 let restoringRunnerStatus = null;
 let runnerStatusRevision = 0;
-let pendingRunnerStop = false;
-let runnerStopStateRestored = false;
-let restoringRunnerStopState = null;
-let runnerStopStateRevision = 0;
-let pendingRunnerVolumeClear = false;
-let runnerVolumeClearRestored = false;
-let restoringRunnerVolumeClear = null;
-let runnerVolumeClearRevision = 0;
+// A Stop or volume clear requested while the runner is unreachable is kept in
+// session storage so it survives a service-worker restart and is replayed.
+const runnerStop = createSessionFlag("backgroundRunnerStopPending");
+const runnerVolumeClear = createSessionFlag("backgroundRunnerVolumeClearPending", {
+  onRestored: (pending) => { if (pending) createRunnerVolumeClearBarrier(); },
+});
 let runnerVolumeClearBarrier = null;
 let resolveRunnerVolumeClearBarrier = null;
 let updateLockState = null;
 let restoringUpdateLock = null;
 let updateLockStateRestored = false;
 let updateLockStateRevision = 0;
-let updateLockMutationQueue = Promise.resolve();
+const queueUpdateLockMutation = createSerialQueue();
 let hasFreshRunnerStatus = false;
 let lastStatusPersistAt = 0;
 let actionBadgeKey = null;
+
+/** Run async operations one at a time, continuing after failures. */
+function createSerialQueue() {
+  let tail = Promise.resolve();
+  return (operation) => {
+    const result = tail.then(operation, operation);
+    tail = result.catch(() => {});
+    return result;
+  };
+}
+
+/**
+ * A boolean persisted in session storage. Local changes bump the revision so a
+ * slower storage read that started earlier cannot overwrite them.
+ */
+function createSessionFlag(key, { onRestored = () => {} } = {}) {
+  const flag = {
+    value: false,
+    restored: false,
+    restoring: null,
+    revision: 0,
+    async restore() {
+      if (!flag.restored && !flag.restoring) {
+        const revision = flag.revision;
+        flag.restoring = chrome.storage.session.get(key)
+          .then((stored) => {
+            if (revision !== flag.revision) return;
+            flag.value = stored[key] === true;
+            flag.restored = true;
+            onRestored(flag.value);
+          })
+          .finally(() => {
+            flag.restoring = null;
+          });
+      }
+      if (flag.restoring) await flag.restoring;
+    },
+    async set(value) {
+      flag.revision += 1;
+      flag.value = value;
+      flag.restored = true;
+      await chrome.storage.session.set({ [key]: value });
+    },
+  };
+  return flag;
+}
 
 async function enableSidePanelOnActionClick() {
   try {
@@ -110,7 +156,7 @@ chrome.runtime.onConnect.addListener((port) => {
       if (message?.type === "RUNNER_STATUS") {
         hasFreshRunnerStatus = true;
         const reportedStatus = message.status || {};
-        const preserveClearedVolumes = pendingRunnerVolumeClear
+        const preserveClearedVolumes = runnerVolumeClear.value
           && Array.isArray(reportedStatus.volumes)
           && reportedStatus.volumes.length > 0;
         const isTerminalStatusForDispatchedRun = pendingRunnerStartDispatched
@@ -130,17 +176,15 @@ chrome.runtime.onConnect.addListener((port) => {
             pendingRunnerStartToken = null;
           }
         }
-        if (pendingRunnerStop) {
+        if (runnerStop.value) {
           if (runnerStatus.running && runnerPort === port) {
             port.postMessage({ type: "STOP_RUN" });
           } else if (!runnerStatus.running) {
-            setPendingRunnerStop(false).catch((err) => console.warn("Failed to clear pending stop request:", err));
+            clearPendingRunnerStop();
           }
         }
         if (preserveClearedVolumes) runnerStatus.volumes = [];
-        persistRunnerStatus(!runnerStatus.running);
-        updateActionBadge(runnerStatus);
-        postToSidePanels({ type: "RUNNER_STATUS", status: runnerStatus });
+        publishRunnerStatus(!runnerStatus.running);
         if (!runnerStatus.running && sidePanelPorts.size === 0) {
           closeOffscreenRunner();
         }
@@ -157,10 +201,10 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onDisconnect.addListener(() => {
       if (runnerPort === port) runnerPort = null;
     });
-    Promise.all([restoreRunnerStatus(), restorePendingRunnerStop(), restorePendingRunnerVolumeClear()]).then(() => {
+    Promise.all([restoreRunnerStatus(), runnerStop.restore(), runnerVolumeClear.restore()]).then(() => {
       if (runnerPort !== port) return;
-      if (pendingRunnerStop) port.postMessage({ type: "STOP_RUN" });
-      if (pendingRunnerVolumeClear) port.postMessage({ type: "CLEAR_VOLUMES" });
+      if (runnerStop.value) port.postMessage({ type: "STOP_RUN" });
+      if (runnerVolumeClear.value) port.postMessage({ type: "CLEAR_VOLUMES" });
       port.postMessage({ type: "GET_RUNNER_STATUS" });
     });
     return;
@@ -172,13 +216,7 @@ chrome.runtime.onConnect.addListener((port) => {
       port.postMessage({ type: "RUNNER_STATUS", status: runnerStatus });
       runnerPort?.postMessage({ type: "GET_RUNNER_STATUS" });
     });
-    restoreUpdateLock().then(() => {
-      port.postMessage({
-        type: "UPDATE_LOCK_STATUS",
-        inProgress: Boolean(updateLockState),
-        expiresAt: updateLockState?.expiresAt || null,
-      });
-    });
+    restoreUpdateLock().then(() => port.postMessage(updateLockStatusMessage()));
     port.onMessage.addListener(async (message) => {
       let ownsPendingRunnerStart = false;
       let startRequestToken = null;
@@ -192,17 +230,17 @@ chrome.runtime.onConnect.addListener((port) => {
           startingRunnerRequestToken = startToken;
           await Promise.all([
             restoreUpdateLock(),
-            restorePendingRunnerStop(),
-            restorePendingRunnerVolumeClear(),
+            runnerStop.restore(),
+            runnerVolumeClear.restore(),
           ]);
           await expireUpdateLockIfNeeded();
           if (startingRunnerRequestToken !== startToken) return;
-          if (pendingRunnerStop) {
+          if (runnerStop.value) {
             if (await chrome.offscreen.hasDocument()) {
               startingRunnerRequestToken = null;
               throw new Error("The previous download is still stopping. Try again shortly.");
             }
-            await setPendingRunnerStop(false);
+            await runnerStop.set(false);
           }
           if (runnerStatus.running || pendingRunnerStart) {
             startingRunnerRequestToken = null;
@@ -213,7 +251,6 @@ chrome.runtime.onConnect.addListener((port) => {
             throw new Error("An extension update is in progress.");
           }
           await restoreRunnerStatus();
-          await restoreUpdateLock();
           await expireUpdateLockIfNeeded();
           if (startingRunnerRequestToken !== startToken) return;
           if (runnerStatus.running || pendingRunnerStart || updateLockState) {
@@ -255,13 +292,11 @@ chrome.runtime.onConnect.addListener((port) => {
             pendingRunnerStart = false;
             pendingRunnerStartToken = null;
             setRunnerStatus({ ...runnerStatus, running: false, detail: "Background start cancelled." });
-            persistRunnerStatus(true);
-            updateActionBadge(runnerStatus);
-            broadcastRunnerStatus();
+            publishRunnerStatus();
             closeOffscreenRunner();
           }
           if (runnerStatus.running || !hasFreshRunnerStatus) {
-            const persistStop = setPendingRunnerStop(true);
+            const persistStop = runnerStop.set(true);
             try {
               if (runnerPort) runnerPort.postMessage({ type: "STOP_RUN" });
             } finally {
@@ -300,9 +335,7 @@ chrome.runtime.onConnect.addListener((port) => {
           pendingRunnerStartDispatched = false;
           pendingRunnerStartToken = null;
           setRunnerStatus({ ...runnerStatus, running: false, detail: err?.message || String(err) });
-          persistRunnerStatus(true);
-          updateActionBadge(runnerStatus);
-          broadcastRunnerStatus();
+          publishRunnerStatus();
         }
         port.postMessage({ type: "CONTROL_ERROR", message: err?.message || String(err) });
       }
@@ -353,63 +386,13 @@ async function closeOffscreenRunner() {
   });
 }
 
-function queueRunnerLifecycle(operation) {
-  const result = runnerLifecycleQueue.then(operation, operation);
-  runnerLifecycleQueue = result.catch(() => {});
-  return result;
-}
-
+// Everything the side panel needs to restore a run's story and settings after reconnecting.
 function getRunnerContext(config = {}, runId = null) {
   const state = config.state || {};
-  const {
-    mode,
-    seriesId,
-    seriesUrl,
-    title,
-    author,
-    coverUrl,
-    description,
-    genres,
-    totalChapters,
-    firstChapterUrl,
-    continueChapterUrl,
-    continueChapterLabel,
-    startBySeriesIndex,
-    startUrl,
-    startLabel,
-    grabAllRemaining,
-    tocEntries,
-  } = state;
   return {
     runId,
-    state: {
-      mode,
-      seriesId,
-      seriesUrl,
-      title,
-      author,
-      coverUrl,
-      description,
-      genres,
-      totalChapters,
-      firstChapterUrl,
-      continueChapterUrl,
-      continueChapterLabel,
-      startBySeriesIndex,
-      startUrl,
-      startLabel,
-      grabAllRemaining,
-      tocEntries,
-    },
-    startNumber: config.startNumber,
-    totalToGrab: config.totalToGrab,
-    chunkSize: config.chunkSize,
-    manualBreaks: config.manualBreaks,
-    skipUrls: config.skipUrls,
-    delaySeconds: config.delaySeconds,
-    options: config.options,
-    titleOverride: config.titleOverride,
-    authorOverride: config.authorOverride,
+    state: Object.fromEntries(RUN_STATE_KEYS.map((key) => [key, state[key]])),
+    ...Object.fromEntries(RUN_CONFIG_KEYS.map((key) => [key, config[key]])),
   };
 }
 
@@ -430,46 +413,11 @@ async function restoreRunnerStatus() {
   await restoringRunnerStatus;
 }
 
-async function restorePendingRunnerStop() {
-  if (!runnerStopStateRestored && !restoringRunnerStopState) {
-    const revision = runnerStopStateRevision;
-    restoringRunnerStopState = chrome.storage.session.get("backgroundRunnerStopPending")
-      .then((stored) => {
-        if (revision !== runnerStopStateRevision) return;
-        pendingRunnerStop = stored.backgroundRunnerStopPending === true;
-        runnerStopStateRestored = true;
-      })
-      .finally(() => {
-        restoringRunnerStopState = null;
-      });
-  }
-  if (restoringRunnerStopState) await restoringRunnerStopState;
-}
-
-async function restorePendingRunnerVolumeClear() {
-  if (!runnerVolumeClearRestored && !restoringRunnerVolumeClear) {
-    const revision = runnerVolumeClearRevision;
-    restoringRunnerVolumeClear = chrome.storage.session.get("backgroundRunnerVolumeClearPending")
-      .then((stored) => {
-        if (revision !== runnerVolumeClearRevision) return;
-        pendingRunnerVolumeClear = stored.backgroundRunnerVolumeClearPending === true;
-        runnerVolumeClearRestored = true;
-        if (pendingRunnerVolumeClear) createRunnerVolumeClearBarrier();
-      })
-      .finally(() => {
-        restoringRunnerVolumeClear = null;
-      });
-  }
-  if (restoringRunnerVolumeClear) await restoringRunnerVolumeClear;
-}
-
 async function setPendingRunnerVolumeClear(pending) {
-  runnerVolumeClearRevision += 1;
-  pendingRunnerVolumeClear = pending;
-  runnerVolumeClearRestored = true;
+  const persisted = runnerVolumeClear.set(pending);
   if (pending) createRunnerVolumeClearBarrier();
   try {
-    await chrome.storage.session.set({ backgroundRunnerVolumeClearPending: pending });
+    await persisted;
   } finally {
     if (!pending) {
       resolveRunnerVolumeClearBarrier?.();
@@ -487,8 +435,8 @@ function createRunnerVolumeClearBarrier() {
 }
 
 async function waitForPendingRunnerVolumeClear() {
-  if (!runnerVolumeClearRestored) await restorePendingRunnerVolumeClear();
-  if (pendingRunnerVolumeClear) {
+  if (!runnerVolumeClear.restored) await runnerVolumeClear.restore();
+  if (runnerVolumeClear.value) {
     createRunnerVolumeClearBarrier();
     await runnerVolumeClearBarrier;
   }
@@ -496,7 +444,7 @@ async function waitForPendingRunnerVolumeClear() {
 
 async function requestRunnerVolumeClear() {
   await restoreRunnerStatus();
-  await restorePendingRunnerVolumeClear();
+  await runnerVolumeClear.restore();
   setRunnerStatus({ ...runnerStatus, volumes: [] });
   await Promise.all([
     chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus }),
@@ -510,21 +458,11 @@ async function requestRunnerVolumeClear() {
   }
 }
 
-async function setPendingRunnerStop(pending) {
-  runnerStopStateRevision += 1;
-  pendingRunnerStop = pending;
-  runnerStopStateRestored = true;
-  await chrome.storage.session.set({ backgroundRunnerStopPending: pending });
+function clearPendingRunnerStop() {
+  runnerStop.set(false).catch((err) => console.warn("Failed to clear pending stop request:", err));
 }
 
-function clearPendingRunnerStop() {
-  runnerStopStateRevision += 1;
-  pendingRunnerStop = false;
-  runnerStopStateRestored = true;
-  chrome.storage.session.set({ backgroundRunnerStopPending: false }).catch((err) => {
-    console.warn("Failed to clear pending stop request:", err);
-  });
-}
+const UPDATE_LOCK_TTL_MS = 10 * 60 * 1000;
 
 async function restoreUpdateLock() {
   if (updateLockStateRestored) return;
@@ -537,14 +475,7 @@ async function restoreUpdateLock() {
         updateLockState = lock?.expiresAt > Date.now() ? lock : null;
         updateLockStateRevision += 1;
         updateLockStateRestored = true;
-        if (!updateLockState && lock) {
-          try {
-            await chrome.storage.session.set({ extensionUpdateLock: null });
-          } catch (err) {
-            console.warn("Failed to clear expired extension update lock:", err);
-          }
-          broadcastUpdateLockStatus();
-        }
+        if (!updateLockState && lock) await persistClearedExpiredLock();
       })
       .finally(() => {
         restoringUpdateLock = null;
@@ -553,49 +484,50 @@ async function restoreUpdateLock() {
   await restoringUpdateLock;
 }
 
-function queueUpdateLockMutation(operation) {
-  const result = updateLockMutationQueue.then(operation, operation);
-  updateLockMutationQueue = result.catch(() => {});
-  return result;
+async function persistClearedExpiredLock() {
+  try {
+    await chrome.storage.session.set({ extensionUpdateLock: null });
+  } catch (err) {
+    console.warn("Failed to clear expired extension update lock:", err);
+  }
+  broadcastUpdateLockStatus();
+}
+
+/** Clear an expired lock. Call only from inside queueUpdateLockMutation. */
+async function expireUpdateLock() {
+  if (!updateLockState || updateLockState.expiresAt > Date.now()) return false;
+  updateLockState = null;
+  updateLockStateRevision += 1;
+  await persistClearedExpiredLock();
+  return true;
+}
+
+/** Store a new lock value and tell every panel. Call only from inside queueUpdateLockMutation. */
+async function writeUpdateLock(lock) {
+  updateLockState = lock;
+  updateLockStateRevision += 1;
+  await chrome.storage.session.set({ extensionUpdateLock: lock });
+  broadcastUpdateLockStatus();
 }
 
 async function expireUpdateLockIfNeeded() {
   await restoreUpdateLock();
-  return queueUpdateLockMutation(async () => {
-    if (!updateLockState || updateLockState.expiresAt > Date.now()) return false;
-    updateLockState = null;
-    updateLockStateRevision += 1;
-    try {
-      await chrome.storage.session.set({ extensionUpdateLock: null });
-    } catch (err) {
-      console.warn("Failed to clear expired extension update lock:", err);
-    }
-    broadcastUpdateLockStatus();
-    return true;
-  });
+  return queueUpdateLockMutation(expireUpdateLock);
 }
 
 async function acquireExtensionUpdateLock(lockId) {
   try {
     await Promise.all([restoreRunnerStatus(), restoreUpdateLock()]);
     return await queueUpdateLockMutation(async () => {
-      if (updateLockState?.expiresAt <= Date.now()) {
-        updateLockState = null;
-        updateLockStateRevision += 1;
-        try {
-          await chrome.storage.session.set({ extensionUpdateLock: null });
-        } catch (err) {
-          console.warn("Failed to clear expired extension update lock:", err);
-        }
-        broadcastUpdateLockStatus();
-      }
+      await expireUpdateLock();
       if (updateLockState && updateLockState.id !== lockId) {
         return { acquired: false, message: "An extension update is already in progress." };
       }
       if (runnerStatus.running || pendingRunnerStart || startingRunnerRequestToken !== null) {
         return { acquired: false, message: "Wait for the current download to finish before updating." };
       }
-      const requestedLock = { id: lockId, expiresAt: Date.now() + 10 * 60 * 1000 };
+      // Written by hand rather than via writeUpdateLock so a failed write can be rolled back.
+      const requestedLock = { id: lockId, expiresAt: Date.now() + UPDATE_LOCK_TTL_MS };
       updateLockState = requestedLock;
       updateLockStateRevision += 1;
       try {
@@ -620,16 +552,10 @@ async function renewExtensionUpdateLock(lockId) {
   return queueUpdateLockMutation(async () => {
     if (!updateLockState || updateLockState.id !== lockId) return false;
     if (updateLockState.expiresAt <= Date.now()) {
-      updateLockState = null;
-      updateLockStateRevision += 1;
-      await chrome.storage.session.set({ extensionUpdateLock: null });
-      broadcastUpdateLockStatus();
+      await writeUpdateLock(null);
       return false;
     }
-    updateLockState = { ...updateLockState, expiresAt: Date.now() + 10 * 60 * 1000 };
-    updateLockStateRevision += 1;
-    await chrome.storage.session.set({ extensionUpdateLock: updateLockState });
-    broadcastUpdateLockStatus();
+    await writeUpdateLock({ ...updateLockState, expiresAt: Date.now() + UPDATE_LOCK_TTL_MS });
     return true;
   });
 }
@@ -638,10 +564,7 @@ async function releaseExtensionUpdateLock(lockId) {
   await restoreUpdateLock();
   return queueUpdateLockMutation(async () => {
     if (!updateLockState || updateLockState.id !== lockId) return;
-    updateLockState = null;
-    updateLockStateRevision += 1;
-    await chrome.storage.session.set({ extensionUpdateLock: null });
-    broadcastUpdateLockStatus();
+    await writeUpdateLock(null);
   });
 }
 
@@ -649,20 +572,20 @@ function clearExtensionUpdateLock() {
   updateLockStateRevision += 1;
   updateLockState = null;
   updateLockStateRestored = true;
-  queueUpdateLockMutation(async () => {
-    updateLockState = null;
-    updateLockStateRevision += 1;
-    await chrome.storage.session.set({ extensionUpdateLock: null });
-    broadcastUpdateLockStatus();
-  }).catch((err) => console.warn("Failed to clear extension update lock:", err));
+  queueUpdateLockMutation(() => writeUpdateLock(null))
+    .catch((err) => console.warn("Failed to clear extension update lock:", err));
 }
 
-function broadcastUpdateLockStatus() {
-  postToSidePanels({
+function updateLockStatusMessage() {
+  return {
     type: "UPDATE_LOCK_STATUS",
     inProgress: Boolean(updateLockState),
     expiresAt: updateLockState?.expiresAt || null,
-  });
+  };
+}
+
+function broadcastUpdateLockStatus() {
+  postToSidePanels(updateLockStatusMessage());
 }
 
 function persistRunnerStatus(force = false) {
@@ -674,6 +597,12 @@ function persistRunnerStatus(force = false) {
 function setRunnerStatus(status) {
   runnerStatus = status;
   runnerStatusRevision += 1;
+}
+
+function publishRunnerStatus(forcePersist = true) {
+  persistRunnerStatus(forcePersist);
+  updateActionBadge(runnerStatus);
+  broadcastRunnerStatus();
 }
 
 function broadcastRunnerStatus() {
@@ -733,15 +662,8 @@ async function downloadBlob(message, responsePort = null) {
 }
 
 function sendDownloadResult(responsePort, message) {
-  if (responsePort?.name !== "background-runner") {
-    try {
-      responsePort?.postMessage(message);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  const destination = runnerPort || responsePort;
+  // A reconnected runner has a new port; send its result there, not to the dead one.
+  const destination = responsePort?.name === "background-runner" ? runnerPort || responsePort : responsePort;
   if (!destination) return false;
   try {
     destination.postMessage(message);

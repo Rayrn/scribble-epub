@@ -3,7 +3,7 @@
  * Outputs clean chapter-level TOC metadata so ElevenReader recognises every chapter title.
  */
 
-import { cleanChapterToXhtml, escapeXml } from "./cleaner.js";
+import { cleanChapterToXhtml, escapeXml, xhtmlDocument } from "./cleaner.js";
 import { extractChapterNumberFromTitle } from "./scribblehub.js";
 import { ZipArchive } from "./zip.js";
 
@@ -70,13 +70,13 @@ function padChapterNum(num, width = 4) {
   return String(Math.max(0, Math.floor(num))).padStart(width, "0");
 }
 
-function boundaryWindow(chunkSize) {
-  return Math.min(MAX_BOUNDARY_WINDOW, Math.floor(Math.max(1, chunkSize) / 2));
+function normaliseChunkSize(chunkSize) {
+  return Math.max(1, Math.floor(Number(chunkSize) || 100));
 }
 
+/** How far a title-aware split may move from the requested chunk size. */
 export function getVolumeBoundaryWindow(chunkSize = 100) {
-  const safeChunk = Math.max(1, Math.floor(Number(chunkSize) || 100));
-  return boundaryWindow(safeChunk);
+  return Math.min(MAX_BOUNDARY_WINDOW, Math.floor(normaliseChunkSize(chunkSize) / 2));
 }
 
 function getTitleBoundary(chapters, cutIndex) {
@@ -119,8 +119,8 @@ function findSuggestedCut(chapters, target, window, startOffset = 0) {
 
 /** Suggest split positions after scanning titles, falling back to the requested size. */
 export function discoverVolumeBoundarySuggestions(chapters, { chunkSize = 100 } = {}) {
-  const safeChunk = Math.max(1, Math.floor(Number(chunkSize) || 100));
-  const window = boundaryWindow(safeChunk);
+  const safeChunk = normaliseChunkSize(chunkSize);
+  const window = getVolumeBoundaryWindow(safeChunk);
   const suggestions = [];
   let offset = 0;
   while (offset + safeChunk < chapters.length) {
@@ -150,13 +150,13 @@ export function chunkChaptersIntoVolumes(
     manualBreaks = [],
   } = {}
 ) {
-  const safeChunk = Math.max(1, Math.floor(Number(chunkSize) || 100));
+  const safeChunk = normaliseChunkSize(chunkSize);
   const baseStart = Math.max(1, Math.floor(Number(startNumber) || 1));
   const totalSpanEnd = baseStart + chapters.length - 1;
   const padWidth = Math.max(4, String(totalSpanEnd).length);
   const cleanSeries = sanitizeFilename(seriesTitle);
 
-  const windows = boundaryWindow(safeChunk);
+  const windows = getVolumeBoundaryWindow(safeChunk);
   const requestedBreaks = [...new Set(manualBreaks.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
   const volumes = [];
   let offset = 0;
@@ -284,22 +284,16 @@ export async function buildEpubBytes({
       properties: "cover-image",
     });
 
-    const coverXhtml = [
-      '<?xml version="1.0" encoding="utf-8"?>',
-      "<!DOCTYPE html>",
-      `<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${safeLang}" lang="${safeLang}">`,
-      "<head>",
-      '  <meta charset="utf-8" />',
-      `  <title>Cover</title>`,
-      '  <link rel="stylesheet" type="text/css" href="styles.css" />',
-      "</head>",
-      "<body>",
-      '  <div class="cover-wrap">',
-      `    <img src="${coverImgHref}" alt="${safeBookTitle}" />`,
-      "  </div>",
-      "</body>",
-      "</html>",
-    ].join("\n");
+    const coverXhtml = xhtmlDocument({
+      lang: language,
+      title: "Cover",
+      stylesheetHref: "styles.css",
+      bodyLines: [
+        '  <div class="cover-wrap">',
+        `    <img src="${coverImgHref}" alt="${safeBookTitle}" />`,
+        "  </div>",
+      ],
+    });
 
     zip.add("OEBPS/cover.xhtml", coverXhtml);
     manifestItems.push({
@@ -342,27 +336,22 @@ export async function buildEpubBytes({
   });
 
   // 6. EPUB 3 Navigation Document (`nav.xhtml`)
-  const navXhtml = [
-    '<?xml version="1.0" encoding="utf-8"?>',
-    "<!DOCTYPE html>",
-    `<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}">`,
-    "<head>",
-    '  <meta charset="utf-8" />',
-    "  <title>Table of Contents</title>",
-    '  <link rel="stylesheet" type="text/css" href="styles.css" />',
-    "</head>",
-    "<body>",
-    '  <nav epub:type="toc" id="toc">',
-    `    <h1>${safeBookTitle}</h1>`,
-    "    <ol>",
-    ...chapterNavEntries.map(
-      (entry) => `      <li><a href="${escapeXml(entry.href)}">${escapeXml(entry.title)}</a></li>`
-    ),
-    "    </ol>",
-    "  </nav>",
-    "</body>",
-    "</html>",
-  ].join("\n");
+  const navXhtml = xhtmlDocument({
+    lang: language,
+    title: "Table of Contents",
+    stylesheetHref: "styles.css",
+    epubNamespace: true,
+    bodyLines: [
+      '  <nav epub:type="toc" id="toc">',
+      `    <h1>${safeBookTitle}</h1>`,
+      "    <ol>",
+      ...chapterNavEntries.map(
+        (entry) => `      <li><a href="${escapeXml(entry.href)}">${escapeXml(entry.title)}</a></li>`
+      ),
+      "    </ol>",
+      "  </nav>",
+    ],
+  });
   zip.add("OEBPS/nav.xhtml", navXhtml);
 
   // 7. EPUB 2 NCX Table of Contents (`toc.ncx`) for maximum reader compatibility

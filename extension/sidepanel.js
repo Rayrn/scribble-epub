@@ -17,7 +17,6 @@ import {
   ScribbleFetcher,
   classifyScribbleUrl,
   extractChapterNumberFromTitle,
-  normalizeTocOldestFirst,
   parseChapterDocument,
   parseSeriesDocument,
 } from "./lib/scribblehub.js";
@@ -32,6 +31,13 @@ import {
   resetRunnerSeriesState,
   restoreContextForNewRunnerRun,
 } from "./lib/runner-panel-state.js";
+import {
+  MAX_CHAPTERS_PER_RUN,
+  buildVolumeEpub,
+  createChapterSkipMatcher,
+  formatDuration,
+} from "./lib/run-controller.js";
+import { RUN_STATE_KEYS } from "./lib/run-context.js";
 
 const pendingDownloads = new Map();
 const SKIPPED_CHAPTERS_STORAGE_KEY = "skippedChapterUrlsBySeries";
@@ -50,20 +56,28 @@ let remoteUpdateExpiryTimer = null;
 let updateLockRequestId = 0;
 const pendingUpdateLockRequests = new Map();
 
-function rejectPendingDownloads(reason) {
-  for (const [requestId, pending] of pendingDownloads) {
+function rejectPendingRequests(pendingRequests, reason) {
+  for (const [requestId, pending] of pendingRequests) {
     clearTimeout(pending.timeoutId);
-    pendingDownloads.delete(requestId);
+    pendingRequests.delete(requestId);
     pending.reject(new Error(reason));
   }
 }
 
-function rejectPendingUpdateLockRequests(reason) {
-  for (const [requestId, pending] of pendingUpdateLockRequests) {
-    clearTimeout(pending.timeoutId);
-    pendingUpdateLockRequests.delete(requestId);
-    pending.reject(new Error(reason));
-  }
+/** Post a request to the background worker and settle it from its matching result message. */
+function sendPendingRequest(pendingRequests, requestId, message, { timeoutMs, timeoutMessage, unavailableMessage, details = {} }) {
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      pendingRequests.delete(requestId);
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    pendingRequests.set(requestId, { resolve, reject, timeoutId, ...details });
+    if (!postContextMessage(message)) {
+      pendingRequests.delete(requestId);
+      clearTimeout(timeoutId);
+      reject(new Error(unavailableMessage));
+    }
+  });
 }
 
 const contextConnection = createReconnectingPort({
@@ -116,14 +130,10 @@ const contextConnection = createReconnectingPort({
     if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
   },
   onDisconnect: () => {
-    rejectPendingDownloads("The background connection closed. Try saving the EPUB again.");
-    rejectPendingUpdateLockRequests("The background connection closed. Try updating again.");
+    rejectPendingRequests(pendingDownloads, "The background connection closed. Try saving the EPUB again.");
+    rejectPendingRequests(pendingUpdateLockRequests, "The background connection closed. Try updating again.");
   },
 });
-
-function connectContextPort() {
-  return contextConnection.connect();
-}
 
 function postContextMessage(message, options) {
   return contextConnection.post(message, options);
@@ -141,22 +151,7 @@ function scheduleUpdateLockRenewal() {
   updateLockRenewalTimer?.unref?.();
 }
 
-connectContextPort();
-
-function formatEtaDuration(ms) {
-  const totalSec = Math.max(0, Math.round(ms / 1000));
-  if (totalSec < 60) return `${totalSec}s`;
-  const hours = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  if (hours > 0) {
-    return `${hours}h ${String(mins).padStart(2, "0")}m`;
-  }
-  if (mins >= 10 || secs === 0) {
-    return `${mins}m`;
-  }
-  return `${mins}m ${String(secs).padStart(2, "0")}s`;
-}
+contextConnection.connect();
 
 const cache = new ChapterCache();
 const fetcher = new ScribbleFetcher({
@@ -221,17 +216,11 @@ function syncUpdateButtonDisabledState() {
 function requestExtensionUpdateLock() {
   const requestId = ++updateLockRequestId;
   const lockId = `${Date.now()}-${Math.random().toString(36).slice(2)}-${requestId}`;
-  return new Promise((resolve, reject) => {
-    const timeoutId = setTimeout(() => {
-      pendingUpdateLockRequests.delete(requestId);
-      reject(new Error("Timed out while reserving the extension for updating."));
-    }, 10000);
-    pendingUpdateLockRequests.set(requestId, { resolve, reject, timeoutId, lockId });
-    if (!postContextMessage({ type: "UPDATE_LOCK_START", requestId, lockId })) {
-      pendingUpdateLockRequests.delete(requestId);
-      clearTimeout(timeoutId);
-      reject(new Error("The background connection is unavailable. Try again."));
-    }
+  return sendPendingRequest(pendingUpdateLockRequests, requestId, { type: "UPDATE_LOCK_START", requestId, lockId }, {
+    timeoutMs: 10000,
+    timeoutMessage: "Timed out while reserving the extension for updating.",
+    unavailableMessage: "The background connection is unavailable. Try again.",
+    details: { lockId },
   });
 }
 
@@ -293,6 +282,33 @@ function applyRemoteRunStatus(status) {
 
 const $ = (id) => document.getElementById(id);
 
+const readPositiveInt = (id, fallback) => Math.max(1, parseInt($(id).value, 10) || fallback);
+const getStartNumber = () => readPositiveInt("startNumberInput", 1);
+const getTotalToGrab = () => readPositiveInt("totalToGrabInput", 100);
+const getChunkSize = () => readPositiveInt("chunkSizeInput", 100);
+const getDelaySeconds = () => Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5);
+/** The most chapters the current grab can cover. */
+const getSelectionLimit = () => (state.grabAllRemaining ? MAX_CHAPTERS_PER_RUN : getTotalToGrab());
+
+/** The user's title and author edits, which override fetched metadata when set. */
+function readMetadataInputs() {
+  return { title: $("titleInput").value.trim(), author: $("authorInput").value.trim() };
+}
+
+function metadataOverrides() {
+  const { title, author } = readMetadataInputs();
+  return { titleOverride: title, authorOverride: author };
+}
+
+function readEpubOptions() {
+  return {
+    removeAuthorNotes: $("optRemoveAuthorNotes").checked,
+    cleanDividers: $("optCleanDividers").checked,
+    flattenTables: $("optFlattenTables").checked,
+    includeCover: $("optIncludeCover").checked,
+  };
+}
+
 const PREF_DEFAULTS = {
   chunkSize: 100,
   totalToGrab: 100,
@@ -321,13 +337,10 @@ async function loadPrefs() {
 
 async function savePrefs() {
   const prefs = {
-    chunkSize: Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100),
-    totalToGrab: Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100),
-    delaySeconds: Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5),
-    removeAuthorNotes: $("optRemoveAuthorNotes").checked,
-    cleanDividers: $("optCleanDividers").checked,
-    flattenTables: $("optFlattenTables").checked,
-    includeCover: $("optIncludeCover").checked,
+    chunkSize: getChunkSize(),
+    totalToGrab: getTotalToGrab(),
+    delaySeconds: getDelaySeconds(),
+    ...readEpubOptions(),
   };
   fetcher.setDelayMs(prefs.delaySeconds * 1000);
   try {
@@ -335,16 +348,6 @@ async function savePrefs() {
   } catch {
     // Non-fatal
   }
-}
-
-function getCleanerOptions() {
-  return {
-    removeAuthorNotes: $("optRemoveAuthorNotes").checked,
-    cleanDividersForTts: $("optCleanDividers").checked,
-    flattenTablesForTts: $("optFlattenTables").checked,
-    dedupeTitleHeading: true,
-    unwrapSpoilers: true,
-  };
 }
 
 function getManualVolumeBreaks(maxChapters, { ignoreOutOfRange = false } = {}) {
@@ -358,7 +361,7 @@ function getManualVolumeBreaks(maxChapters, { ignoreOutOfRange = false } = {}) {
   const breaks = [...parsed]
     .filter((value) => !ignoreOutOfRange || value <= maxChapters)
     .sort((a, b) => a - b);
-  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const chunkSize = getChunkSize();
   const maxSpan = chunkSize + getVolumeBoundaryWindow(chunkSize);
   if (breaks.some((value, index) => value > maxChapters || value - (breaks[index - 1] || 0) > maxSpan)) {
     showBanner(`Each split must be within ${maxSpan} chapters of the previous split and within this grab.`, "error");
@@ -377,9 +380,7 @@ function getCachedChapterIndex(entry, chapters) {
 }
 
 function mapManualBreaksToCachedChapters(chapters) {
-  const selectionLimit = state.grabAllRemaining
-    ? 5000
-    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+  const selectionLimit = getSelectionLimit();
   const breaks = getManualVolumeBreaks(selectionLimit, { ignoreOutOfRange: true });
   if (breaks == null || breaks.length === 0) return breaks;
 
@@ -405,18 +406,14 @@ function autoDiscoverVolumeBoundaries() {
   const startIndex = startUrlIndex >= 0
     ? startUrlIndex
     : state.startBySeriesIndex
-      ? Math.max(0, Math.max(1, parseInt($("startNumberInput").value, 10) || 1) - 1)
+      ? getStartNumber() - 1
       : -1;
   if (startIndex < 0) {
     showBanner("The selected starting chapter is not in the loaded chapter list. Choose it from the list, then scan again.", "info");
     return;
   }
-  const requested = state.grabAllRemaining
-    ? Math.min(5000, state.tocEntries.length - startIndex)
-    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
-  const chapters = state.tocEntries.slice(startIndex, startIndex + requested);
-  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
-  const suggestions = discoverVolumeBoundarySuggestions(chapters, { chunkSize });
+  const chapters = state.tocEntries.slice(startIndex, startIndex + getSelectionLimit());
+  const suggestions = discoverVolumeBoundarySuggestions(chapters, { chunkSize: getChunkSize() });
   $("volumeBreaksInput").value = suggestions.map(({ afterIndex }) => afterIndex).join(", ");
   $("volumeBoundaryPreview").textContent = suggestions.length
     ? suggestions.map(({ afterIndex, title, type }, index) => {
@@ -447,26 +444,24 @@ function showBanner(message, kind = "info") {
 }
 
 function updateVolumePreviewHint() {
-  const startNum = Math.max(1, parseInt($("startNumberInput").value, 10) || 1);
-  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const startNum = getStartNumber();
+  const chunkSize = getChunkSize();
+  const maxVolumeSize = chunkSize + getVolumeBoundaryWindow(chunkSize);
   const grabCount = state.grabAllRemaining
     ? state.totalChapters
       ? Math.max(1, state.totalChapters - startNum + 1)
       : null
-    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+    : getTotalToGrab();
 
   if (grabCount == null) {
-    const maxVolumeSize = chunkSize + getVolumeBoundaryWindow(chunkSize);
     $("volumePreviewHint").textContent = `Will fetch all remaining chapters from Ch. ${startNum} onwards in EPUBs around ${chunkSize} chapters each (up to ${maxVolumeSize})`;
     return;
   }
 
   const volCount = Math.ceil(grabCount / chunkSize);
-  const maxVolumeSize = chunkSize + getVolumeBoundaryWindow(chunkSize);
   const endNum = startNum + grabCount - 1;
-  const delaySec = Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5);
-  const estMs = Math.max(0, grabCount - 1) * (delaySec * 1000 + 650) + 800;
-  $("volumePreviewHint").textContent = `About ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatEtaDuration(estMs)} uncached`;
+  const estMs = Math.max(0, grabCount - 1) * (getDelaySeconds() * 1000 + 650) + 800;
+  $("volumePreviewHint").textContent = `About ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
 }
 
 async function refreshCacheBadges() {
@@ -750,6 +745,30 @@ async function handleClearSelectedCache() {
   showBanner(`Cleared ${removed} selected cached chapter(s).`, "info");
 }
 
+/** Select a start chapter and the start-mode chip that chose it. */
+function chooseStartPoint(mode, startBySeriesIndex, point) {
+  setActiveStartMode(mode);
+  state.startBySeriesIndex = startBySeriesIndex;
+  setStartPoint(point);
+}
+
+/** Start at the oldest chapter; without a known URL the runner resolves it from the TOC. */
+function firstChapterStart(url) {
+  return {
+    url,
+    label: url ? "Chapter 1 (First Chapter)" : "Chapter #1 (resolved from TOC on start)",
+    startNumber: 1,
+  };
+}
+
+function startFromNewestCachedChapter(chapter) {
+  chooseStartPoint("cached", false, {
+    url: chapter.url,
+    label: chapter.title || `Chapter ${chapter.chapterId}`,
+    startNumber: getCachedChapterStartNumber(chapter),
+  });
+}
+
 function setStartPoint({ url, label, startNumber = null }) {
   markVolumeBoundarySuggestionsStale();
   state.startUrl = url;
@@ -813,6 +832,14 @@ function renderStoryState() {
   refreshCacheBadges();
 }
 
+/** Clear cache selections and split edits that belonged to the previous story. */
+function clearStoryScopedInputs() {
+  selectedCacheChapterIds.clear();
+  $("cacheChapterFilterInput").value = "";
+  $("volumeBreaksInput").value = "";
+  $("volumeBoundaryPreview").textContent = "";
+}
+
 function restoreRunnerContext(context) {
   const runState = context?.state;
   if (!runState?.seriesId) return;
@@ -822,19 +849,12 @@ function restoreRunnerContext(context) {
   if (seriesChanged && state.abortController) return;
   if (seriesChanged) {
     resetRunnerSeriesState(state);
-    selectedCacheChapterIds.clear();
-    $("cacheChapterFilterInput").value = "";
-    $("volumeBreaksInput").value = "";
-    $("volumeBoundaryPreview").textContent = "";
+    clearStoryScopedInputs();
     state.skippedChapterUrls = new Set();
     markSkippedChapterSelectionChanged();
     $("tocPickerWrap").hidden = true;
   }
-  for (const key of [
-    "mode", "seriesId", "seriesUrl", "title", "author", "coverUrl", "description", "genres",
-    "totalChapters", "firstChapterUrl", "continueChapterUrl", "continueChapterLabel",
-    "tocEntries", "startBySeriesIndex", "startUrl", "startLabel", "grabAllRemaining",
-  ]) {
+  for (const key of RUN_STATE_KEYS) {
     if (Object.hasOwn(runState, key)) state[key] = runState[key];
   }
   $("startNumberInput").value = context.startNumber || 1;
@@ -890,18 +910,17 @@ function restoreRunnerContext(context) {
   }
 }
 
+function filterTocEntries(filterText) {
+  const needle = filterText.trim().toLowerCase();
+  return state.tocEntries.filter((entry) =>
+    !needle || String(entry.title || "").toLowerCase().includes(needle) || String(entry.index).includes(needle)
+  );
+}
+
 function renderTocDropdown(filterText = "") {
   const select = $("tocStartSelect");
   select.innerHTML = "";
-  const needle = filterText.trim().toLowerCase();
-
-  const filtered = state.tocEntries.filter((entry) => {
-    if (!needle) return true;
-    return (
-      entry.title.toLowerCase().includes(needle) ||
-      String(entry.index).includes(needle)
-    );
-  });
+  const filtered = filterTocEntries(filterText);
 
   for (const entry of filtered) {
     const opt = document.createElement("option");
@@ -916,9 +935,7 @@ function renderTocDropdown(filterText = "") {
   if (filtered.length > 0 && !filtered.some((e) => e.url === state.startUrl)) {
     const firstMatch = filtered[0];
     select.value = String(firstMatch.index - 1);
-    setActiveStartMode(null);
-    state.startBySeriesIndex = false;
-    setStartPoint({
+    chooseStartPoint(null, false, {
       url: firstMatch.url,
       label: `#${firstMatch.index} — ${firstMatch.title}`,
       startNumber: firstMatch.index,
@@ -987,7 +1004,6 @@ async function saveSkippedChapterUrls() {
 
 function renderSkippedChapterList() {
   const list = $("skipChapterList");
-  const needle = $("skipChapterFilterInput").value.trim().toLowerCase();
   list.replaceChildren();
   $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
   if (state.tocEntries.length === 0) {
@@ -998,9 +1014,7 @@ function renderSkippedChapterList() {
     return;
   }
 
-  const filtered = state.tocEntries.filter((entry) =>
-    !needle || String(entry.title || "").toLowerCase().includes(needle) || String(entry.index).includes(needle)
-  );
+  const filtered = filterTocEntries($("skipChapterFilterInput").value);
   for (const entry of filtered) {
     const row = document.createElement("label");
     row.className = "cache-chapter-row";
@@ -1038,7 +1052,6 @@ function isCurrentIdleInspection(generation) {
 async function applyParsedDocument(doc, url, rawHtml = null, tabId = null, inspectionGeneration = null) {
   const generation = inspectionGeneration ?? ++tabInspectionGeneration;
   if (!isCurrentIdleInspection(generation)) return;
-  if (state.running || runnerStatus?.running) return;
   const previousSeriesId = state.seriesId;
   const info = classifyScribbleUrl(url);
   if (info.kind === "other") {
@@ -1048,7 +1061,6 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null, inspe
 
   showBanner("");
   state.activeTabId = tabId;
-  state.activeTabRawUrl = url;
   state.activeTabUrl = info.canonicalUrl;
   state.activeTabHtml = rawHtml;
   state.tocEntries = [];
@@ -1091,29 +1103,9 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null, inspe
     }
 
     if (newestCachedChapter) {
-      setActiveStartMode("cached");
-      state.startBySeriesIndex = false;
-      setStartPoint({
-        url: newestCachedChapter.url,
-        label: newestCachedChapter.title || `Chapter ${newestCachedChapter.chapterId}`,
-        startNumber: getCachedChapterStartNumber(newestCachedChapter),
-      });
+      startFromNewestCachedChapter(newestCachedChapter);
     } else {
-      setActiveStartMode("first");
-      state.startBySeriesIndex = true;
-      if (state.firstChapterUrl) {
-        setStartPoint({
-          url: state.firstChapterUrl,
-          label: "Chapter 1 (First Chapter)",
-          startNumber: 1,
-        });
-      } else {
-        setStartPoint({
-          url: null,
-          label: "Chapter #1 (resolved from TOC on start)",
-          startNumber: 1,
-        });
-      }
+      chooseStartPoint("first", true, firstChapterStart(state.firstChapterUrl || null));
     }
   } else if (info.kind === "chapter") {
     const parsedCh = parseChapterDocument(doc, info.canonicalUrl);
@@ -1147,11 +1139,8 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null, inspe
   }
 
   if (previousSeriesId !== state.seriesId) {
-    selectedCacheChapterIds.clear();
-    $("cacheChapterFilterInput").value = "";
+    clearStoryScopedInputs();
     $("skipChapterFilterInput").value = "";
-    $("volumeBreaksInput").value = "";
-    $("volumeBoundaryPreview").textContent = "";
   }
   await loadSkippedChapterUrls(state.seriesId, generation);
   if (!isCurrentIdleInspection(generation)) return;
@@ -1218,20 +1207,10 @@ async function triggerBrowserDownload(epubBytes, filename) {
 
 function requestBackgroundDownload(url, filename, saveAs) {
   const requestId = ++downloadRequestId;
-  return new Promise((resolve, reject) => {
-    const timeoutId = setTimeout(() => {
-      pendingDownloads.delete(requestId);
-      reject(new Error("The browser download request timed out."));
-    }, 120000);
-    pendingDownloads.set(requestId, { resolve, reject, timeoutId });
-    const sent = postContextMessage(
-      { type: "DOWNLOAD", requestId, url, filename, saveAs },
-    );
-    if (!sent) {
-      clearTimeout(timeoutId);
-      pendingDownloads.delete(requestId);
-      reject(new Error("The background download service is unavailable."));
-    }
+  return sendPendingRequest(pendingDownloads, requestId, { type: "DOWNLOAD", requestId, url, filename, saveAs }, {
+    timeoutMs: 120000,
+    timeoutMessage: "The browser download request timed out.",
+    unavailableMessage: "The background download service is unavailable.",
   });
 }
 
@@ -1288,61 +1267,30 @@ async function maybeFetchCoverBytes(signal) {
 }
 
 async function emitVolume(volumeDescriptor, coverAsset) {
-  const includedChapters = volumeDescriptor.chapters.filter((chapter) => !chapter.omitFromEpub);
-  if (includedChapters.length === 0) return false;
-  const epubBytes = await buildEpubBytes({
-    title: volumeDescriptor.bookTitle,
-    seriesTitle: $("titleInput").value.trim() || state.title || "Untitled Series",
-    volumeIndex: volumeDescriptor.volumeIndex,
-    author: $("authorInput").value.trim() || state.author || "Unknown Author",
-    description: state.description,
-    genres: state.genres,
-    language: "en",
+  const epubBytes = await buildVolumeEpub(volumeDescriptor, {
+    state,
+    config: { ...metadataOverrides(), options: readEpubOptions() },
     cover: coverAsset,
-    chapters: includedChapters,
-    cleanerOptions: getCleanerOptions(),
+    buildEpub: buildEpubBytes,
   });
+  if (!epubBytes) return false;
   await triggerBrowserDownload(epubBytes, volumeDescriptor.filename);
   return true;
 }
 
 function buildBackgroundRunConfig() {
-  const enteredTitle = $("titleInput").value.trim();
-  const enteredAuthor = $("authorInput").value.trim();
+  const { title: enteredTitle, author: enteredAuthor } = readMetadataInputs();
   return {
-    state: {
-      mode: state.mode,
-      seriesId: state.seriesId,
-      seriesUrl: state.seriesUrl,
-      title: state.title,
-      author: state.author,
-      coverUrl: state.coverUrl,
-      description: state.description,
-      genres: state.genres,
-      totalChapters: state.totalChapters,
-      firstChapterUrl: state.firstChapterUrl,
-      continueChapterUrl: state.continueChapterUrl,
-      continueChapterLabel: state.continueChapterLabel,
-      tocEntries: state.tocEntries,
-      startBySeriesIndex: state.startBySeriesIndex,
-      startUrl: state.startUrl,
-      startLabel: state.startLabel,
-      grabAllRemaining: state.grabAllRemaining,
-    },
+    state: Object.fromEntries(RUN_STATE_KEYS.map((key) => [key, state[key]])),
     titleOverride: enteredTitle && enteredTitle !== state.title ? enteredTitle : "",
     authorOverride: enteredAuthor && enteredAuthor !== state.author ? enteredAuthor : "",
-    startNumber: Math.max(1, parseInt($("startNumberInput").value, 10) || 1),
-    totalToGrab: Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100),
-    chunkSize: Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100),
+    startNumber: getStartNumber(),
+    totalToGrab: getTotalToGrab(),
+    chunkSize: getChunkSize(),
     skipUrls: [...state.skippedChapterUrls],
-    manualBreaks: getManualVolumeBreaks(state.grabAllRemaining ? 5000 : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100)) || [],
-    delaySeconds: Math.max(2, parseFloat($("delaySecondsInput").value) || 7.5),
-    options: {
-      removeAuthorNotes: $("optRemoveAuthorNotes").checked,
-      cleanDividers: $("optCleanDividers").checked,
-      flattenTables: $("optFlattenTables").checked,
-      includeCover: $("optIncludeCover").checked,
-    },
+    manualBreaks: getManualVolumeBreaks(getSelectionLimit()) || [],
+    delaySeconds: getDelaySeconds(),
+    options: readEpubOptions(),
   };
 }
 
@@ -1352,10 +1300,7 @@ async function launchBackgroundRun() {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
   }
-  const requestedChapters = state.grabAllRemaining
-    ? 5000
-    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
-  if (getManualVolumeBreaks(requestedChapters) === null) return;
+  if (getManualVolumeBreaks(getSelectionLimit()) === null) return;
   const requestedSeriesId = state.seriesId;
   try {
     if (!(await waitForSkippedChapterState(requestedSeriesId))) {
@@ -1366,10 +1311,8 @@ async function launchBackgroundRun() {
     showBanner(`Could not load or save skipped chapter selections: ${err.message}`, "error");
     return;
   }
-  const currentRequestedChapters = state.grabAllRemaining
-    ? 5000
-    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
-  if (getManualVolumeBreaks(currentRequestedChapters) === null) return;
+  // Split positions can be edited while skip settings settle, so validate them again.
+  if (getManualVolumeBreaks(getSelectionLimit()) === null) return;
   const config = JSON.parse(JSON.stringify(buildBackgroundRunConfig()));
   const seriesId = config.state.seriesId;
   const selectionRevision = skippedChapterSelectionRevision;
@@ -1525,17 +1468,11 @@ async function handleRepackCached() {
       (a, b) => (Number(a.chapterId) || 0) - (Number(b.chapterId) || 0)
     );
   }
-  const skippedChapterIds = new Set(state.tocEntries
-    .filter((entry) => state.skippedChapterUrls.has(entry.url) && entry.chapterId)
-    .map((entry) => `${entry.seriesId || state.seriesId}:${entry.chapterId}`));
-  ordered = ordered.map((chapter) => ({
-    ...chapter,
-    omitFromEpub: state.skippedChapterUrls.has(chapter.url) ||
-      (chapter.chapterId && skippedChapterIds.has(`${chapter.seriesId || state.seriesId}:${chapter.chapterId}`)),
-  }));
+  const isSkipped = createChapterSkipMatcher(state.tocEntries, [...state.skippedChapterUrls], state.seriesId);
+  ordered = ordered.map((chapter) => ({ ...chapter, omitFromEpub: isSkipped(chapter) }));
   const skippedCount = ordered.filter((chapter) => chapter.omitFromEpub).length;
 
-  const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const chunkSize = getChunkSize();
   // Split positions are relative to the selected grab, while a re-pack may
   // include older or newer cached chapters. Map each cut by chapter identity.
   const manualBreaks = mapManualBreaksToCachedChapters(ordered);
@@ -1544,7 +1481,7 @@ async function handleRepackCached() {
   const volumes = chunkChaptersIntoVolumes(ordered, {
     chunkSize,
     startNumber: firstNum,
-    seriesTitle: $("titleInput").value.trim() || state.title || "Series",
+    seriesTitle: readMetadataInputs().title || state.title || "Series",
     manualBreaks,
   });
 
@@ -1655,36 +1592,19 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
 });
 
 $("useFirstChBtn").addEventListener("click", () => {
-  setActiveStartMode("first");
-  state.startBySeriesIndex = true;
-  const firstUrl = state.firstChapterUrl || state.tocEntries[0]?.url || null;
-  setStartPoint({
-    url: firstUrl,
-    label: firstUrl ? "Chapter 1 (First Chapter)" : "Chapter #1 (resolved from TOC on start)",
-    startNumber: 1,
-  });
+  chooseStartPoint("first", true, firstChapterStart(state.firstChapterUrl || state.tocEntries[0]?.url || null));
 });
 
 $("useContinueChBtn").addEventListener("click", () => {
   if (!state.continueChapterUrl) return;
-  setActiveStartMode("continue");
-  state.startBySeriesIndex = false;
-  setStartPoint({
+  chooseStartPoint("continue", false, {
     url: state.continueChapterUrl,
     label: state.continueChapterLabel || "Continue Reading",
   });
 });
 
 $("useCachedChBtn").addEventListener("click", () => {
-  const chapter = state.newestCachedChapter;
-  if (!chapter) return;
-  setActiveStartMode("cached");
-  state.startBySeriesIndex = false;
-  setStartPoint({
-    url: chapter.url,
-    label: chapter.title || `Chapter ${chapter.chapterId}`,
-    startNumber: getCachedChapterStartNumber(chapter),
-  });
+  if (state.newestCachedChapter) startFromNewestCachedChapter(state.newestCachedChapter);
 });
 
 $("loadFullTocBtn").addEventListener("click", handleLoadFullToc);
@@ -1731,9 +1651,7 @@ $("tocStartSelect").addEventListener("change", (e) => {
   const idx = parseInt(e.target.value, 10);
   const entry = state.tocEntries[idx];
   if (entry) {
-    setActiveStartMode(null);
-    state.startBySeriesIndex = false;
-    setStartPoint({
+    chooseStartPoint(null, false, {
       url: entry.url,
       label: `#${entry.index} — ${entry.title}`,
       startNumber: entry.index,
@@ -1754,9 +1672,7 @@ $("applyCustomStartBtn").addEventListener("click", () => {
     return;
   }
   showBanner("");
-  setActiveStartMode(null);
-  state.startBySeriesIndex = false;
-  setStartPoint({
+  chooseStartPoint(null, false, {
     url: info.canonicalUrl,
     label: `Custom chapter (${info.chapterId})`,
   });
@@ -1799,7 +1715,7 @@ for (const id of [
     if (id === "startNumberInput" && state.mode === "series") {
       state.startBySeriesIndex = true;
       setActiveStartMode(null);
-      const targetNum = Math.max(1, parseInt($("startNumberInput").value, 10) || 1);
+      const targetNum = getStartNumber();
       if (targetNum === 1 && state.firstChapterUrl) {
         $("startChapterLabel").textContent = "Chapter 1 (First Chapter)";
         state.startUrl = state.firstChapterUrl;

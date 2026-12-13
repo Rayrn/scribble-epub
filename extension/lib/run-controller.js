@@ -13,7 +13,10 @@ import {
   parseSeriesDocument,
 } from "./scribblehub.js";
 
-function formatDuration(ms) {
+/** Most chapters a single "all remaining" run or selection may cover. */
+export const MAX_CHAPTERS_PER_RUN = 5000;
+
+export function formatDuration(ms) {
   const seconds = Math.max(0, Math.round(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
   const hours = Math.floor(seconds / 3600);
@@ -30,6 +33,48 @@ export function resolveEpubMetadata(state, config) {
     seriesTitle: config.titleOverride || state.title || "Untitled Series",
     author: config.authorOverride || state.author || "Unknown Author",
   };
+}
+
+export function toCleanerOptions(options = {}) {
+  return {
+    removeAuthorNotes: options.removeAuthorNotes,
+    cleanDividersForTts: options.cleanDividers,
+    flattenTablesForTts: options.flattenTables,
+    dedupeTitleHeading: true,
+    unwrapSpoilers: true,
+  };
+}
+
+/**
+ * Match chapters selected for omission. A cached chapter URL can differ from its
+ * TOC URL, so selected TOC entries are also matched by series and chapter ID.
+ */
+export function createChapterSkipMatcher(tocEntries = [], skipUrls = [], seriesId = "") {
+  const urls = new Set(skipUrls);
+  const chapterKey = (chapter) => `${chapter.seriesId || seriesId}:${chapter.chapterId}`;
+  const ids = new Set(tocEntries.filter((entry) => urls.has(entry.url) && entry.chapterId).map(chapterKey));
+  return (chapter, ...alternateUrls) => urls.has(chapter.url) ||
+    alternateUrls.some((url) => urls.has(url)) ||
+    Boolean(chapter.chapterId && ids.has(chapterKey(chapter)));
+}
+
+/** Build one volume's EPUB bytes, or return null when every chapter is omitted. */
+export async function buildVolumeEpub(volume, { state, config, cover, buildEpub = buildEpubBytes }) {
+  const includedChapters = volume.chapters.filter((chapter) => !chapter.omitFromEpub);
+  if (includedChapters.length === 0) return null;
+  const metadata = resolveEpubMetadata(state, config);
+  return buildEpub({
+    title: volume.bookTitle,
+    seriesTitle: metadata.seriesTitle,
+    volumeIndex: volume.volumeIndex,
+    author: metadata.author,
+    description: state.description,
+    genres: state.genres || [],
+    language: "en",
+    cover,
+    chapters: includedChapters,
+    cleanerOptions: toCleanerOptions(config.options),
+  });
 }
 
 export async function runDownloadJob(config, {
@@ -52,7 +97,7 @@ export async function runDownloadJob(config, {
   const chunkSize = Math.max(1, Number(config.chunkSize) || 100);
   const startNumber = Math.max(1, Number(config.startNumber) || 1);
   const maxChapters = state.grabAllRemaining
-    ? 5000
+    ? MAX_CHAPTERS_PER_RUN
     : Math.max(1, Number(config.totalToGrab) || 100);
   const cache = new Cache();
   let etaTracker = null;
@@ -83,6 +128,9 @@ export async function runDownloadJob(config, {
     });
   };
 
+  const isFatalOptionalFetchError = (error) =>
+    error instanceof ChallengeError || error?.name === "AbortError" || signal?.aborted;
+
   const fetchMetadata = async () => {
     const hasKnownAuthor = Boolean(state.author && state.author !== "Unknown Author");
     if (!state.seriesUrl || (state.title && hasKnownAuthor && (!options.includeCover || state.coverUrl))) return;
@@ -102,7 +150,7 @@ export async function runDownloadJob(config, {
       });
     } catch (error) {
       // A challenge or Stop must not be mistaken for an optional metadata failure.
-      if (error instanceof ChallengeError || error?.name === "AbortError" || signal?.aborted) throw error;
+      if (isFatalOptionalFetchError(error)) throw error;
     }
   };
 
@@ -111,33 +159,14 @@ export async function runDownloadJob(config, {
     try {
       return await fetcher.fetchBinary(state.coverUrl, { referer: state.seriesUrl || "https://www.scribblehub.com/", signal });
     } catch (error) {
-      if (error instanceof ChallengeError || error?.name === "AbortError" || signal?.aborted) throw error;
+      if (isFatalOptionalFetchError(error)) throw error;
       return null;
     }
   };
 
-  const emitVolume = async (volume, cover) => {
-    const includedChapters = volume.chapters.filter((chapter) => !chapter.omitFromEpub);
-    if (includedChapters.length === 0) return false;
-    const metadata = resolveEpubMetadata(state, config);
-    const bytes = await buildEpub({
-      title: volume.bookTitle,
-      seriesTitle: metadata.seriesTitle,
-      volumeIndex: volume.volumeIndex,
-      author: metadata.author,
-      description: state.description,
-      genres: state.genres || [],
-      language: "en",
-      cover,
-      chapters: includedChapters,
-      cleanerOptions: {
-        removeAuthorNotes: options.removeAuthorNotes,
-        cleanDividersForTts: options.cleanDividers,
-        flattenTablesForTts: options.flattenTables,
-        dedupeTitleHeading: true,
-        unwrapSpoilers: true,
-      },
-    });
+  const emitVolume = async (volume) => {
+    const bytes = await buildVolumeEpub(volume, { state, config, cover, buildEpub });
+    if (!bytes) return false;
     const filename = `${cleanFilename(volume.filename.replace(/\.epub$/i, ""))}.epub`;
     try {
       await onVolume(bytes, filename);
@@ -148,6 +177,26 @@ export async function runDownloadJob(config, {
     return true;
   };
 
+  // Pack the first volume from the collected chapters; manual split positions are
+  // relative to the whole run, so shift them past chapters already flushed.
+  const flushVolume = async (progressTotal) => {
+    const manualBreaks = (config.manualBreaks || [])
+      .map(Number)
+      .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
+      .map((breakAfter) => breakAfter - flushedCount);
+    const [volume] = chunkChapters(collected, {
+      chunkSize,
+      startNumber: startNumber + flushedCount,
+      seriesTitle: config.titleOverride || state.title || "Series",
+      manualBreaks,
+    });
+    volume.volumeIndex = volumeCount + 1;
+    if (progressTotal !== undefined) reportProgress(collectedCount, progressTotal, `Packing ${volume.filename}…`);
+    if (await emitVolume(volume)) volumeCount += 1;
+    collected.splice(0, volume.chapters.length);
+    flushedCount += volume.chapters.length;
+  };
+
   let collected = [];
   let collectedCount = 0;
   let flushedCount = 0;
@@ -155,20 +204,20 @@ export async function runDownloadJob(config, {
   let omittedCount = 0;
   let cover = null;
   let volumeDeliveryFailed = false;
-  const skipUrls = new Set(config.skipUrls || []);
-  const skippedChapterIds = new Set((state.tocEntries || [])
-    .filter((entry) => skipUrls.has(entry.url) && entry.chapterId)
-    .map((entry) => `${entry.seriesId || state.seriesId}:${entry.chapterId}`));
+  const isSkipped = createChapterSkipMatcher(state.tocEntries || [], config.skipUrls || [], state.seriesId);
   try {
     reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
     await fetchMetadata();
     cover = await getCover();
 
+    const toc = state.tocEntries || [];
+    const hasCompleteToc = Number.isInteger(state.totalChapters)
+      && state.totalChapters > 0
+      && toc.length >= state.totalChapters;
     let effectiveStartUrl = state.startUrl;
     if (state.mode === "series" && state.startBySeriesIndex) {
-      const hasCompleteToc = state.totalChapters && state.tocEntries?.length >= state.totalChapters;
-      if (hasCompleteToc && state.tocEntries.length >= startNumber) {
-        effectiveStartUrl = state.tocEntries[startNumber - 1].url;
+      if (hasCompleteToc && toc.length >= startNumber) {
+        effectiveStartUrl = toc[startNumber - 1].url;
       } else {
         reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, `Locating Chapter #${startNumber} in Series TOC…`);
         const resolved = await fetcher.resolveSeriesChapterByIndex({
@@ -182,11 +231,7 @@ export async function runDownloadJob(config, {
     }
     if (!effectiveStartUrl) throw new Error("Could not resolve starting chapter URL.");
 
-    const toc = state.tocEntries || [];
     const tocStartIndex = toc.findIndex((entry) => entry.url === effectiveStartUrl);
-    const hasCompleteToc = Number.isInteger(state.totalChapters)
-      && state.totalChapters > 0
-      && toc.length >= state.totalChapters;
     const plannedTocSlice = hasCompleteToc && tocStartIndex >= 0
       ? toc.slice(tocStartIndex, tocStartIndex + maxChapters)
       : null;
@@ -241,8 +286,7 @@ export async function runDownloadJob(config, {
         chapter = await cache.saveChapter(chapter);
       }
       refererUrl = targetUrl;
-      const omitFromEpub = skipUrls.has(chapter.url) || skipUrls.has(targetUrl) ||
-        (chapter.chapterId && skippedChapterIds.has(`${chapter.seriesId || state.seriesId}:${chapter.chapterId}`));
+      const omitFromEpub = isSkipped(chapter, targetUrl);
       collected.push({ ...chapter, omitFromEpub });
       if (omitFromEpub) omittedCount += 1;
       collectedCount += 1;
@@ -250,46 +294,17 @@ export async function runDownloadJob(config, {
       etaTracker.waitTotalMs = 0;
       reportProgress(collectedCount, targetTotal, `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapter.title}`);
 
-      const manualBreaksRemaining = (config.manualBreaks || [])
-        .map(Number)
-        .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
-        .map((breakAfter) => breakAfter - flushedCount);
-      const manualBreakReached = manualBreaksRemaining.includes(collected.length);
+      // Flush once a manual split is reached or enough chapters are held to choose a title-aware split.
+      const manualBreakReached = (config.manualBreaks || []).map(Number).includes(flushedCount + collected.length);
       const hasTitleLookahead = collected.length > chunkSize + getVolumeBoundaryWindow(chunkSize);
       if (manualBreakReached || hasTitleLookahead) {
-        const [volume] = chunkChapters(collected, {
-          chunkSize,
-          startNumber: startNumber + flushedCount,
-          seriesTitle: config.titleOverride || state.title || "Series",
-          manualBreaks: manualBreaksRemaining,
-        });
-        volume.volumeIndex = volumeCount + 1;
-        reportProgress(collectedCount, targetTotal, `Packing ${volume.filename}…`);
-        if (await emitVolume(volume, cover)) volumeCount += 1;
-        collected.splice(0, volume.chapters.length);
-        flushedCount += volume.chapters.length;
+        await flushVolume(targetTotal);
         etaTracker.flushedCount = flushedCount;
       }
       currentUrl = plannedTocSlice?.[step + 1]?.url || chapter.nextUrl || cachedNextUrl || null;
     }
 
-    while (collected.length) {
-      const manualBreaksRemaining = (config.manualBreaks || [])
-        .map(Number)
-        .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
-        .map((breakAfter) => breakAfter - flushedCount);
-      const [volume] = chunkChapters(collected, {
-        chunkSize,
-        startNumber: startNumber + flushedCount,
-        seriesTitle: config.titleOverride || state.title || "Series",
-        manualBreaks: manualBreaksRemaining,
-      });
-      volume.volumeIndex = volumeCount + 1;
-      reportProgress(collectedCount, collectedCount, `Packing ${volume.filename}…`);
-      if (await emitVolume(volume, cover)) volumeCount += 1;
-      collected.splice(0, volume.chapters.length);
-      flushedCount += volume.chapters.length;
-    }
+    while (collected.length) await flushVolume(collectedCount);
     const packedCount = collectedCount - omittedCount;
     const completionMessage = packedCount > 0
       ? `Done! Packed ${packedCount} chapter(s) oldest-to-newest into ${volumeCount} EPUB volume(s); ${omittedCount} selected chapter(s) skipped.`
@@ -299,22 +314,7 @@ export async function runDownloadJob(config, {
   } catch (error) {
     if (error?.name !== "AbortError" && !volumeDeliveryFailed && collected.length) {
       try {
-        while (collected.length) {
-          const manualBreaksRemaining = (config.manualBreaks || [])
-            .map(Number)
-            .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
-            .map((breakAfter) => breakAfter - flushedCount);
-          const [volume] = chunkChapters(collected, {
-            chunkSize,
-            startNumber: startNumber + flushedCount,
-            seriesTitle: config.titleOverride || state.title || "Series",
-            manualBreaks: manualBreaksRemaining,
-          });
-          volume.volumeIndex = volumeCount + 1;
-          if (await emitVolume(volume, cover)) volumeCount += 1;
-          collected.splice(0, volume.chapters.length);
-          flushedCount += volume.chapters.length;
-        }
+        while (collected.length) await flushVolume();
       } catch { /* Preserve the original failure. */ }
     }
     const message = error?.name === "AbortError"
