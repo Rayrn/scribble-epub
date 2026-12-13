@@ -1,37 +1,21 @@
-import { RUN_CONFIG_KEYS, RUN_STATE_KEYS } from "./lib/run-context.js";
-
+/**
+ * Service worker: owns browser-level services (request headers, cookies, downloads, the
+ * toolbar badge) and the offscreen runner document's lifecycle. Run state lives in the
+ * offscreen runner, which outlives this worker, so nothing here needs restoring after a restart.
+ */
 const DNR_RULE_ID = 7701;
+const RUNNER_START_ATTEMPTS = 50;
 
-let runnerPort = null;
-const sidePanelPorts = new Set();
-let runnerStatus = {
-  running: false,
-  volumes: [],
-};
-let pendingRunnerStart = false;
-let pendingRunnerStartDispatched = false;
-let pendingRunnerStartToken = null;
-let startingRunnerRequestToken = null;
-let runnerStartToken = 0;
-const queueRunnerLifecycle = createSerialQueue();
-let restoringRunnerStatus = null;
-let runnerStatusRevision = 0;
-// A Stop or volume clear requested while the runner is unreachable is kept in
-// session storage so it survives a service-worker restart and is replayed.
-const runnerStop = createSessionFlag("backgroundRunnerStopPending");
-const runnerVolumeClear = createSessionFlag("backgroundRunnerVolumeClearPending", {
-  onRestored: (pending) => { if (pending) createRunnerVolumeClearBarrier(); },
-});
-let runnerVolumeClearBarrier = null;
-let resolveRunnerVolumeClearBarrier = null;
+let actionBadgeKey = null;
+// Starts still creating or contacting the runner. Stop bumps the generation to cancel them.
+let pendingStarts = 0;
+let stopGeneration = 0;
+let creatingRunner = null;
 let updateLockState = null;
 let restoringUpdateLock = null;
 let updateLockStateRestored = false;
 let updateLockStateRevision = 0;
 const queueUpdateLockMutation = createSerialQueue();
-let hasFreshRunnerStatus = false;
-let lastStatusPersistAt = 0;
-let actionBadgeKey = null;
 
 /** Run async operations one at a time, continuing after failures. */
 function createSerialQueue() {
@@ -41,42 +25,6 @@ function createSerialQueue() {
     tail = result.catch(() => {});
     return result;
   };
-}
-
-/**
- * A boolean persisted in session storage. Local changes bump the revision so a
- * slower storage read that started earlier cannot overwrite them.
- */
-function createSessionFlag(key, { onRestored = () => {} } = {}) {
-  const flag = {
-    value: false,
-    restored: false,
-    restoring: null,
-    revision: 0,
-    async restore() {
-      if (!flag.restored && !flag.restoring) {
-        const revision = flag.revision;
-        flag.restoring = chrome.storage.session.get(key)
-          .then((stored) => {
-            if (revision !== flag.revision) return;
-            flag.value = stored[key] === true;
-            flag.restored = true;
-            onRestored(flag.value);
-          })
-          .finally(() => {
-            flag.restoring = null;
-          });
-      }
-      if (flag.restoring) await flag.restoring;
-    },
-    async set(value) {
-      flag.revision += 1;
-      flag.value = value;
-      flag.restored = true;
-      await chrome.storage.session.set({ [key]: value });
-    },
-  };
-  return flag;
 }
 
 async function enableSidePanelOnActionClick() {
@@ -99,18 +47,24 @@ async function clearSessionRules() {
 
 chrome.runtime.onInstalled.addListener(() => {
   clearExtensionUpdateLock();
-  clearPendingRunnerStop();
   enableSidePanelOnActionClick();
   clearSessionRules();
   updateActionBadge({ running: false });
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  clearPendingRunnerStop();
   enableSidePanelOnActionClick();
   clearSessionRules();
   updateActionBadge({ running: false });
 });
+
+/** Answer a message with an async result, reporting failures as `{ error }`. */
+function respond(sendResponse, work) {
+  Promise.resolve()
+    .then(work)
+    .then(sendResponse, (error) => sendResponse({ error: error?.message || String(error) }));
+  return true;
+}
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "FETCHER_SET_HEADERS") {
@@ -147,319 +101,124 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .then(() => sendResponse({ ok: true }), (error) => sendResponse({ error: error.message }));
     return true;
   }
-});
-
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name === "background-runner") {
-    runnerPort = port;
-    port.onMessage.addListener((message) => {
-      if (message?.type === "RUNNER_STATUS") {
-        hasFreshRunnerStatus = true;
-        const reportedStatus = message.status || {};
-        const preserveClearedVolumes = runnerVolumeClear.value
-          && Array.isArray(reportedStatus.volumes)
-          && reportedStatus.volumes.length > 0;
-        const isTerminalStatusForDispatchedRun = pendingRunnerStartDispatched
-          && !reportedStatus.running
-          && reportedStatus.context?.runId != null
-          && reportedStatus.context.runId === runnerStatus.context?.runId;
-        if (pendingRunnerStart && !reportedStatus.running && !isTerminalStatusForDispatchedRun) {
-          setRunnerStatus({
-            ...runnerStatus,
-            ...(Array.isArray(reportedStatus.volumes) ? { volumes: reportedStatus.volumes } : {}),
-          });
-        } else {
-          setRunnerStatus({ ...runnerStatus, ...reportedStatus });
-          if (reportedStatus.running || isTerminalStatusForDispatchedRun) {
-            pendingRunnerStart = false;
-            pendingRunnerStartDispatched = false;
-            pendingRunnerStartToken = null;
-          }
-        }
-        if (runnerStop.value) {
-          if (runnerStatus.running && runnerPort === port) {
-            port.postMessage({ type: "STOP_RUN" });
-          } else if (!runnerStatus.running) {
-            clearPendingRunnerStop();
-          }
-        }
-        if (preserveClearedVolumes) runnerStatus.volumes = [];
-        publishRunnerStatus(!runnerStatus.running);
-        if (!runnerStatus.running && sidePanelPorts.size === 0) {
-          closeOffscreenRunner();
-        }
-      } else if (message?.type === "DOWNLOAD") {
-        downloadBlob(message, port);
-      } else if (message?.type === "CANCEL_DOWNLOAD") {
-        chrome.downloads.cancel(message.downloadId).catch(() => {
-          // The download may already have completed or been cancelled.
-        });
-      } else if (message?.type === "VOLUMES_CLEARED") {
-        setPendingRunnerVolumeClear(false).catch((err) => console.warn("Failed to acknowledge cleared runner volumes:", err));
-      }
-    });
-    port.onDisconnect.addListener(() => {
-      if (runnerPort === port) runnerPort = null;
-    });
-    Promise.all([restoreRunnerStatus(), runnerStop.restore(), runnerVolumeClear.restore()]).then(() => {
-      if (runnerPort !== port) return;
-      if (runnerStop.value) port.postMessage({ type: "STOP_RUN" });
-      if (runnerVolumeClear.value) port.postMessage({ type: "CLEAR_VOLUMES" });
-      port.postMessage({ type: "GET_RUNNER_STATUS" });
-    });
-    return;
-  }
-
-  if (port.name === "sidepanel-ui") {
-    sidePanelPorts.add(port);
-    restoreRunnerStatus().then(() => {
-      port.postMessage({ type: "RUNNER_STATUS", status: runnerStatus });
-      runnerPort?.postMessage({ type: "GET_RUNNER_STATUS" });
-    });
-    restoreUpdateLock().then(() => port.postMessage(updateLockStatusMessage()));
-    port.onMessage.addListener(async (message) => {
-      let ownsPendingRunnerStart = false;
-      let startRequestToken = null;
-      try {
-        if (message?.type === "START_RUN") {
-          if (startingRunnerRequestToken !== null || runnerStatus.running || pendingRunnerStart) {
-            throw new Error("A background download is already running.");
-          }
-          const startToken = ++runnerStartToken;
-          startRequestToken = startToken;
-          startingRunnerRequestToken = startToken;
-          await Promise.all([
-            restoreUpdateLock(),
-            runnerStop.restore(),
-            runnerVolumeClear.restore(),
-          ]);
-          await expireUpdateLockIfNeeded();
-          if (startingRunnerRequestToken !== startToken) return;
-          if (runnerStop.value) {
-            if (await chrome.offscreen.hasDocument()) {
-              startingRunnerRequestToken = null;
-              throw new Error("The previous download is still stopping. Try again shortly.");
-            }
-            await runnerStop.set(false);
-          }
-          if (runnerStatus.running || pendingRunnerStart) {
-            startingRunnerRequestToken = null;
-            throw new Error("A background download is already running.");
-          }
-          if (updateLockState) {
-            startingRunnerRequestToken = null;
-            throw new Error("An extension update is in progress.");
-          }
-          await restoreRunnerStatus();
-          await expireUpdateLockIfNeeded();
-          if (startingRunnerRequestToken !== startToken) return;
-          if (runnerStatus.running || pendingRunnerStart || updateLockState) {
-            startingRunnerRequestToken = null;
-            throw new Error(updateLockState
-              ? "An extension update is in progress."
-              : "A background download is already running.");
-          }
-          startingRunnerRequestToken = null;
-          pendingRunnerStart = true;
-          pendingRunnerStartDispatched = false;
-          pendingRunnerStartToken = startToken;
-          ownsPendingRunnerStart = true;
-          setRunnerStatus({
-            ...runnerStatus,
-            running: true,
-            countText: "Preparing…",
-            detail: "Starting background download…",
-            context: getRunnerContext(message.config, `${Date.now()}-${startToken}`),
-          });
-          await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
-          lastStatusPersistAt = Date.now();
-          updateActionBadge(runnerStatus);
-          broadcastRunnerStatus();
-          await ensureOffscreenRunner();
-          await waitForRunner();
-          await waitForPendingRunnerVolumeClear();
-          if (pendingRunnerStartToken !== startToken || !pendingRunnerStart) return;
-          pendingRunnerStartDispatched = true;
-          runnerPort.postMessage({
-            type: "START_RUN",
-            config: message.config,
-            context: runnerStatus.context,
-          });
-        } else if (message?.type === "STOP_RUN") {
-          if (startingRunnerRequestToken !== null) {
-            startingRunnerRequestToken = null;
-          } else if (pendingRunnerStart && !pendingRunnerStartDispatched) {
-            pendingRunnerStart = false;
-            pendingRunnerStartToken = null;
-            setRunnerStatus({ ...runnerStatus, running: false, detail: "Background start cancelled." });
-            publishRunnerStatus();
-            closeOffscreenRunner();
-          }
-          if (runnerStatus.running || !hasFreshRunnerStatus) {
-            const persistStop = runnerStop.set(true);
-            try {
-              if (runnerPort) runnerPort.postMessage({ type: "STOP_RUN" });
-            } finally {
-              await persistStop;
-            }
-          } else {
-            runnerPort?.postMessage({ type: "STOP_RUN" });
-          }
-        } else if (message?.type === "DOWNLOAD") {
-          await downloadBlob(message, port);
-        } else if (message?.type === "CLEAR_VOLUMES") {
-          await requestRunnerVolumeClear();
-        } else if (message?.type === "UPDATE_LOCK_START") {
-          const result = await acquireExtensionUpdateLock(message.lockId);
-          port.postMessage({
-            type: "UPDATE_LOCK_RESULT",
-            requestId: message.requestId,
-            lockId: message.lockId,
-            ...result,
-          });
-        } else if (message?.type === "UPDATE_LOCK_END") {
-          await releaseExtensionUpdateLock(message.lockId);
-        } else if (message?.type === "UPDATE_LOCK_RENEW") {
-          await renewExtensionUpdateLock(message.lockId);
-        }
-      } catch (err) {
-        if (startRequestToken !== null && startingRunnerRequestToken === startRequestToken) {
-          startingRunnerRequestToken = null;
-        }
-        if (
-          ownsPendingRunnerStart &&
-          pendingRunnerStart &&
-          pendingRunnerStartToken === startRequestToken
-        ) {
-          pendingRunnerStart = false;
-          pendingRunnerStartDispatched = false;
-          pendingRunnerStartToken = null;
-          setRunnerStatus({ ...runnerStatus, running: false, detail: err?.message || String(err) });
-          publishRunnerStatus();
-        }
-        port.postMessage({ type: "CONTROL_ERROR", message: err?.message || String(err) });
-      }
-    });
-    port.onDisconnect.addListener(() => {
-      sidePanelPorts.delete(port);
-      if (sidePanelPorts.size === 0 && !runnerStatus.running) closeOffscreenRunner();
-    });
+  switch (message?.type) {
+    case "START_RUN":
+      return respond(sendResponse, () => startRun(message.config));
+    case "STOP_RUN":
+      return respond(sendResponse, stopRun);
+    case "DOWNLOAD":
+      return respond(sendResponse, async () => ({
+        downloadId: await chrome.downloads.download({
+          url: message.url,
+          filename: message.filename,
+          saveAs: Boolean(message.saveAs),
+        }),
+      }));
+    case "CANCEL_DOWNLOAD":
+      chrome.downloads.cancel(message.downloadId).catch(() => {
+        // The download may already have completed or been cancelled.
+      });
+      return false;
+    case "RUNNER_STATUS":
+      updateActionBadge(message.status || {});
+      return false;
+    case "RUNNER_IDLE":
+      closeRunnerIfUnused().catch((err) => console.warn("Failed to close background runner:", err));
+      return false;
+    case "UPDATE_LOCK_START":
+      return respond(sendResponse, () => acquireExtensionUpdateLock(message.lockId));
+    case "UPDATE_LOCK_RENEW":
+      return respond(sendResponse, () => renewExtensionUpdateLock(message.lockId));
+    case "UPDATE_LOCK_END":
+      return respond(sendResponse, () => releaseExtensionUpdateLock(message.lockId));
+    case "UPDATE_LOCK_STATUS_REQUEST":
+      return respond(sendResponse, async () => {
+        await restoreUpdateLock();
+        return updateLockStatusMessage();
+      });
+    default:
+      // RUNNER_* requests are answered by the offscreen runner itself.
+      return false;
   }
 });
 
-async function ensureOffscreenRunner() {
-  await queueRunnerLifecycle(async () => {
+function broadcast(message) {
+  chrome.runtime.sendMessage(message).catch(() => {
+    // No side panel is open to receive it.
+  });
+}
+
+async function ensureRunnerDocument() {
+  creatingRunner ??= (async () => {
     if (await chrome.offscreen.hasDocument()) return;
     await chrome.offscreen.createDocument({
       url: "offscreen.html",
       reasons: ["DOM_PARSER", "BLOBS"],
       justification: "Keep chapter parsing and EPUB generation running after the side panel closes, including its EPUB Blob URLs.",
     });
+  })().finally(() => {
+    creatingRunner = null;
   });
+  await creatingRunner;
 }
 
-async function waitForRunner() {
-  for (let attempt = 0; attempt < 50 && !runnerPort; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
+/** Send a request to the offscreen runner; resolves undefined when no runner answers. */
+async function askRunner(message) {
+  try {
+    return await chrome.runtime.sendMessage(message);
+  } catch {
+    return undefined;
   }
-  if (!runnerPort) throw new Error("The background download runner did not start.");
 }
 
-async function closeOffscreenRunner() {
-  await queueRunnerLifecycle(async () => {
-    await restoreRunnerStatus();
-    if (runnerStatus.running || pendingRunnerStart || sidePanelPorts.size > 0) return;
-    try {
-      const hasDocument = await chrome.offscreen.hasDocument();
-      if (runnerStatus.running || pendingRunnerStart || sidePanelPorts.size > 0) return;
-      if (hasDocument) {
-        runnerPort?.postMessage({ type: "CLOSE_RUNNER" });
-        await chrome.offscreen.closeDocument();
+async function isRunnerBusy() {
+  if (!(await chrome.offscreen.hasDocument())) return false;
+  return Boolean((await askRunner({ type: "RUNNER_GET_STATUS" }))?.running);
+}
+
+/**
+ * Start a run in the offscreen runner. Starts are serialised with update-lock changes so an
+ * update cannot begin between the lock check and the runner accepting the run.
+ */
+async function startRun(config) {
+  const generation = stopGeneration;
+  const cancelled = () => generation !== stopGeneration;
+  pendingStarts += 1;
+  try {
+    await restoreUpdateLock();
+    return await queueUpdateLockMutation(async () => {
+      if (cancelled()) return { cancelled: true };
+      await expireUpdateLock();
+      if (updateLockState) throw new Error("An extension update is in progress.");
+      await ensureRunnerDocument();
+      // A newly created document may not be listening yet, so retry until it answers.
+      for (let tries = 0; tries < RUNNER_START_ATTEMPTS; tries += 1) {
+        if (cancelled()) return { cancelled: true };
+        const result = await askRunner({ type: "RUNNER_START", config });
+        if (result) return result;
+        await new Promise((resolve) => setTimeout(resolve, 100));
       }
-      setRunnerStatus({ ...runnerStatus, volumes: [] });
-      await chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
-      updateActionBadge(runnerStatus);
-      broadcastRunnerStatus();
-    } catch (err) {
-      console.warn("Failed to close background runner:", err);
-    }
-  });
-}
-
-// Everything the side panel needs to restore a run's story and settings after reconnecting.
-function getRunnerContext(config = {}, runId = null) {
-  const state = config.state || {};
-  return {
-    runId,
-    state: Object.fromEntries(RUN_STATE_KEYS.map((key) => [key, state[key]])),
-    ...Object.fromEntries(RUN_CONFIG_KEYS.map((key) => [key, config[key]])),
-  };
-}
-
-async function restoreRunnerStatus() {
-  if (!restoringRunnerStatus) {
-    const revision = runnerStatusRevision;
-    restoringRunnerStatus = chrome.storage.session.get("backgroundRunnerStatus")
-      .then((stored) => {
-        // A local transition can happen while session storage is being read.
-        if (stored.backgroundRunnerStatus && !hasFreshRunnerStatus && revision === runnerStatusRevision) {
-          setRunnerStatus(stored.backgroundRunnerStatus);
-        }
-      })
-      .finally(() => {
-        restoringRunnerStatus = null;
-      });
-  }
-  await restoringRunnerStatus;
-}
-
-async function setPendingRunnerVolumeClear(pending) {
-  const persisted = runnerVolumeClear.set(pending);
-  if (pending) createRunnerVolumeClearBarrier();
-  try {
-    await persisted;
+      throw new Error("The background download runner did not start.");
+    });
   } finally {
-    if (!pending) {
-      resolveRunnerVolumeClearBarrier?.();
-      runnerVolumeClearBarrier = null;
-      resolveRunnerVolumeClearBarrier = null;
-    }
+    pendingStarts -= 1;
   }
 }
 
-function createRunnerVolumeClearBarrier() {
-  if (runnerVolumeClearBarrier) return;
-  runnerVolumeClearBarrier = new Promise((resolve) => {
-    resolveRunnerVolumeClearBarrier = resolve;
-  });
+async function stopRun() {
+  stopGeneration += 1;
+  if (await chrome.offscreen.hasDocument()) await askRunner({ type: "RUNNER_STOP" });
+  return { ok: true };
 }
 
-async function waitForPendingRunnerVolumeClear() {
-  if (!runnerVolumeClear.restored) await runnerVolumeClear.restore();
-  if (runnerVolumeClear.value) {
-    createRunnerVolumeClearBarrier();
-    await runnerVolumeClearBarrier;
-  }
-}
-
-async function requestRunnerVolumeClear() {
-  await restoreRunnerStatus();
-  await runnerVolumeClear.restore();
-  setRunnerStatus({ ...runnerStatus, volumes: [] });
-  await Promise.all([
-    chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus }),
-    setPendingRunnerVolumeClear(true),
-  ]);
-  broadcastRunnerStatus();
-  try {
-    runnerPort?.postMessage({ type: "CLEAR_VOLUMES" });
-  } catch (err) {
-    console.warn("Failed to clear volumes in the background runner:", err);
-  }
-}
-
-function clearPendingRunnerStop() {
-  runnerStop.set(false).catch((err) => console.warn("Failed to clear pending stop request:", err));
+/** Close an idle runner once no side panel can still use its generated EPUB links. */
+async function closeRunnerIfUnused() {
+  if (pendingStarts || creatingRunner) return;
+  const panels = await chrome.runtime.getContexts({ contextTypes: ["SIDE_PANEL"] });
+  if (panels.length > 0 || pendingStarts || !(await chrome.offscreen.hasDocument())) return;
+  if (await isRunnerBusy()) return;
+  await chrome.offscreen.closeDocument();
+  updateActionBadge({ running: false });
 }
 
 const UPDATE_LOCK_TTL_MS = 10 * 60 * 1000;
@@ -510,20 +269,15 @@ async function writeUpdateLock(lock) {
   broadcastUpdateLockStatus();
 }
 
-async function expireUpdateLockIfNeeded() {
-  await restoreUpdateLock();
-  return queueUpdateLockMutation(expireUpdateLock);
-}
-
 async function acquireExtensionUpdateLock(lockId) {
   try {
-    await Promise.all([restoreRunnerStatus(), restoreUpdateLock()]);
+    await restoreUpdateLock();
     return await queueUpdateLockMutation(async () => {
       await expireUpdateLock();
       if (updateLockState && updateLockState.id !== lockId) {
         return { acquired: false, message: "An extension update is already in progress." };
       }
-      if (runnerStatus.running || pendingRunnerStart || startingRunnerRequestToken !== null) {
+      if (await isRunnerBusy()) {
         return { acquired: false, message: "Wait for the current download to finish before updating." };
       }
       // Written by hand rather than via writeUpdateLock so a failed write can be rolled back.
@@ -585,39 +339,7 @@ function updateLockStatusMessage() {
 }
 
 function broadcastUpdateLockStatus() {
-  postToSidePanels(updateLockStatusMessage());
-}
-
-function persistRunnerStatus(force = false) {
-  if (!force && Date.now() - lastStatusPersistAt < 2000) return;
-  lastStatusPersistAt = Date.now();
-  chrome.storage.session.set({ backgroundRunnerStatus: runnerStatus });
-}
-
-function setRunnerStatus(status) {
-  runnerStatus = status;
-  runnerStatusRevision += 1;
-}
-
-function publishRunnerStatus(forcePersist = true) {
-  persistRunnerStatus(forcePersist);
-  updateActionBadge(runnerStatus);
-  broadcastRunnerStatus();
-}
-
-function broadcastRunnerStatus() {
-  postToSidePanels({ type: "RUNNER_STATUS", status: runnerStatus });
-}
-
-function postToSidePanels(message) {
-  for (const panelPort of sidePanelPorts) {
-    try {
-      panelPort.postMessage(message);
-    } catch (err) {
-      sidePanelPorts.delete(panelPort);
-      console.warn("Removing disconnected side panel port after failed broadcast:", err);
-    }
-  }
+  broadcast(updateLockStatusMessage());
 }
 
 function updateActionBadge(status) {
@@ -632,53 +354,6 @@ function updateActionBadge(status) {
       ? `Scribble Hub to EPUB — ${status.countText || "download running"}`
       : "Open Scribble Hub to EPUB",
   });
-}
-
-async function downloadBlob(message, responsePort = null) {
-  try {
-    const downloadId = await chrome.downloads.download({
-      url: message.url,
-      filename: message.filename,
-      saveAs: Boolean(message.saveAs),
-    });
-    if (responsePort?.name === "background-runner" && runnerPort !== responsePort) {
-      await cancelBrowserDownload(downloadId);
-      sendDownloadResult(runnerPort, {
-        type: "DOWNLOAD_RESULT",
-        requestId: message.requestId,
-        error: "The background runner reconnected before the download was confirmed.",
-      });
-      return;
-    }
-    const sent = sendDownloadResult(responsePort, { type: "DOWNLOAD_RESULT", requestId: message.requestId, downloadId });
-    if (!sent && responsePort?.name === "background-runner") await cancelBrowserDownload(downloadId);
-  } catch (err) {
-    sendDownloadResult(responsePort, {
-      type: "DOWNLOAD_RESULT",
-      requestId: message.requestId,
-      error: err?.message || String(err),
-    });
-  }
-}
-
-function sendDownloadResult(responsePort, message) {
-  // A reconnected runner has a new port; send its result there, not to the dead one.
-  const destination = responsePort?.name === "background-runner" ? runnerPort || responsePort : responsePort;
-  if (!destination) return false;
-  try {
-    destination.postMessage(message);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function cancelBrowserDownload(downloadId) {
-  try {
-    await chrome.downloads.cancel(downloadId);
-  } catch {
-    // The download may already have completed or been cancelled.
-  }
 }
 
 async function syncPartitionedCookies() {

@@ -11,7 +11,6 @@ import {
   formatDuration,
   toCleanerOptions,
 } from "../../extension/lib/run-controller.js";
-import { RUN_STATE_KEYS } from "../../extension/lib/run-context.js";
 import { chunkChaptersIntoVolumes as realChunkChaptersIntoVolumes } from "../../extension/lib/epub.js";
 
 function event() {
@@ -67,55 +66,44 @@ function makeElement() {
   };
 }
 
+const RESULT_TYPES = new Set(["DOWNLOAD_RESULT", "UPDATE_LOCK_RESULT"]);
+
+// A stand-in for chrome.runtime messaging. `messages` records every request the panel sends;
+// `send` delivers a broadcast, or answers a request when given a *_RESULT with its requestId.
+// Requests other than START_RUN stay unanswered until a test answers them.
 function makePort() {
   const onMessage = event();
   const messages = [];
+  const pending = new Map();
+  let nextRequestId = 0;
   return {
     messages,
     onMessage,
-    onDisconnect: event(),
-    postMessage(message) { messages.push(message); },
-    send(message) { onMessage.emit(message); },
-  };
-}
-
-// The integration harness keeps the side panel connected to a deterministic
-// worker port. Reconnection and panel-state algorithms have their own unit
-// coverage, so don't load those production libraries into this layer.
-function createReconnectingPort({ connectPort, onMessage, onDisconnect = () => {} }) {
-  let port;
-  let ready = false;
-  const postedOptions = [];
-  return {
-    connect() {
-      if (ready) return true;
-      try {
-        port = connectPort();
-        ready = true;
-        port.onMessage.addListener(onMessage);
-        port.onDisconnect.addListener(() => {
-          ready = false;
-          onDisconnect();
-        });
-        return true;
-      } catch {
-        ready = false;
-        return false;
+    onDisconnect: { emit() {
+      for (const { reject } of pending.values()) reject(new Error("Could not establish connection. Receiving end does not exist."));
+      pending.clear();
+    } },
+    sendMessage(message) {
+      const requestId = ++nextRequestId;
+      const recorded = { ...message };
+      Object.defineProperty(recorded, "requestId", { value: requestId, enumerable: false });
+      messages.push(recorded);
+      if (message.type === "START_RUN") {
+        return Promise.resolve({ ok: true, status: { running: true, context: { runId: "test-run", ...message.config } } });
       }
+      return new Promise((resolve, reject) => pending.set(requestId, { resolve, reject }));
     },
-    post(message, options) {
-      postedOptions.push({ message, options });
-      if (!ready && !this.connect()) return false;
-      try {
-        port.postMessage(message);
-        return true;
-      } catch {
-        ready = false;
-        onDisconnect();
-        return false;
+    send(message) {
+      if (!RESULT_TYPES.has(message.type)) {
+        onMessage.emit(message);
+        return;
       }
+      const request = pending.get(message.requestId);
+      if (!request) return;
+      pending.delete(message.requestId);
+      const { type: _type, requestId: _requestId, ...result } = message;
+      request.resolve(result);
     },
-    postedOptions,
   };
 }
 
@@ -191,10 +179,8 @@ async function loadSidePanel(options = {}) {
   };
   const chrome = {
     runtime: {
-      connect: ({ name }) => {
-        assert.equal(name, "sidepanel-ui");
-        return port;
-      },
+      sendMessage: (message) => port.sendMessage(message),
+      onMessage: port.onMessage,
       getManifest: () => ({ version: "0.1.20" }),
     },
     storage: { local: {
@@ -261,7 +247,6 @@ async function loadSidePanel(options = {}) {
     discoverVolumeBoundarySuggestions,
     getVolumeBoundaryWindow,
     MAX_CHAPTERS_PER_RUN,
-    RUN_STATE_KEYS,
     buildVolumeEpub,
     createChapterSkipMatcher,
     formatDuration,
@@ -271,7 +256,6 @@ async function loadSidePanel(options = {}) {
     sanitizeFilename: options.sanitizeFilename || ((name) => name),
     checkLatestRelease: options.checkLatestRelease || (async () => ({ updateAvailable: false })),
     downloadAndInstallLatestUpdate: options.downloadAndInstallLatestUpdate || (async () => {}),
-    createReconnectingPort,
     DEFAULT_DELAY_MS: 7500,
     ScribbleFetcher,
     classifyScribbleUrl: options.classifyScribbleUrl || (() => ({ kind: "other" })),
@@ -293,7 +277,6 @@ async function loadSidePanel(options = {}) {
       loadSkippedChapterUrls, saveSkippedChapterUrls, autoDiscoverVolumeBoundaries,
       clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
       requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
-      contextConnection,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
       renderVolumesList, savePrefs, updateVolumePreviewHint,
       getCachedChapterStartNumber, showBanner,
@@ -452,52 +435,22 @@ test("update locks renew while active, expire in other panels, and queue their r
   assert.equal(byId("startRunBtn").disabled, false);
 
   internals.releaseExtensionUpdateLock();
-  const release = internals.contextConnection.postedOptions.find(({ message }) => message.type === "UPDATE_LOCK_END");
-  assert.equal(release.options.queueWhenDisconnected, true);
-});
-
-test("a late successful update-lock response releases its lock", async () => {
-  const timers = [];
-  const { port, internals } = await loadSidePanel({
-    setTimeout(callback, delay) {
-      const timer = { callback, delay };
-      timers.push(timer);
-      return timer;
-    },
-    clearTimeout() {},
-  });
-  const request = internals.requestExtensionUpdateLock();
-  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
-  timers.find((timer) => timer.delay === 10_000).callback();
-  await assert.rejects(request, /Timed out while reserving/);
-
-  port.send({
-    type: "UPDATE_LOCK_RESULT",
-    requestId: lockRequest.requestId,
-    lockId: lockRequest.lockId,
-    acquired: true,
-  });
   assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
 });
 
-test("an unavailable worker does not queue an update-lock request that can acquire later", async () => {
-  const { internals } = await loadSidePanel();
-  let submittedOptions;
-  internals.contextConnection.post = (_message, options) => {
-    submittedOptions = options;
-    return false;
-  };
+test("an unavailable worker rejects an update-lock request instead of acquiring it later", async () => {
+  const { chrome, internals } = await loadSidePanel();
+  chrome.runtime.sendMessage = async () => { throw new Error("Could not establish connection."); };
 
-  await assert.rejects(internals.requestExtensionUpdateLock(), /background connection is unavailable/i);
-  assert.equal(submittedOptions, undefined);
+  await assert.rejects(internals.requestExtensionUpdateLock(), /Could not establish connection/);
+  assert.equal(internals.state.running, false);
 });
 
-test("Stop queues its control message across worker reconnection", async () => {
-  const { byId, internals } = await loadSidePanel();
+test("Stop asks the background to stop a remote run", async () => {
+  const { byId, port, internals } = await loadSidePanel();
   internals.applyRemoteRunStatus({ running: true, context: { state: { seriesId: "123" } } });
   byId("stopRunBtn").listeners.get("click")[0]();
-  const stop = internals.contextConnection.postedOptions.find(({ message }) => message.type === "STOP_RUN");
-  assert.equal(stop.options.queueWhenDisconnected, true);
+  assert.ok(port.messages.some((message) => message.type === "STOP_RUN"));
 });
 
 test("side panel detects an open chapter, caches it, and dispatches the configured background run", async () => {
@@ -863,8 +816,7 @@ test("side panel resolves and rejects browser download requests and clears local
 
   internals.state.generatedBlobs.push({ filename: "one.epub", blobUrl: "blob:one" });
   internals.clearGeneratedVolumes();
-  assert.deepEqual(JSON.parse(JSON.stringify(port.messages.at(-1))), { type: "CLEAR_VOLUMES" });
-  assert.deepEqual(JSON.parse(JSON.stringify(internals.contextConnection.postedOptions.at(-1).options)), { queueWhenDisconnected: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(port.messages.at(-1))), { type: "RUNNER_CLEAR_VOLUMES" });
   assert.equal(internals.state.generatedBlobs.length, 0);
   assert.equal(byId("volumesListWrap").hidden, true);
 });
@@ -1739,19 +1691,13 @@ test("extension update handles a denied lock and an explicit force install", asy
   assert.equal(typeof installOptions.onStatus, "function");
 });
 
-test("disconnection rejects pending download and update-lock requests", async () => {
-  const timers = [];
-  const { internals, port } = await loadSidePanel({
-    setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
-    clearTimeout: () => {},
-  });
+test("a worker that stops answering rejects pending download and update-lock requests", async () => {
+  const { internals, port } = await loadSidePanel();
   const download = internals.requestBackgroundDownload("blob:pending", "pending.epub");
   const lock = internals.requestExtensionUpdateLock();
-  await new Promise((resolve) => setImmediate(resolve));
   port.onDisconnect.emit();
-  await assert.rejects(download, /background connection closed/);
-  await assert.rejects(lock, /background connection closed/);
-  assert.equal(timers.length, 2);
+  await assert.rejects(download, /Receiving end does not exist/);
+  await assert.rejects(lock, /Receiving end does not exist/);
 });
 
 test("wait countdown callback shows a formatted delay and hides at zero", async () => {
@@ -1858,12 +1804,4 @@ test("starting without a chosen chapter explains how to select a start point", a
   internals.state.startUrl = null;
   await internals.launchBackgroundRun();
   assert.match(byId("statusBanner").textContent, /Choose a starting chapter first/);
-});
-
-test("side panel ignores late download and update responses after their requests are gone", async () => {
-  const { port, byId } = await loadSidePanel();
-  const bannerState = [byId("statusBanner").hidden, byId("statusBanner").textContent];
-  port.send({ type: "DOWNLOAD_RESULT", requestId: 987654, downloadId: 1 });
-  port.send({ type: "UPDATE_LOCK_RESULT", requestId: 987654, acquired: true });
-  assert.deepEqual([byId("statusBanner").hidden, byId("statusBanner").textContent], bannerState);
 });

@@ -1,16 +1,13 @@
+/**
+ * Offscreen runner: owns the background run and its status. Side panels and the service worker
+ * ask it directly with one-shot messages, so its state never needs mirroring or restoring.
+ */
 import { runDownloadJob } from "./lib/run-controller.js";
 
-let port;
-let portReady = false;
+const IDLE_REPORT_MS = 30000;
+
 let activeController = null;
-let closing = false;
-let reconnectTimer = null;
-const requestPrefix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-let requestId = 0;
 let activeStatus = { running: false, volumes: [] };
-const pendingDownloads = new Map();
-const abandonedDownloadIds = new Set();
-const queuedMessages = [];
 
 function createAbortError() {
   const error = new Error("Aborted");
@@ -18,120 +15,57 @@ function createAbortError() {
   return error;
 }
 
-function connect() {
-  if (closing) return;
-  if (reconnectTimer !== null) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  port = chrome.runtime.connect({ name: "background-runner" });
-  portReady = true;
-  port.onMessage.addListener((message) => {
-    if (message?.type === "DOWNLOAD_RESULT") {
-      const pending = pendingDownloads.get(message.requestId);
-      if (!pending) {
-        if (abandonedDownloadIds.delete(message.requestId) && Number.isInteger(message.downloadId)) {
-          send({ type: "CANCEL_DOWNLOAD", downloadId: message.downloadId }, true);
-        }
-        return;
-      }
-      pendingDownloads.delete(message.requestId);
-      clearTimeout(pending.timeout);
-      if (message.error) pending.reject(new Error(message.error));
-      else pending.resolve(message.downloadId);
-    } else if (message?.type === "GET_RUNNER_STATUS") {
-      publishStatus();
-    } else if (message?.type === "START_RUN") {
-      start(message.config, message.context);
-    } else if (message?.type === "STOP_RUN") {
-      activeController?.abort();
-    } else if (message?.type === "CLEAR_VOLUMES") {
-      clearVolumes();
-    }
-  });
-  port.onDisconnect.addListener(() => {
-    portReady = false;
-    scheduleReconnect();
-  });
-  while (portReady && queuedMessages.length) {
-    try {
-      port.postMessage(queuedMessages[0]);
-      queuedMessages.shift();
-    } catch {
-      portReady = false;
-      scheduleReconnect();
-    }
-  }
-}
-
-function send(message, queue = false) {
-  if (!portReady) {
-    if (queue) queuedMessages.push(message);
-    return false;
-  }
-  try {
-    port.postMessage(message);
-    return true;
-  } catch {
-    portReady = false;
-    if (queue) queuedMessages.push(message);
-    scheduleReconnect();
-    return false;
-  }
-}
-
-function scheduleReconnect() {
-  if (closing || reconnectTimer !== null) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, 250);
+/** Send a one-way message; nobody may be listening (for example, no side panel is open). */
+function notify(message) {
+  chrome.runtime.sendMessage(message).catch(() => {});
 }
 
 function publishStatus(status = {}) {
   activeStatus = { ...activeStatus, ...status };
-  send({ type: "RUNNER_STATUS", status: activeStatus });
+  notify({ type: "RUNNER_STATUS", status: activeStatus });
 }
 
-async function download(url, filename, saveAs = false, signal) {
-  const id = `${requestPrefix}-${++requestId}`;
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(createAbortError());
-      return;
-    }
-    // Stop waiting for the browser download ID (on Stop or timeout).
-    const giveUp = (error) => {
-      if (!pendingDownloads.has(id)) return;
-      pendingDownloads.delete(id);
-      clearTimeout(timeout);
-      signal?.removeEventListener("abort", abandon);
-      withdrawDownloadRequest(id);
-      reject(error);
-    };
-    const abandon = () => giveUp(createAbortError());
-    const timeout = setTimeout(() => giveUp(new Error("The browser download request timed out.")), 120000);
-    pendingDownloads.set(id, {
-      resolve: (downloadId) => { signal?.removeEventListener("abort", abandon); resolve(downloadId); },
-      reject: (error) => { signal?.removeEventListener("abort", abandon); reject(error); },
-      timeout,
-    });
-    signal?.addEventListener("abort", abandon, { once: true });
-    send({ type: "DOWNLOAD", requestId: id, url, filename, saveAs }, true);
-  });
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  switch (message?.type) {
+    case "RUNNER_START":
+      if (activeController) {
+        sendResponse({ error: "A background download is already running." });
+      } else {
+        start(message.config || {});
+        sendResponse({ ok: true, status: activeStatus });
+      }
+      return false;
+    case "RUNNER_STOP":
+      activeController?.abort();
+      sendResponse({ ok: true });
+      return false;
+    case "RUNNER_GET_STATUS":
+      sendResponse(activeStatus);
+      return false;
+    case "RUNNER_CLEAR_VOLUMES":
+      clearVolumes();
+      sendResponse({ ok: true });
+      return false;
+    default:
+      return false;
+  }
+});
+
+/** Ask the service worker to download an EPUB, cancelling it if the run stopped meanwhile. */
+async function download(url, filename, signal) {
+  if (signal.aborted) throw createAbortError();
+  const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD", url, filename, saveAs: false });
+  if (result?.error) throw new Error(result.error);
+  if (signal.aborted) {
+    if (Number.isInteger(result?.downloadId)) notify({ type: "CANCEL_DOWNLOAD", downloadId: result.downloadId });
+    throw createAbortError();
+  }
+  return result?.downloadId;
 }
 
-// Drop a download request that is still queued, or remember it so a late browser
-// download ID is cancelled instead of leaving an unwanted file.
-function withdrawDownloadRequest(id) {
-  const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
-  if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
-  else abandonedDownloadIds.add(id);
-}
-
-async function start(config, context) {
-  if (activeController) return;
-  activeController = new AbortController();
+async function start(config) {
+  const controller = new AbortController();
+  activeController = controller;
   activeStatus = {
     running: true,
     countText: "0 / Preparing…",
@@ -143,18 +77,18 @@ async function start(config, context) {
     banner: "",
     bannerKind: "info",
     volumes: activeStatus.volumes || [],
-    context,
+    context: { runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`, ...config },
   };
   publishStatus();
   try {
     await runDownloadJob(config, {
-      signal: activeController.signal,
+      signal: controller.signal,
       onStatus: (status) => publishStatus(status),
       onVolume: async (bytes, filename) => {
         const blobUrl = URL.createObjectURL(new Blob([bytes], { type: "application/epub+zip" }));
         activeStatus.volumes = [...(activeStatus.volumes || []), { filename, url: blobUrl }];
         publishStatus();
-        await download(blobUrl, filename, false, activeController.signal);
+        await download(blobUrl, filename, controller.signal);
       },
     });
   } catch {
@@ -162,6 +96,7 @@ async function start(config, context) {
   } finally {
     activeController = null;
     publishStatus({ running: false, waitVisible: false, wait: "" });
+    notify({ type: "RUNNER_IDLE" });
   }
 }
 
@@ -169,17 +104,9 @@ function clearVolumes() {
   for (const volume of activeStatus.volumes || []) URL.revokeObjectURL(volume.url);
   activeStatus.volumes = [];
   publishStatus();
-  send({ type: "VOLUMES_CLEARED" }, true);
 }
 
-window.addEventListener("pagehide", () => {
-  closing = true;
-  for (const pending of pendingDownloads.values()) {
-    clearTimeout(pending.timeout);
-    pending.reject(new Error("The background download runner closed."));
-  }
-  pendingDownloads.clear();
-  abandonedDownloadIds.clear();
-});
-
-connect();
+// While idle, remind the service worker so it can close this document once no panel needs it.
+setInterval(() => {
+  if (!activeController) notify({ type: "RUNNER_IDLE" });
+}, IDLE_REPORT_MS);

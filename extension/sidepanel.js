@@ -11,7 +11,6 @@ import {
   checkLatestRelease,
   downloadAndInstallLatestUpdate,
 } from "./lib/updater.js";
-import { createReconnectingPort } from "./lib/reconnecting-port.js";
 import {
   DEFAULT_DELAY_MS,
   ScribbleFetcher,
@@ -37,15 +36,18 @@ import {
   createChapterSkipMatcher,
   formatDuration,
 } from "./lib/run-controller.js";
-import { RUN_STATE_KEYS } from "./lib/run-context.js";
 
-const pendingDownloads = new Map();
+/** Story fields a background run needs, and that a reopened panel restores from it. */
+const RUN_STATE_KEYS = [
+  "mode", "seriesId", "seriesUrl", "title", "author", "coverUrl", "description", "genres",
+  "totalChapters", "firstChapterUrl", "continueChapterUrl", "continueChapterLabel",
+  "tocEntries", "startBySeriesIndex", "startUrl", "startLabel", "grabAllRemaining",
+];
 const SKIPPED_CHAPTERS_STORAGE_KEY = "skippedChapterUrlsBySeries";
 const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:${encodeURIComponent(seriesId)}`;
 let skippedChapterSaveQueue = Promise.resolve();
 let skippedChapterSelectionRevision = 0;
 const pendingSkippedChapterLoads = new Map();
-let downloadRequestId = 0;
 let runnerStatus = null;
 let tabInspectionGeneration = 0;
 let backgroundVolumeSignature = null;
@@ -53,91 +55,36 @@ let remoteUpdateInProgress = false;
 let extensionUpdateLockId = null;
 let updateLockRenewalTimer = null;
 let remoteUpdateExpiryTimer = null;
-let updateLockRequestId = 0;
-const pendingUpdateLockRequests = new Map();
+let runnerVolumeClear = Promise.resolve();
 
-function rejectPendingRequests(pendingRequests, reason) {
-  for (const [requestId, pending] of pendingRequests) {
-    clearTimeout(pending.timeoutId);
-    pendingRequests.delete(requestId);
-    pending.reject(new Error(reason));
-  }
+/** Send a request to the service worker or runner, turning an `{ error }` reply into a rejection. */
+async function request(message) {
+  const result = await chrome.runtime.sendMessage(message);
+  if (result?.error) throw new Error(result.error);
+  return result;
 }
 
-/** Post a request to the background worker and settle it from its matching result message. */
-function sendPendingRequest(pendingRequests, requestId, message, { timeoutMs, timeoutMessage, unavailableMessage, details = {} }) {
-  return new Promise((resolve, reject) => {
-    const timeoutId = setTimeout(() => {
-      pendingRequests.delete(requestId);
-      reject(new Error(timeoutMessage));
-    }, timeoutMs);
-    pendingRequests.set(requestId, { resolve, reject, timeoutId, ...details });
-    if (!postContextMessage(message)) {
-      pendingRequests.delete(requestId);
-      clearTimeout(timeoutId);
-      reject(new Error(unavailableMessage));
-    }
-  });
-}
-
-const contextConnection = createReconnectingPort({
-  connectPort: () => chrome.runtime.connect({ name: "sidepanel-ui" }),
-  onMessage: (message) => {
-    if (message?.type === "DOWNLOAD_RESULT") {
-      const pending = pendingDownloads.get(message.requestId);
-      if (!pending) return;
-      pendingDownloads.delete(message.requestId);
-      clearTimeout(pending.timeoutId);
-      if (message.error) pending.reject(new Error(message.error));
-      else pending.resolve(message.downloadId);
-      return;
-    }
-    if (message?.type === "UPDATE_LOCK_RESULT") {
-      const pending = pendingUpdateLockRequests.get(message.requestId);
-      if (!pending) {
-        // A request can complete after its caller timed out or disconnected.
-        // Release any lock it acquired so the late response cannot strand the worker.
-        if (message.acquired && message.lockId) {
-          postContextMessage({ type: "UPDATE_LOCK_END", lockId: message.lockId }, { queueWhenDisconnected: true });
-        }
-        return;
-      }
-      pendingUpdateLockRequests.delete(message.requestId);
-      clearTimeout(pending.timeoutId);
-      if (message.acquired) {
-        extensionUpdateLockId = pending.lockId;
-        scheduleUpdateLockRenewal();
-      }
-      pending.resolve(message);
-      return;
-    }
-    if (message?.type === "UPDATE_LOCK_STATUS") {
-      remoteUpdateInProgress = Boolean(message.inProgress);
-      if (remoteUpdateExpiryTimer !== null) clearTimeout(remoteUpdateExpiryTimer);
+function applyUpdateLockStatus(message) {
+  remoteUpdateInProgress = Boolean(message?.inProgress);
+  if (remoteUpdateExpiryTimer !== null) clearTimeout(remoteUpdateExpiryTimer);
+  remoteUpdateExpiryTimer = null;
+  if (remoteUpdateInProgress && Number.isFinite(message.expiresAt)) {
+    remoteUpdateExpiryTimer = setTimeout(() => {
+      remoteUpdateInProgress = false;
       remoteUpdateExpiryTimer = null;
-      if (remoteUpdateInProgress && Number.isFinite(message.expiresAt)) {
-        remoteUpdateExpiryTimer = setTimeout(() => {
-          remoteUpdateInProgress = false;
-          remoteUpdateExpiryTimer = null;
-          syncUpdateButtonDisabledState();
-        }, Math.max(0, message.expiresAt - Date.now()));
-        remoteUpdateExpiryTimer?.unref?.();
-      }
       syncUpdateButtonDisabledState();
-      return;
-    }
-    if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
-    if (message?.type === "CONTROL_ERROR") showBanner(message.message, "error");
-  },
-  onDisconnect: () => {
-    rejectPendingRequests(pendingDownloads, "The background connection closed. Try saving the EPUB again.");
-    rejectPendingRequests(pendingUpdateLockRequests, "The background connection closed. Try updating again.");
-  },
-});
-
-function postContextMessage(message, options) {
-  return contextConnection.post(message, options);
+    }, Math.max(0, message.expiresAt - Date.now()));
+    remoteUpdateExpiryTimer?.unref?.();
+  }
+  syncUpdateButtonDisabledState();
 }
+
+// Status updates broadcast by the runner and the service worker. Never answer here:
+// requests are answered by the runner or the service worker.
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
+  else if (message?.type === "UPDATE_LOCK_STATUS") applyUpdateLockStatus(message);
+});
 
 function scheduleUpdateLockRenewal() {
   if (updateLockRenewalTimer !== null) clearTimeout(updateLockRenewalTimer);
@@ -145,13 +92,17 @@ function scheduleUpdateLockRenewal() {
   updateLockRenewalTimer = setTimeout(() => {
     updateLockRenewalTimer = null;
     if (!extensionUpdateLockId) return;
-    postContextMessage({ type: "UPDATE_LOCK_RENEW", lockId: extensionUpdateLockId }, { queueWhenDisconnected: true });
+    chrome.runtime.sendMessage({ type: "UPDATE_LOCK_RENEW", lockId: extensionUpdateLockId }).catch(() => {});
     scheduleUpdateLockRenewal();
   }, 60_000);
   updateLockRenewalTimer?.unref?.();
 }
 
-contextConnection.connect();
+// No runner answers when none is open, which means nothing is running.
+chrome.runtime.sendMessage({ type: "RUNNER_GET_STATUS" })
+  .then((status) => applyRemoteRunStatus(status || { running: false }), () => applyRemoteRunStatus({ running: false }));
+chrome.runtime.sendMessage({ type: "UPDATE_LOCK_STATUS_REQUEST" })
+  .then(applyUpdateLockStatus, () => {});
 
 const cache = new ChapterCache();
 const fetcher = new ScribbleFetcher({
@@ -213,22 +164,21 @@ function syncUpdateButtonDisabledState() {
   $("loadManualUrlBtn").disabled = !canStart;
 }
 
-function requestExtensionUpdateLock() {
-  const requestId = ++updateLockRequestId;
-  const lockId = `${Date.now()}-${Math.random().toString(36).slice(2)}-${requestId}`;
-  return sendPendingRequest(pendingUpdateLockRequests, requestId, { type: "UPDATE_LOCK_START", requestId, lockId }, {
-    timeoutMs: 10000,
-    timeoutMessage: "Timed out while reserving the extension for updating.",
-    unavailableMessage: "The background connection is unavailable. Try again.",
-    details: { lockId },
-  });
+async function requestExtensionUpdateLock() {
+  const lockId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const result = await request({ type: "UPDATE_LOCK_START", lockId });
+  if (result?.acquired) {
+    extensionUpdateLockId = lockId;
+    scheduleUpdateLockRenewal();
+  }
+  return result || { acquired: false };
 }
 
 function releaseExtensionUpdateLock() {
   if (!extensionUpdateLockId) return;
   if (updateLockRenewalTimer !== null) clearTimeout(updateLockRenewalTimer);
   updateLockRenewalTimer = null;
-  postContextMessage({ type: "UPDATE_LOCK_END", lockId: extensionUpdateLockId }, { queueWhenDisconnected: true });
+  chrome.runtime.sendMessage({ type: "UPDATE_LOCK_END", lockId: extensionUpdateLockId }).catch(() => {});
   extensionUpdateLockId = null;
 }
 
@@ -1249,13 +1199,8 @@ async function triggerBrowserDownload(epubBytes, filename) {
   await requestBackgroundDownload(blobUrl, safeName, false);
 }
 
-function requestBackgroundDownload(url, filename, saveAs) {
-  const requestId = ++downloadRequestId;
-  return sendPendingRequest(pendingDownloads, requestId, { type: "DOWNLOAD", requestId, url, filename, saveAs }, {
-    timeoutMs: 120000,
-    timeoutMessage: "The browser download request timed out.",
-    unavailableMessage: "The background download service is unavailable.",
-  });
+async function requestBackgroundDownload(url, filename, saveAs) {
+  return (await request({ type: "DOWNLOAD", url, filename, saveAs }))?.downloadId;
 }
 
 function renderVolumesList() {
@@ -1295,7 +1240,8 @@ function clearGeneratedVolumes() {
   }
   state.generatedBlobs.length = 0;
   renderVolumesList();
-  postContextMessage({ type: "CLEAR_VOLUMES" }, { queueWhenDisconnected: true });
+  // No runner answers when none is open, and then it holds no volumes either.
+  runnerVolumeClear = chrome.runtime.sendMessage({ type: "RUNNER_CLEAR_VOLUMES" }).catch(() => {});
 }
 
 async function maybeFetchCoverBytes(signal) {
@@ -1372,7 +1318,16 @@ async function launchBackgroundRun() {
   $("startRunBtn").disabled = true;
   $("updateExtBtn").disabled = true;
   showBanner("Starting background download…", "info");
-  postContextMessage({ type: "START_RUN", config }, { queueWhenDisconnected: true });
+  try {
+    await runnerVolumeClear;
+    const result = await request({ type: "START_RUN", config });
+    if (result?.cancelled) showBanner("Background start cancelled.", "info");
+    else if (result?.status) applyRemoteRunStatus(result.status);
+  } catch (err) {
+    showBanner(err.message, "error");
+  } finally {
+    syncUpdateButtonDisabledState();
+  }
 }
 
 /**
@@ -1805,7 +1760,7 @@ $("startRunBtn").addEventListener("click", launchBackgroundRun);
 $("stopRunBtn").addEventListener("click", () => {
   if (state.abortController) state.abortController.abort();
   if (!state.abortController || runnerStatus?.running) {
-    postContextMessage({ type: "STOP_RUN" }, { queueWhenDisconnected: true });
+    chrome.runtime.sendMessage({ type: "STOP_RUN" }).catch((err) => showBanner(`Could not stop the download: ${err.message}`, "error"));
   }
 });
 

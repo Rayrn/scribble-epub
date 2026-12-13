@@ -48,7 +48,7 @@ node test/run.mjs --unit --coverage
 
 Tests are organised by scope.
 `test/unit/lib/` mirrors `extension/lib/` and covers isolated module behaviour, including state transitions and async cache hydration with mocked cache reads.
-`test/integration/` covers the background, offscreen, and side panel entry points, plus reconnecting panel port behaviour.
+`test/integration/` covers the background, offscreen, and side panel entry points and the messages between them.
 The `npm run test:unit`, `npm run test:integration`, and `npm run test:coverage` commands are shortcuts to the same runner.
 
 Syntax-check the extension entrypoints without mutating any files:
@@ -56,7 +56,7 @@ Syntax-check the extension entrypoints without mutating any files:
 ```bash
 node --check extension/background.js
 node --check extension/sidepanel.js
-node --check extension/lib/reconnecting-port.js
+node --check extension/offscreen.js
 node --check extension/lib/run-controller.js
 node --check extension/lib/updater.js
 ```
