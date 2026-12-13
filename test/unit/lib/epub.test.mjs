@@ -183,26 +183,28 @@ test("automatic boundaries do not split a final remainder shorter than the targe
 });
 
 const automaticBoundaryLayouts = [
-  { name: "plain titles", count: 250, chunkSize: 100, titles: {} },
-  { name: "an interlude near the target", count: 250, chunkSize: 100, titles: { 97: "Interlude – Royalty" } },
-  { name: "a book reset inside the volume", count: 250, chunkSize: 100, titles: { 60: "Chapter One – New Book" } },
-  { name: "a book reset near the end", count: 230, chunkSize: 100, titles: { 199: "Chapter One – New Book" } },
-  { name: "an interlude in a short remainder", count: 95, chunkSize: 100, titles: { 90: "Interlude – Late Story" } },
-  { name: "exactly one volume", count: 100, chunkSize: 100, titles: {} },
-  { name: "one chapter over a volume", count: 101, chunkSize: 100, titles: {} },
-  { name: "a chunk of one", count: 5, chunkSize: 1, titles: {} },
-  { name: "an unusable chunk size", count: 7, chunkSize: 0, titles: {} },
+  { name: "plain titles", count: 250, chunkSize: 100, titles: {}, expectedCuts: [100, 200] },
+  { name: "an interlude near the target", count: 250, chunkSize: 100, titles: { 97: "Interlude – Royalty" }, expectedCuts: [97, 197] },
+  { name: "a book reset inside the volume", count: 250, chunkSize: 100, titles: { 60: "Chapter One – New Book" }, expectedCuts: [60, 160] },
+  { name: "a book reset near the end", count: 230, chunkSize: 100, titles: { 199: "Chapter One – New Book" }, expectedCuts: [100, 199] },
+  { name: "an interlude in a short remainder", count: 95, chunkSize: 100, titles: { 90: "Interlude – Late Story" }, expectedCuts: [] },
+  { name: "exactly one volume", count: 100, chunkSize: 100, titles: {}, expectedCuts: [] },
+  { name: "one chapter over a volume", count: 101, chunkSize: 100, titles: {}, expectedCuts: [100] },
+  { name: "a chunk of one", count: 5, chunkSize: 1, titles: {}, expectedCuts: [1, 2, 3, 4] },
+  { name: "an unusable chunk size", count: 7, chunkSize: 0, titles: {}, expectedCuts: [] },
 ];
 
-for (const { name, count, chunkSize, titles } of automaticBoundaryLayouts) {
-  test(`suggested splits match the automatic chunking with ${name}`, () => {
+for (const { name, count, chunkSize, titles, expectedCuts } of automaticBoundaryLayouts) {
+  test(`automatic cuts with ${name} are fixed and shared by suggestions and chunking`, () => {
     const chapters = Array.from({ length: count }, (_, index) => ({ title: titles[index] || `Chapter ${index + 1}: Story` }));
 
     const suggested = discoverVolumeBoundarySuggestions(chapters, { chunkSize }).map(({ afterIndex }) => afterIndex);
     const sizes = chunkChaptersIntoVolumes(chapters, { chunkSize }).map(({ chapters: volume }) => volume.length);
     const cuts = sizes.slice(0, -1).map((size, index) => sizes.slice(0, index + 1).reduce((sum, n) => sum + n, 0));
 
-    assert.deepEqual(suggested, cuts);
+    // Suggestions and chunking share their cut logic, so agreeing is not enough: pin the cuts too.
+    assert.deepEqual(suggested, expectedCuts);
+    assert.deepEqual(cuts, expectedCuts);
     assert.equal(sizes.reduce((sum, n) => sum + n, 0), count);
   });
 }
