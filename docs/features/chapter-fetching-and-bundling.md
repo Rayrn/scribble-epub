@@ -15,6 +15,7 @@ Fetches Scribble Hub chapters strictly **oldest to newest** from any starting po
 - Edited split positions can be any distance apart. Positions after the end of the grab are ignored, and chapters after the last edited position are split automatically.
 - Leave the field empty to use automatic title-aware splitting during fetch and re-pack.
 - Skip unwanted chapters by selecting them from the list or using **Find announcements**, which also loads the chapter list when needed. Skipped chapters are still cached, but are left out of new and re-packed EPUBs.
+- Each story remembers its own skip selection, and changes made in one Side Panel window appear in any other open on the same story.
 - The skip list marks where each EPUB in the current grab starts, using the edited split positions or the automatic suggestions.
 
 ## How it works
@@ -44,6 +45,7 @@ Each chapter is sanitised into strict XHTML (`OEBPS/chapters/ch-NNNN.xhtml`) wit
 - Every fetched chapter is stored raw in `IndexedDB` (`scribble-to-epub-cache`) before cleaning.
 - Cached chapters load in `0ms` with zero network traffic if a run is stopped and resumed.
 - **Re-pack All Cached Chapters** rebuilds volumes in under a second when you change `Per EPUB` chunk size or toggle cleanup options.
+- **Start** and **Re-pack** use the settings shown when you click them; later edits apply to the next run.
 - **Export, import or clear specific chapters** manages the currently open series' cache; imports validate and merge chapter records, replacing matching chapter IDs after confirmation.
 - Cache exports are versioned JSON files that can move chapter data between extension installations.
 - **Clear All** deletes all cached chapters and metadata for the currently open series.

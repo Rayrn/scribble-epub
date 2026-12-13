@@ -45,9 +45,9 @@ const RUN_STATE_KEYS = [
 ];
 const SKIPPED_CHAPTERS_STORAGE_KEY = "skippedChapterUrlsBySeries";
 const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:${encodeURIComponent(seriesId)}`;
-let skippedChapterSaveQueue = Promise.resolve();
-let skippedChapterSelectionRevision = 0;
-const pendingSkippedChapterLoads = new Map();
+// Every story's saved skip selection, loaded at boot and kept current from storage changes.
+const savedSkipSelections = new Map();
+let startingRun = false;
 let runnerStatus = null;
 let tabInspectionGeneration = 0;
 let backgroundVolumeSignature = null;
@@ -158,7 +158,7 @@ window.addEventListener("pagehide", () => {
 });
 
 function syncUpdateButtonDisabledState() {
-  const canStart = canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress);
+  const canStart = canStartBackgroundRun(state.running || startingRun, updateInProgress || remoteUpdateInProgress);
   $("updateExtBtn").disabled = !canStart;
   $("startRunBtn").disabled = !canStart;
   $("loadManualUrlBtn").disabled = !canStart;
@@ -325,29 +325,30 @@ function describeEditedSplits() {
     : "Edited split positions will be used for this grab.";
 }
 
-function getCachedChapterIndex(entry, chapters) {
+function getCachedChapterIndex(entry, chapters, seriesId = state.seriesId) {
   if (!entry) return -1;
   const urlIndex = chapters.findIndex((chapter) => chapter.url === entry.url);
   if (urlIndex >= 0 || !entry.chapterId) return urlIndex;
   return chapters.findIndex((chapter) =>
     String(chapter.chapterId) === String(entry.chapterId) &&
-    String(chapter.seriesId || state.seriesId) === String(entry.seriesId || state.seriesId));
+    String(chapter.seriesId || seriesId) === String(entry.seriesId || seriesId));
 }
 
-function mapManualBreaksToCachedChapters(chapters) {
-  const selectionLimit = getSelectionLimit();
-  const breaks = getManualVolumeBreaks(selectionLimit);
-  if (breaks == null || breaks.length === 0) return breaks;
-
-  const startIndex = state.tocEntries.findIndex((entry) => entry.url === state.startUrl);
+/**
+ * Split positions are relative to the selected grab, while a re-pack may include older or
+ * newer cached chapters, so map each cut onto the cached list by chapter identity.
+ */
+function mapManualBreaksToCachedChapters(chapters, { breaks, tocEntries, startUrl, selectionLimit, seriesId }) {
+  if (breaks.length === 0) return breaks;
+  const startIndex = tocEntries.findIndex((entry) => entry.url === startUrl);
   if (startIndex < 0) {
     showBanner("Manual split positions need the loaded chapter list to map them onto cached chapters.", "error");
     return null;
   }
 
-  const selectedEntries = state.tocEntries.slice(startIndex, startIndex + selectionLimit);
+  const selectedEntries = tocEntries.slice(startIndex, startIndex + selectionLimit);
   return breaks.flatMap((position) => {
-    const index = getCachedChapterIndex(selectedEntries[position - 1], chapters);
+    const index = getCachedChapterIndex(selectedEntries[position - 1], chapters, seriesId);
     return index >= 0 ? [index + 1] : [];
   });
 }
@@ -838,7 +839,6 @@ function restoreRunnerContext(context) {
     resetRunnerSeriesState(state);
     clearStoryScopedInputs();
     state.skippedChapterUrls = new Set();
-    markSkippedChapterSelectionChanged();
     $("tocPickerWrap").hidden = true;
   }
   for (const key of RUN_STATE_KEYS) {
@@ -862,7 +862,6 @@ function restoreRunnerContext(context) {
   }
   if (Array.isArray(context.skipUrls)) {
     state.skippedChapterUrls = new Set(context.skipUrls);
-    markSkippedChapterSelectionChanged();
   }
   renderSkippedChapterList();
   if (Number.isFinite(context.delaySeconds)) $("delaySecondsInput").value = context.delaySeconds;
@@ -930,63 +929,50 @@ function renderTocDropdown(filterText = "", { selectFallback = true } = {}) {
   }
 }
 
-function loadSkippedChapterUrls(seriesId, inspectionGeneration = null) {
-  const key = skippedChapterStorageKey(seriesId);
-  const selectionRevision = skippedChapterSelectionRevision;
-  const load = chrome.storage.local.get(key).then((stored) => {
-    if (state.seriesId !== seriesId ||
-        selectionRevision !== skippedChapterSelectionRevision ||
-        (inspectionGeneration !== null && !isCurrentIdleInspection(inspectionGeneration))) return false;
-    state.skippedChapterUrls = new Set(Array.isArray(stored[key]) ? stored[key] : []);
-    markSkippedChapterSelectionChanged();
-    renderSkippedChapterList();
-    return true;
-  });
-  const loads = pendingSkippedChapterLoads.get(seriesId) || new Set();
-  pendingSkippedChapterLoads.set(seriesId, loads);
-  let trackedLoad;
-  trackedLoad = load.finally(() => {
-    loads.delete(trackedLoad);
-    if (loads.size === 0) pendingSkippedChapterLoads.delete(seriesId);
-  });
-  loads.add(trackedLoad);
-  return trackedLoad;
-}
-
-async function waitForSkippedChapterState(seriesId) {
-  while (state.seriesId === seriesId) {
-    const selectionRevision = skippedChapterSelectionRevision;
-    const saveQueue = skippedChapterSaveQueue;
-    const loads = [...(pendingSkippedChapterLoads.get(seriesId) || [])];
-    await Promise.all([...loads, saveQueue]);
-    if (state.seriesId !== seriesId) return false;
-    if (skippedChapterSaveQueue === saveQueue &&
-        !(pendingSkippedChapterLoads.get(seriesId)?.size) &&
-        skippedChapterSelectionRevision === selectionRevision) return true;
+async function loadSavedSkipSelections() {
+  try {
+    const stored = await chrome.storage.local.get(null);
+    for (const [key, urls] of Object.entries(stored || {})) rememberSkipSelection(key, urls);
+  } catch (err) {
+    showBanner(`Could not load skipped chapter selections: ${err.message}`, "error");
   }
-  return false;
 }
 
-function markSkippedChapterSelectionChanged() {
-  skippedChapterSelectionRevision += 1;
+function rememberSkipSelection(key, urls) {
+  if (!key.startsWith(`${SKIPPED_CHAPTERS_STORAGE_KEY}:`)) return false;
+  const seriesId = decodeURIComponent(key.slice(SKIPPED_CHAPTERS_STORAGE_KEY.length + 1));
+  savedSkipSelections.set(seriesId, Array.isArray(urls) ? urls : []);
+  return seriesId;
 }
+
+// Another panel may change the open story's skip selection.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") return;
+  for (const [key, { newValue }] of Object.entries(changes)) {
+    const seriesId = rememberSkipSelection(key, newValue);
+    if (seriesId && seriesId === state.seriesId && !state.running) {
+      state.skippedChapterUrls = new Set(savedSkipSelections.get(seriesId));
+      renderSkippedChapterList();
+    }
+  }
+});
 
 function resetSkippedChapterSelectionForStoryChange(previousSeriesId) {
   if (previousSeriesId === state.seriesId) return;
-  state.skippedChapterUrls = new Set();
-  markSkippedChapterSelectionChanged();
+  state.skippedChapterUrls = new Set(savedSkipSelections.get(state.seriesId) || []);
   renderSkippedChapterList();
 }
 
 async function saveSkippedChapterUrls() {
   const seriesId = state.seriesId;
   if (!seriesId) return;
-  const key = skippedChapterStorageKey(seriesId);
   const urls = [...state.skippedChapterUrls];
-  skippedChapterSaveQueue = skippedChapterSaveQueue
-    .catch(() => {})
-    .then(() => chrome.storage.local.set({ [key]: urls }));
-  await skippedChapterSaveQueue;
+  savedSkipSelections.set(seriesId, urls);
+  try {
+    await chrome.storage.local.set({ [skippedChapterStorageKey(seriesId)]: urls });
+  } catch (err) {
+    showBanner(`Could not save skipped chapter selections: ${err.message}`, "error");
+  }
 }
 
 function renderSkippedChapterList() {
@@ -1136,8 +1122,6 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null, inspe
     clearStoryScopedInputs();
     $("skipChapterFilterInput").value = "";
   }
-  await loadSkippedChapterUrls(state.seriesId, generation);
-  if (!isCurrentIdleInspection(generation)) return;
   renderStoryState();
 }
 
@@ -1244,22 +1228,25 @@ function clearGeneratedVolumes() {
   runnerVolumeClear = chrome.runtime.sendMessage({ type: "RUNNER_CLEAR_VOLUMES" }).catch(() => {});
 }
 
-async function maybeFetchCoverBytes(signal) {
-  if (!$("optIncludeCover").checked || !state.coverUrl) return null;
+/** The story's cover image, when covers are on and it can be fetched. */
+async function maybeFetchCoverBytes(story = state, includeCover = $("optIncludeCover").checked) {
+  if (!includeCover || !story.coverUrl) return null;
   try {
-    return await fetcher.fetchBinary(state.coverUrl, {
-      referer: state.seriesUrl || "https://www.scribblehub.com/",
-      signal,
+    return await fetcher.fetchBinary(story.coverUrl, {
+      referer: story.seriesUrl || "https://www.scribblehub.com/",
     });
   } catch {
     return null;
   }
 }
 
-async function emitVolume(volumeDescriptor, coverAsset) {
+async function emitVolume(volumeDescriptor, coverAsset, {
+  story = state,
+  config = { ...metadataOverrides(), options: readEpubOptions() },
+} = {}) {
   const epubBytes = await buildVolumeEpub(volumeDescriptor, {
-    state,
-    config: { ...metadataOverrides(), options: readEpubOptions() },
+    state: story,
+    config,
     cover: coverAsset,
     buildEpub: buildEpubBytes,
   });
@@ -1285,47 +1272,27 @@ function buildBackgroundRunConfig() {
 }
 
 async function launchBackgroundRun() {
-  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
+  if (startingRun || !canStartBackgroundRun(state.running, updateInProgress)) return;
   if (!state.startUrl && !(state.mode === "series" && state.seriesUrl)) {
     showBanner("Choose a starting chapter first (or click Load Full Chapter List).", "error");
     return;
   }
   if (getManualVolumeBreaks(getSelectionLimit()) === null) return;
-  const requestedSeriesId = state.seriesId;
-  try {
-    if (!(await waitForSkippedChapterState(requestedSeriesId))) {
-      showBanner("The story changed while preparing the download. Review the selection and start again.", "info");
-      return;
-    }
-  } catch (err) {
-    showBanner(`Could not load or save skipped chapter selections: ${err.message}`, "error");
-    return;
-  }
-  // Split positions can be edited while skip settings settle, so validate them again.
-  if (getManualVolumeBreaks(getSelectionLimit()) === null) return;
+  // The run uses the settings as they are now; later edits apply to the next run.
   const config = JSON.parse(JSON.stringify(buildBackgroundRunConfig()));
-  const seriesId = config.state.seriesId;
-  const selectionRevision = skippedChapterSelectionRevision;
-  const manualBreaksInput = $("volumeBreaksInput").value;
-  await savePrefs();
-  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
-  if (state.seriesId !== seriesId || skippedChapterSelectionRevision !== selectionRevision ||
-      JSON.stringify(buildBackgroundRunConfig()) !== JSON.stringify(config) ||
-      $("volumeBreaksInput").value !== manualBreaksInput) {
-    showBanner("The story or run settings changed while preparing the download. Review the selection and start again.", "info");
-    return;
-  }
+  startingRun = true;
   $("startRunBtn").disabled = true;
   $("updateExtBtn").disabled = true;
   showBanner("Starting background download…", "info");
   try {
-    await runnerVolumeClear;
+    await Promise.all([savePrefs(), runnerVolumeClear]);
     const result = await request({ type: "START_RUN", config });
     if (result?.cancelled) showBanner("Background start cancelled.", "info");
     else if (result?.status) applyRemoteRunStatus(result.status);
   } catch (err) {
     showBanner(err.message, "error");
   } finally {
+    startingRun = false;
     syncUpdateButtonDisabledState();
   }
 }
@@ -1444,61 +1411,55 @@ async function handleLoadFullToc({ keepStartPoint = false } = {}) {
 
 async function handleRepackCached() {
   if (!state.seriesId || state.running) return;
-  const seriesId = state.seriesId;
-  const selectionRevision = skippedChapterSelectionRevision;
-  const runConfig = JSON.stringify(buildBackgroundRunConfig());
-  const manualBreaksInput = $("volumeBreaksInput").value;
-  const selectionIsCurrent = () => state.seriesId === seriesId &&
-    skippedChapterSelectionRevision === selectionRevision &&
-    JSON.stringify(buildBackgroundRunConfig()) === runConfig &&
-    $("volumeBreaksInput").value === manualBreaksInput &&
-    !state.running && !runnerStatus?.running && !updateInProgress;
+  const selectionLimit = getSelectionLimit();
+  const breaks = getManualVolumeBreaks(selectionLimit);
+  if (breaks == null) return;
+  // Re-pack with the story and settings as they are now, even if they change while it works.
+  const story = { ...state, tocEntries: [...state.tocEntries] };
+  const { seriesId, tocEntries } = story;
+  const skippedUrls = [...state.skippedChapterUrls];
+  const chunkSize = getChunkSize();
+  const seriesTitle = readMetadataInputs().title || state.title || "Series";
+  const epubConfig = { ...metadataOverrides(), options: readEpubOptions() };
+  const includeCover = $("optIncludeCover").checked;
+
   const cachedChapters = await cache.getChaptersForSeries(seriesId);
-  if (!selectionIsCurrent()) {
-    showBanner("The story or run settings changed while cached chapters were loading. Review the selection and re-pack again.", "info");
-    return;
-  }
   if (cachedChapters.length === 0) {
     showBanner("No cached chapters found for this series yet.", "error");
     return;
   }
 
-  // Order cached chapters chronologically: prefer TOC order if loaded, else chain prevUrl->nextUrl, else chapterId ascending
+  // Order cached chapters chronologically: prefer TOC order if loaded, else chapterId ascending
   let ordered = [];
-  if (state.tocEntries.length > 0) {
+  if (tocEntries.length > 0) {
     const byUrl = new Map(cachedChapters.map((c) => [c.url, c]));
-    ordered = state.tocEntries.map((e) => byUrl.get(e.url)).filter(Boolean);
+    ordered = tocEntries.map((e) => byUrl.get(e.url)).filter(Boolean);
   }
   if (ordered.length < cachedChapters.length) {
     ordered = [...cachedChapters].sort(
       (a, b) => (Number(a.chapterId) || 0) - (Number(b.chapterId) || 0)
     );
   }
-  const isSkipped = createChapterSkipMatcher(state.tocEntries, [...state.skippedChapterUrls], state.seriesId);
+  const isSkipped = createChapterSkipMatcher(tocEntries, skippedUrls, seriesId);
   ordered = ordered.map((chapter) => ({ ...chapter, omitFromEpub: isSkipped(chapter) }));
   const skippedCount = ordered.filter((chapter) => chapter.omitFromEpub).length;
 
-  const chunkSize = getChunkSize();
-  // Split positions are relative to the selected grab, while a re-pack may
-  // include older or newer cached chapters. Map each cut by chapter identity.
-  const manualBreaks = mapManualBreaksToCachedChapters(ordered);
+  const manualBreaks = mapManualBreaksToCachedChapters(ordered, {
+    breaks, tocEntries, startUrl: story.startUrl, selectionLimit, seriesId,
+  });
   if (manualBreaks == null) return;
   const firstNum = extractChapterNumberFromTitle(ordered[0]?.title) || 1;
   const volumes = chunkChaptersIntoVolumes(ordered, {
     chunkSize,
     startNumber: firstNum,
-    seriesTitle: readMetadataInputs().title || state.title || "Series",
+    seriesTitle,
     manualBreaks,
   });
 
-  const coverAsset = await maybeFetchCoverBytes(null);
-  if (!selectionIsCurrent()) {
-    showBanner("The story or run settings changed while preparing the EPUBs. Review the selection and re-pack again.", "info");
-    return;
-  }
+  const coverAsset = await maybeFetchCoverBytes(story, includeCover);
   let emittedVolumes = 0;
   for (const vol of volumes) {
-    if (await emitVolume(vol, coverAsset)) emittedVolumes += 1;
+    if (await emitVolume(vol, coverAsset, { story, config: epubConfig })) emittedVolumes += 1;
   }
   showBanner(
     `Re-packed ${ordered.length - skippedCount} chapter(s) into ${emittedVolumes} EPUB volume(s); ${skippedCount} selected chapter(s) skipped.`,
@@ -1631,7 +1592,6 @@ $("skipChapterList").addEventListener("change", async (event) => {
   if (!checkbox) return;
   if (checkbox.checked) state.skippedChapterUrls.add(checkbox.dataset.chapterUrl);
   else state.skippedChapterUrls.delete(checkbox.dataset.chapterUrl);
-  markSkippedChapterSelectionChanged();
   await saveSkippedChapterUrls();
   $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
 });
@@ -1640,7 +1600,6 @@ $("findAnnouncementChaptersBtn").addEventListener("click", async () => {
   if (!state.tocEntries.length && !(await ensureTocLoaded())) return;
   const matches = state.tocEntries.filter((entry) => /\bannouncements?\b/i.test(entry.title));
   for (const entry of matches) state.skippedChapterUrls.add(entry.url);
-  if (matches.length) markSkippedChapterSelectionChanged();
   renderSkippedChapterList();
   await saveSkippedChapterUrls();
   showBanner(matches.length
@@ -1650,7 +1609,6 @@ $("findAnnouncementChaptersBtn").addEventListener("click", async () => {
 
 $("clearSkippedChaptersBtn").addEventListener("click", async () => {
   state.skippedChapterUrls.clear();
-  markSkippedChapterSelectionChanged();
   renderSkippedChapterList();
   await saveSkippedChapterUrls();
 });
@@ -1823,7 +1781,7 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 
 // Boot
 $("extVersionLabel").textContent = `v${chrome.runtime.getManifest().version}`;
-await loadPrefs();
+await Promise.all([loadPrefs(), loadSavedSkipSelections()]);
 await detectActiveTab({ silentIfNonScribble: true });
 
 // Silent background check for newer GitHub Release

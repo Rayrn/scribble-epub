@@ -190,7 +190,7 @@ async function loadSidePanel(options = {}) {
       set: async (values) => options.storageSet
         ? options.storageSet(values)
         : Object.assign(savedPrefs, values),
-    } },
+    }, onChanged: event() },
     tabs: { onActivated: event(), onUpdated: event(), query: async () => options.tabs || [] },
     scripting: { executeScript: async (...args) => options.executeScript?.(...args) || [] },
   };
@@ -274,7 +274,7 @@ async function loadSidePanel(options = {}) {
       handleExportSeriesCache, handleClearSelectedCache, setStartPoint, renderStoryState, renderTocDropdown,
       hydrateFromCachedSeries, applyParsedDocument, detectActiveTab,
       handleLoadFullToc, launchBackgroundRun, handleRepackCached,
-      loadSkippedChapterUrls, saveSkippedChapterUrls, autoDiscoverVolumeBoundaries,
+      saveSkippedChapterUrls, resetSkippedChapterSelectionForStoryChange, autoDiscoverVolumeBoundaries,
       clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
       requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
@@ -1085,30 +1085,7 @@ test("repacking maps split positions from the selected start onto cached chapter
   assert.deepEqual(Array.from(chunkOptions.manualBreaks), [13, 18]);
 });
 
-test("starting a run is cancelled if the story or skip selection changes while preferences save", async () => {
-  let releaseSave;
-  const { port, internals } = await loadSidePanel({
-    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
-  });
-  internals.state.mode = "series";
-  internals.state.seriesId = "series-a";
-  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
-  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
-  internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
-  const starting = internals.launchBackgroundRun();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  internals.restoreRunnerContext({
-    state: { seriesId: "series-b", mode: "series", title: "Story B", tocEntries: [] },
-    skipUrls: ["/chapter/b"],
-  });
-  releaseSave();
-  await starting;
-
-  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
-});
-
-test("starting a run is cancelled if visible run settings change while preferences save", async () => {
+test("a run uses the story and settings from when Start was clicked", async () => {
   let releaseSave;
   const { port, byId, internals } = await loadSidePanel({
     storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
@@ -1117,29 +1094,39 @@ test("starting a run is cancelled if visible run settings change while preferenc
   internals.state.seriesId = "series-a";
   internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
   internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  byId("chunkSizeInput").value = "40";
   const starting = internals.launchBackgroundRun();
   await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byId("startRunBtn").disabled, true);
 
+  internals.restoreRunnerContext({
+    state: { seriesId: "series-b", mode: "series", title: "Story B", tocEntries: [] },
+    skipUrls: ["/chapter/b"],
+  });
   byId("chunkSizeInput").value = "25";
   releaseSave();
   await starting;
 
-  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
-  assert.match(byId("statusBanner").textContent, /run settings changed/);
+  const start = port.messages.find((message) => message.type === "START_RUN");
+  assert.equal(start.config.state.seriesId, "series-a");
+  assert.deepEqual(Array.from(start.config.skipUrls), ["/chapter/a"]);
+  assert.equal(start.config.chunkSize, 40);
 });
-
-test("repacking is cancelled if the selected story changes while its cache is loading", async () => {
+test("re-packing uses the story and settings from when it was clicked", async () => {
   let resolveCachedChapters;
-  let cacheReads = 0;
-  let chunkCalls = 0;
+  const cacheReads = [];
+  const chunkCalls = [];
   const panel = await loadSidePanel({
     cache: {
-      getChaptersForSeries: () => cacheReads++ === 0
-        ? new Promise((resolve) => { resolveCachedChapters = resolve; })
-        : Promise.resolve([]),
+      getChaptersForSeries: (seriesId) => {
+        cacheReads.push(seriesId);
+        if (cacheReads.length > 1) return Promise.resolve([]);
+        return new Promise((resolve) => { resolveCachedChapters = resolve; });
+      },
     },
-    chunkChaptersIntoVolumes: () => {
-      chunkCalls += 1;
+    chunkChaptersIntoVolumes: (chapters, options) => {
+      chunkCalls.push({ chapters, options });
       return [];
     },
   });
@@ -1161,8 +1148,11 @@ test("repacking is cancelled if the selected story changes while its cache is lo
   }]);
   await repacking;
 
-  assert.equal(chunkCalls, 0);
-  assert.match(panel.byId("statusBanner").textContent, /story or run settings changed/);
+  assert.equal(cacheReads[0], "series-a");
+  assert.equal(chunkCalls.length, 1);
+  assert.equal(chunkCalls[0].options.seriesTitle, "Story A");
+  assert.deepEqual(Array.from(chunkCalls[0].chapters, (chapter) => chapter.omitFromEpub), [false]);
+  assert.match(panel.byId("statusBanner").textContent, /Re-packed 1 chapter/);
 });
 
 test("tab inspection stops after a background run restores its settings", async () => {
@@ -1243,7 +1233,7 @@ test("a pending chapter inspection cannot replace a newer tab selection", async 
   assert.equal(panel.byId("startChapterLabel").textContent, "Chapter 7: Second");
 });
 
-test("changing stories clears old skip choices before asynchronous cache hydration", async () => {
+test("changing stories swaps in the new story's saved skips before asynchronous cache hydration", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/series-b/story-b/";
   let resolveCachedSeries;
   const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
@@ -1259,9 +1249,9 @@ test("changing stories clears old skip choices before asynchronous cache hydrati
       async getChaptersForSeries() { return []; },
       async saveSeries() {},
     },
-    storageGet: (key) => Promise.resolve({
-      [key]: key === "skippedChapterUrlsBySeries:series-b" ? ["/chapter/b"] : undefined,
-    }),
+    storageGet: async (keys) => (keys === null
+      ? { "skippedChapterUrlsBySeries:series-b": ["/chapter/b"], "skippedChapterUrlsBySeries:series-a": ["/chapter/a"] }
+      : { ...keys }),
   }));
 
   panel.internals.state.seriesId = "series-a";
@@ -1269,8 +1259,8 @@ test("changing stories clears old skip choices before asynchronous cache hydrati
   const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
 
   assert.equal(panel.internals.state.seriesId, "series-b");
-  assert.deepEqual(Array.from(panel.internals.state.skippedChapterUrls), []);
-  assert.deepEqual(Array.from(panel.internals.buildBackgroundRunConfig().skipUrls), []);
+  assert.deepEqual(Array.from(panel.internals.state.skippedChapterUrls), ["/chapter/b"]);
+  assert.deepEqual(Array.from(panel.internals.buildBackgroundRunConfig().skipUrls), ["/chapter/b"]);
 
   resolveCachedSeries(null);
   await inspection;
@@ -1280,10 +1270,9 @@ test("changing stories clears old skip choices before asynchronous cache hydrati
 
 test("an idle inspection cannot replace skip settings restored from a running background job", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
-  let releaseSkipRead;
-  let skipReadStarted;
-  const started = new Promise((resolve) => { skipReadStarted = resolve; });
-  const delayedRead = new Promise((resolve) => { releaseSkipRead = resolve; });
+  let releaseCachedSeries;
+  let cacheReadStarted;
+  const started = new Promise((resolve) => { cacheReadStarted = resolve; });
   const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
     tabs: [],
     parseSeriesDocument: () => ({
@@ -1291,9 +1280,15 @@ test("an idle inspection cannot replace skip settings restored from a running ba
       coverUrl: null, description: "", genres: [], totalChapters: 0,
       firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
     }),
-    storageGet: (keys) => typeof keys === "string"
-      ? (skipReadStarted(), delayedRead)
-      : Object.fromEntries(Object.keys(keys).map((key) => [key, keys[key]])),
+    storageGet: async (keys) => (keys === null ? { "skippedChapterUrlsBySeries:411747": ["stale-storage-selection"] } : { ...keys }),
+    cache: {
+      getSeries: () => {
+        cacheReadStarted();
+        return new Promise((resolve) => { releaseCachedSeries = resolve; });
+      },
+      async getChaptersForSeries() { return []; },
+      async saveSeries() {},
+    },
   }));
 
   const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
@@ -1307,7 +1302,7 @@ test("an idle inspection cannot replace skip settings restored from a running ba
       skipUrls: ["https://www.scribblehub.com/read/story/chapter/announcement/"],
     },
   });
-  releaseSkipRead({ "skippedChapterUrls:411747": ["stale-storage-selection"] });
+  releaseCachedSeries(null);
   await inspection;
 
   assert.equal(panel.internals.state.title, "Background Story");
@@ -1316,7 +1311,6 @@ test("an idle inspection cannot replace skip settings restored from a running ba
   ]);
   assert.equal(panel.byId("volumeBreaksInput").value, "20, 41");
 });
-
 test("TOC loading reports fetch errors and cancellation and always restores controls", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   const failed = await loadSidePanel(seriesPageOptions(seriesUrl, {
@@ -1534,98 +1528,28 @@ test("announcement discovery selects per-series chapters to skip and clears the 
   assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), []);
 });
 
-test("skip selections load only for the currently selected series", async () => {
-  let resolveSeriesA;
-  const { internals } = await loadSidePanel({
-    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
-      ? new Promise((resolve) => { resolveSeriesA = resolve; })
-      : Promise.resolve({ [key]: ["/chapter/b"] }),
+test("each story opens with its saved skips, and another panel's changes reach the open story", async () => {
+  const { chrome, internals } = await loadSidePanel({
+    storageGet: async (keys) => (keys === null
+      ? { "skippedChapterUrlsBySeries:series-a": ["/chapter/a"], "skippedChapterUrlsBySeries:series-b": ["/chapter/b"], chunkSize: 50 }
+      : { ...keys }),
   });
   internals.state.seriesId = "series-a";
-  const loadingA = internals.loadSkippedChapterUrls("series-a");
+  internals.resetSkippedChapterSelectionForStoryChange("");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/a"]);
+
+  chrome.storage.onChanged.emit({ "skippedChapterUrlsBySeries:series-b": { newValue: ["/chapter/b2"] } }, "local");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/a"]);
+  chrome.storage.onChanged.emit({ "skippedChapterUrlsBySeries:series-a": { newValue: ["/chapter/a2"] } }, "local");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/a2"]);
+  chrome.storage.onChanged.emit({ "skippedChapterUrlsBySeries:series-a": { newValue: ["/elsewhere"] } }, "session");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/a2"]);
+
   internals.state.seriesId = "series-b";
-  await internals.loadSkippedChapterUrls("series-b");
-  resolveSeriesA({ "skippedChapterUrlsBySeries:series-a": ["/chapter/a"] });
-  await loadingA;
-
-  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/b"]);
+  internals.resetSkippedChapterSelectionForStoryChange("series-a");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/b2"]);
 });
-
-test("a pending skip-storage read cannot overwrite a newly selected announcement", async () => {
-  let resolveStoredSelection;
-  const { byId, internals } = await loadSidePanel({
-    storageGet: (key) => {
-      if (key === "skippedChapterUrlsBySeries:series-a") {
-        return new Promise((resolve) => { resolveStoredSelection = resolve; });
-      }
-      return Promise.resolve(typeof key === "string" ? { [key]: undefined } : key);
-    },
-  });
-  internals.state.seriesId = "series-a";
-  internals.state.tocEntries = [
-    { index: 1, title: "Chapter 1: Story", url: "/chapter/1" },
-    { index: 2, title: "Announcement! Update", url: "/chapter/announcement" },
-  ];
-  const loading = internals.loadSkippedChapterUrls("series-a");
-
-  await byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
-  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": [] });
-  await loading;
-
-  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/announcement"]);
-  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/announcement"]);
-});
-
-test("a run waits for pending stored skip selections before sending its config", async () => {
-  let resolveStoredSelection;
-  const { port, internals } = await loadSidePanel({
-    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
-      ? new Promise((resolve) => { resolveStoredSelection = resolve; })
-      : Promise.resolve(typeof key === "string" ? { [key]: undefined } : key),
-  });
-  internals.state.mode = "series";
-  internals.state.seriesId = "series-a";
-  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
-  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
-
-  const loading = internals.loadSkippedChapterUrls("series-a");
-  const starting = internals.launchBackgroundRun();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
-  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": ["/chapter/announcement"] });
-  await Promise.all([loading, starting]);
-
-  const startMessage = port.messages.find((message) => message.type === "START_RUN");
-  assert.deepEqual(Array.from(startMessage.config.skipUrls), ["/chapter/announcement"]);
-});
-
-test("a run revalidates split positions after waiting for stored skips", async () => {
-  let resolveStoredSelection;
-  const { port, byId, internals } = await loadSidePanel({
-    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
-      ? new Promise((resolve) => { resolveStoredSelection = resolve; })
-      : Promise.resolve(typeof key === "string" ? { [key]: undefined } : key),
-  });
-  internals.state.mode = "series";
-  internals.state.seriesId = "series-a";
-  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
-  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
-  byId("volumeBreaksInput").value = "25";
-
-  const loading = internals.loadSkippedChapterUrls("series-a");
-  const starting = internals.launchBackgroundRun();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  byId("volumeBreaksInput").value = "not-a-number";
-  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": [] });
-  await Promise.all([loading, starting]);
-
-  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
-  assert.match(byId("statusBanner").textContent, /unique positive chapter counts/);
-});
-
-test("a run waits for pending skip-selection writes before starting", async () => {
+test("a run includes a skip change whose save is still in progress", async () => {
   let releaseSkipSave;
   const { port, byId, internals } = await loadSidePanel({
     storageSet: (values) => values["skippedChapterUrlsBySeries:series-a"]
@@ -1641,12 +1565,9 @@ test("a run waits for pending skip-selection writes before starting", async () =
   checkbox.checked = true;
   checkbox.dataset.chapterUrl = "/chapter/announcement";
   const saving = byId("skipChapterList").listeners.get("change")[0]({ target: checkbox });
-  const starting = internals.launchBackgroundRun();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  await internals.launchBackgroundRun();
   releaseSkipSave();
-  await Promise.all([saving, starting]);
+  await saving;
 
   const startMessage = port.messages.find((message) => message.type === "START_RUN");
   assert.deepEqual(Array.from(startMessage.config.skipUrls), ["/chapter/announcement"]);
