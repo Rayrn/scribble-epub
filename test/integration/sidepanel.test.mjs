@@ -1569,6 +1569,22 @@ test("newest cached chapter follows chapter IDs when book chapter numbers restar
   assert.equal(newest.chapterId, "900");
   assert.equal(internals.state.newestCachedChapter.chapterId, "900");
 });
+test("the cached chapter list follows chapter IDs when book chapter numbers restart", async () => {
+  const chapters = [
+    { chapterId: "900", title: "Chapter 3: Book Two", url: "/chapter/900" },
+    { chapterId: "100", title: "Chapter 50: Book One", url: "/chapter/100" },
+    { chapterId: "450", title: "Interlude", url: "/chapter/450" },
+  ];
+  const { byId, internals } = await loadSidePanel({ cache: { getChaptersForSeries: async () => chapters } });
+  internals.state.seriesId = "411747";
+
+  await internals.refreshCacheChapterList();
+
+  assert.deepEqual(
+    byId("cacheChapterList").children.map((row) => row.children[1].textContent),
+    ["Chapter 50: Book One", "Interlude", "Chapter 3: Book Two"]
+  );
+});
 test("wait countdown callback shows a formatted delay and hides at zero", async () => {
   const { byId, internals } = await loadSidePanel();
   const countdown = byId("waitCountdownText");

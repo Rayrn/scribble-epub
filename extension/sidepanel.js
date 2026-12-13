@@ -22,6 +22,7 @@ import {
 import {
   applyNewestCachedChapterIfCurrent,
   canStartBackgroundRun,
+  compareCachedChapterOrder,
   getBackgroundVolumeSignature,
   hydrateCachedSeriesState,
   localOperationOwnsPanel,
@@ -545,12 +546,7 @@ async function refreshCacheChapterList() {
     return;
   }
   cacheChapterRecords = await cache.getChaptersForSeries(state.seriesId);
-  cacheChapterRecords.sort((a, b) => {
-    const aNumber = extractChapterNumberFromTitle(a.title);
-    const bNumber = extractChapterNumberFromTitle(b.title);
-    if (aNumber != null && bNumber != null && aNumber !== bNumber) return aNumber - bNumber;
-    return (Number(a.chapterId) || 0) - (Number(b.chapterId) || 0);
-  });
+  cacheChapterRecords.sort(compareCachedChapterOrder);
   const cachedIds = new Set(cacheChapterRecords.map((chapter) => String(chapter.chapterId)));
   for (const id of selectedCacheChapterIds) {
     if (!cachedIds.has(id)) selectedCacheChapterIds.delete(id);
@@ -1449,9 +1445,7 @@ async function repackCachedChapters({ story, selectionLimit, breaks, skippedUrls
     ordered = tocEntries.map((e) => byUrl.get(e.url)).filter(Boolean);
   }
   if (ordered.length < cachedChapters.length) {
-    ordered = [...cachedChapters].sort(
-      (a, b) => (Number(a.chapterId) || 0) - (Number(b.chapterId) || 0)
-    );
+    ordered = [...cachedChapters].sort(compareCachedChapterOrder);
   }
   const isSkipped = createChapterSkipMatcher(tocEntries, skippedUrls, seriesId);
   ordered = ordered.map((chapter) => ({ ...chapter, omitFromEpub: isSkipped(chapter) }));
