@@ -2316,4 +2316,23 @@ test("the plan hint treats the per-EPUB size as a target, not a cap", async () =
   byId("totalToGrabInput").value = "60";
   internals.updateVolumePreviewHint();
   assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–60\) · fits in one EPUB \(target 100 chapters each\) · /);
+
+  // An edited split past the chapters actually selected is ignored by the run, so it is not "where you set".
+  state.totalChapters = 30;
+  state.tocEntries = state.tocEntries.slice(0, 30);
+  byId("totalToGrabInput").value = "100";
+  byId("volumeBreaksInput").value = "50";
+  internals.updateVolumePreviewHint();
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · fits in one EPUB \(target 100 chapters each\) · /);
+
+  // Skips that reduce the output to one EPUB, or none, change the explanation too.
+  byId("volumeBreaksInput").value = "";
+  byId("totalToGrabInput").value = "30";
+  byId("chunkSizeInput").value = "10";
+  state.skippedChapterUrls = new Set(Array.from({ length: 20 }, (_, index) => `/chapter/${index + 1}`));
+  internals.renderSkippedChapterList();
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · fits in one EPUB \(target 10 chapters each\) · /);
+  state.skippedChapterUrls = new Set(state.tocEntries.map((entry) => entry.url));
+  internals.renderSkippedChapterList();
+  assert.match(byId("volumePreviewHint").textContent, /^0 EPUBs \(Ch\. 1–30\) · every selected chapter is skipped · /);
 });

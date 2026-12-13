@@ -485,7 +485,8 @@ function updateVolumePreviewHint() {
   const estMs = Math.max(0, chapters - 1) * (getDelaySeconds() * 1000 + 650) + 800;
   // Say why the grab is one EPUB or several. The size is a target, not a cap: a title-aware cut can
   // land up to a few chapters past it, so the reason follows the count and never calls it a limit.
-  const hasEditedSplits = (getManualVolumeBreaks(getSelectionLimit(), { quiet: true }) || []).length > 0;
+  // Positions past the chapters actually selected are ignored by the run, so they do not count.
+  const hasEditedSplits = (getManualVolumeBreaks(chapters, { quiet: true }) || []).length > 0;
   const reason = hasEditedSplits
     ? "split where you set"
     : volCount === 0
