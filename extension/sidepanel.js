@@ -274,6 +274,7 @@ const PREF_DEFAULTS = {
   cleanDividers: true,
   flattenTables: true,
   includeCover: true,
+  theme: "system",
 };
 
 async function loadPrefs() {
@@ -283,6 +284,7 @@ async function loadPrefs() {
     $("totalToGrabInput").value = saved.totalToGrab;
     $("delaySecondsInput").value = saved.delaySeconds;
     applyEpubOptions(saved);
+    applyTheme(saved.theme);
     fetcher.setDelayMs(Number(saved.delaySeconds) * 1000);
   } catch {
     // Use HTML defaults
@@ -439,6 +441,28 @@ function showBanner(message, kind = "info") {
   el.className = `status-banner ${kind}`;
 }
 
+/**
+ * How many EPUBs the grab will produce. With the chapter list loaded this runs the same split and
+ * skip logic as the run. Without it, edited splits are honoured and the rest is sized by chunk.
+ */
+function planVolumeCount(grabCount, chunkSize) {
+  // Exact only when the whole chapter list is loaded, the start is a real position in it and the
+  // splits parse. A fully skipped grab is still exact: the run makes no EPUB. An index past the
+  // end is left to the run to clamp, so it stays an estimate.
+  const listComplete = state.totalChapters > 0 && state.tocEntries.length >= state.totalChapters;
+  const startIndex = getGrabStartIndex();
+  const limit = getSelectionLimit();
+  if (listComplete && startIndex >= 0 && startIndex < state.tocEntries.length
+    && getManualVolumeBreaks(limit, { quiet: true }) !== null) {
+    // The list can hold fewer chapters than were asked for, and the run only selects those.
+    const chapters = Math.min(limit, state.tocEntries.length - startIndex);
+    return { count: getVolumeStartsByUrl().size, exact: true, chapters };
+  }
+  const breaks = getManualVolumeBreaks(grabCount, { quiet: true }) || [];
+  const tail = grabCount - (breaks.at(-1) ?? 0);
+  return { count: breaks.length + (tail > 0 ? Math.ceil(tail / chunkSize) : 0), exact: false, chapters: grabCount };
+}
+
 function updateVolumePreviewHint() {
   const startNum = getStartNumber();
   const chunkSize = getChunkSize();
@@ -451,14 +475,71 @@ function updateVolumePreviewHint() {
 
   if (grabCount == null) {
     $("volumePreviewHint").textContent = `Will fetch all remaining chapters from Ch. ${startNum} onwards in EPUBs around ${chunkSize} chapters each (up to ${maxVolumeSize})`;
+    $("startRunBtn").textContent = "Download EPUBs";
+    planSummary = `Ch. ${startNum} onwards`;
+    updateDockSummary();
     return;
   }
 
-  const volCount = Math.ceil(grabCount / chunkSize);
-  const endNum = startNum + grabCount - 1;
-  const estMs = Math.max(0, grabCount - 1) * (getDelaySeconds() * 1000 + 650) + 800;
-  $("volumePreviewHint").textContent = `About ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
+  const { count: volCount, exact, chapters } = planVolumeCount(grabCount, chunkSize);
+  const endNum = startNum + chapters - 1;
+  const estMs = Math.max(0, chapters - 1) * (getDelaySeconds() * 1000 + 650) + 800;
+  $("volumePreviewHint").textContent = `${exact ? "Will output" : "About"} ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
+  // Only a count taken from the loaded chapter list matches what the run produces, so the
+  // button stays generic and the summary says "about" until then.
+  $("startRunBtn").textContent = exact ? `Download ${volCount} EPUB${volCount === 1 ? "" : "s"}` : "Download EPUBs";
+  planSummary = `${chapters} chapter${chapters === 1 ? "" : "s"} → ${exact ? "" : "about "}${volCount} EPUB${volCount === 1 ? "" : "s"} · ~${formatDuration(estMs)} uncached`;
+  updateDockSummary();
 }
+
+// The Splits and Skips tab badges and the docked summary line follow the plan hint.
+let planSummary = "";
+
+function updateDockSummary() {
+  const splits = $("volumeBreaksInput").value.split(",").filter((part) => part.trim()).length;
+  const skipped = state.skippedChapterUrls.size;
+  $("tabSplitsBadge").textContent = splits;
+  $("tabSplitsBadge").hidden = splits === 0;
+  $("tabSkipsBadge").textContent = skipped;
+  $("tabSkipsBadge").hidden = skipped === 0;
+  const extras = [];
+  if (splits) extras.push(`${splits} split${splits === 1 ? "" : "s"} edited`);
+  if (skipped) extras.push(`${skipped} skipped`);
+  $("dockSummaryText").textContent = [planSummary, ...extras].filter(Boolean).join(" · ");
+}
+
+// Settings live in tabs; the run bar stays docked below them on every tab.
+const TABS = [
+  ["tabPlan", "tabBtnPlan"],
+  ["tabSplits", "tabBtnSplits"],
+  ["tabSkips", "tabBtnSkips"],
+  ["tabOptions", "tabBtnOptions"],
+];
+let activeTab = "tabPlan";
+
+function showTab(panelId, { remember = true } = {}) {
+  if (remember) activeTab = panelId;
+  for (const [panel, button] of TABS) {
+    const selected = panel === panelId;
+    $(panel).hidden = !selected;
+    $(button).classList.toggle("active", selected);
+    $(button).setAttribute("aria-selected", String(selected));
+    $(button).setAttribute("tabindex", selected ? "0" : "-1");
+  }
+}
+
+for (const [panel, button] of TABS) {
+  $(button).addEventListener("click", () => showTab(panel));
+  $(button).addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (!step) return;
+    const next = TABS[(TABS.findIndex(([id]) => id === panel) + step + TABS.length) % TABS.length];
+    showTab(next[0]);
+    $(next[1]).focus();
+    event.preventDefault();
+  });
+}
+
 
 async function refreshCacheBadges() {
   if (!state.seriesId) {
@@ -788,9 +869,10 @@ function renderStoryState() {
   const hasStory = Boolean(state.seriesId || state.startUrl || state.startBySeriesIndex);
   $("emptyStateCard").hidden = hasStory;
   $("storyCard").hidden = !hasStory;
-  $("rangeCard").hidden = !hasStory;
-  $("optionsCard").hidden = !hasStory;
+  $("panelTabs").hidden = !hasStory;
   $("actionCard").hidden = !hasStory;
+  // Without a story only Options (settings and the updater) makes sense, and it needs no tab strip.
+  showTab(hasStory ? activeTab : "tabOptions", { remember: hasStory });
   if (!hasStory) return;
 
   $("pageModeBadge").textContent = state.mode === "chapter" ? "Chapter Tab" : "Series Page";
@@ -1033,6 +1115,7 @@ function renderSkippedChapterList() {
   let refocus = null;
   list.replaceChildren();
   $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
+  updateVolumePreviewHint();
   if (state.tocEntries.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted-xs";
@@ -1763,6 +1846,29 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     detectActiveTab({ silentIfNonScribble: true });
   }
 });
+
+// Theme: "system" follows the OS (the CSS media query); light/dark override it.
+const THEME_CHOICES = ["light", "system", "dark"];
+
+function applyTheme(choice) {
+  const theme = THEME_CHOICES.includes(choice) ? choice : "system";
+  if (theme === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  for (const button of document.querySelectorAll("[data-theme-choice]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.themeChoice === theme));
+  }
+}
+
+for (const button of document.querySelectorAll("[data-theme-choice]")) {
+  button.addEventListener("click", async () => {
+    applyTheme(button.dataset.themeChoice);
+    try {
+      await chrome.storage.local.set({ theme: button.dataset.themeChoice });
+    } catch {
+      // Non-fatal: the choice just will not persist
+    }
+  });
+}
 
 // Boot
 $("extVersionLabel").textContent = `v${chrome.runtime.getManifest().version}`;

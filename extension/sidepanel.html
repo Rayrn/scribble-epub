@@ -10,15 +10,14 @@
   <header class="topbar">
     <div class="brand">
       <img src="icons/icon-32.png" alt="" class="brand-icon" />
-      <div>
-        <h1>Scribble Hub → EPUB <span id="extVersionLabel" class="ver-tag"></span></h1>
-        <p class="subtitle">Oldest-first bundler for ElevenReader</p>
-      </div>
+      <h1>Scribble Hub → EPUB</h1>
     </div>
     <div class="topbar-actions">
-      <button id="updateExtBtn" class="btn btn-ghost btn-sm" type="button" title="Check GitHub for latest build and update in-place">
-        Update
-      </button>
+      <div id="themeToggle" class="theme-toggle" role="group" aria-label="Colour theme">
+        <button type="button" data-theme-choice="light" aria-label="Light theme" title="Light" aria-pressed="false">☀</button>
+        <button type="button" data-theme-choice="system" aria-label="Match system theme" title="Match system" aria-pressed="true">Auto</button>
+        <button type="button" data-theme-choice="dark" aria-label="Dark theme" title="Dark" aria-pressed="false">☾</button>
+      </div>
       <button id="detectTabBtn" class="btn btn-ghost btn-sm" type="button" title="Read active Scribble Hub tab">
         Sync Tab
       </button>
@@ -46,20 +45,20 @@
     </section>
 
     <!-- Story Header Card -->
-    <section id="storyCard" class="card" hidden>
+    <section id="storyCard" class="story-card" hidden>
       <div class="story-header">
         <div class="cover-box" id="coverBox">
           <img id="coverPreview" alt="Cover" hidden />
           <span id="coverFallback" class="cover-fallback">SH</span>
         </div>
         <div class="story-meta">
-          <div class="pill-row">
-            <span id="pageModeBadge" class="badge badge-indigo">Series</span>
-            <span id="totalChaptersBadge" class="badge" hidden>0 ch</span>
-            <span id="cachedCountBadge" class="badge badge-emerald" hidden>0 cached</span>
-          </div>
           <h2 id="storyTitleText" class="story-title">Untitled Series</h2>
-          <p id="storyAuthorText" class="story-author">Unknown Author</p>
+          <p class="story-author">
+            <span id="storyAuthorText">Unknown Author</span>
+            <span id="totalChaptersBadge" class="meta-count" hidden>0 ch</span>
+            <span id="cachedCountBadge" class="meta-count meta-cached" hidden>0 cached</span>
+            <span id="pageModeBadge" class="meta-count">Series</span>
+          </p>
         </div>
       </div>
 
@@ -78,50 +77,43 @@
       </details>
     </section>
 
-    <!-- Starting Point & Chunking Card -->
-    <section id="rangeCard" class="card" hidden>
-      <div class="section-head">
-        <h3>1. Start Point &amp; Batch Size</h3>
-        <span class="direction-pill">Oldest → Newest</span>
-      </div>
+    <div id="panelTabs" class="tabs" role="tablist" aria-label="Settings" hidden>
+      <button id="tabBtnPlan" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="tabPlan" data-tab="tabPlan">Plan</button>
+      <button id="tabBtnSplits" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tabSplits" data-tab="tabSplits" tabindex="-1">Splits<span id="tabSplitsBadge" class="tab-badge" hidden>0</span></button>
+      <button id="tabBtnSkips" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tabSkips" data-tab="tabSkips" tabindex="-1">Skips<span id="tabSkipsBadge" class="tab-badge" hidden>0</span></button>
+      <button id="tabBtnOptions" class="tab" type="button" role="tab" aria-selected="false" aria-controls="tabOptions" data-tab="tabOptions" tabindex="-1">Options</button>
+    </div>
 
-      <!-- Shown when synced to a Series page -->
-      <div id="seriesStartBox" class="sub-box" hidden>
-        <div class="quick-start-group">
-          <span class="field-label">Quick start (no TOC wait):</span>
+    <!-- Plan tab -->
+    <section id="tabPlan" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnPlan" hidden>
+      <div class="card">
+        <div class="section-head">
+          <h3>Start from</h3>
+          <button id="toggleCustomUrlBtn" class="link-btn" type="button">Paste URL</button>
+        </div>
+
+        <div id="seriesStartBox" hidden>
           <div class="chip-row">
             <button id="useFirstChBtn" class="chip active" type="button">Chapter 1</button>
             <button id="useContinueChBtn" class="chip" type="button" hidden>Continue Reading</button>
             <button id="useCachedChBtn" class="chip" type="button" hidden>Newest cached</button>
-            <button id="loadFullTocBtn" class="chip chip-outline" type="button">
-              Load Full Chapter List…
-            </button>
+            <button id="loadFullTocBtn" class="chip chip-outline" type="button">Load full list</button>
+          </div>
+
+          <div id="tocPickerWrap" class="toc-picker-wrap" hidden>
+            <input id="tocFilterInput" type="search" placeholder="Filter chapters (e.g. 201 or Meet)…" />
+            <label class="field" style="margin-top: 6px;">
+              <span>Start from chapter (1 = oldest)</span>
+              <select id="tocStartSelect"></select>
+            </label>
           </div>
         </div>
 
-        <div id="tocPickerWrap" class="toc-picker-wrap" hidden>
-          <div class="field-row">
-            <input
-              id="tocFilterInput"
-              type="search"
-              placeholder="Filter chapters (e.g. 201 or Meet)…"
-            />
-          </div>
-          <label class="field" style="margin-top: 6px;">
-            <span>Start from chapter (1 = oldest)</span>
-            <select id="tocStartSelect"></select>
-          </label>
+        <div class="start-chapter-box">
+          <span id="startChapterLabel" class="start-chapter-name">—</span>
+          <span class="direction-pill">Oldest → Newest</span>
         </div>
-      </div>
-
-      <!-- Active start chapter display / custom URL -->
-      <div class="start-summary">
-        <div class="start-summary-top">
-          <span class="field-label">Starting chapter</span>
-          <button id="toggleCustomUrlBtn" class="link-btn" type="button">Paste URL</button>
-        </div>
-        <div id="startChapterLabel" class="start-chapter-name">—</div>
-        <div id="customStartUrlWrap" class="field-row" style="margin-top: 6px;" hidden>
+        <div id="customStartUrlWrap" class="field-row" hidden>
           <input
             id="customStartUrlInput"
             type="url"
@@ -131,74 +123,74 @@
         </div>
       </div>
 
-      <div class="form-grid-3">
-        <label class="field">
-          <span>Start Ch. #</span>
-          <input id="startNumberInput" type="number" min="1" step="1" value="1" />
-        </label>
-        <label class="field">
-          <span>Chapters to grab</span>
-          <input id="totalToGrabInput" type="number" min="1" max="5000" step="1" value="100" />
-        </label>
-        <label class="field">
-          <span>Per EPUB</span>
-          <input id="chunkSizeInput" type="number" min="1" max="1000" step="1" value="100" />
-        </label>
+      <div class="card">
+        <div class="section-head"><h3>How many</h3></div>
+        <div class="form-grid-3">
+          <label class="field">
+            <span>Start Ch. #</span>
+            <input id="startNumberInput" type="number" min="1" step="1" value="1" />
+          </label>
+          <label class="field">
+            <span>Chapters to grab</span>
+            <input id="totalToGrabInput" type="number" min="1" max="5000" step="1" value="100" />
+          </label>
+          <label class="field">
+            <span>Per EPUB</span>
+            <input id="chunkSizeInput" type="number" min="1" max="1000" step="1" value="100" />
+          </label>
+        </div>
+        <div class="preset-row">
+          <button class="chip chip-sm" data-grab="100" type="button">100</button>
+          <button class="chip chip-sm" data-grab="200" type="button">200</button>
+          <button class="chip chip-sm" data-grab="300" type="button">300</button>
+          <button class="chip chip-sm" data-grab="500" type="button">500</button>
+          <button class="chip chip-sm" data-grab="all" type="button">All remaining</button>
+        </div>
       </div>
 
-      <div class="preset-row">
-        <span class="muted-xs">Grab presets:</span>
-        <button class="chip chip-sm" data-grab="100" type="button">100</button>
-        <button class="chip chip-sm" data-grab="200" type="button">200</button>
-        <button class="chip chip-sm" data-grab="300" type="button">300</button>
-        <button class="chip chip-sm" data-grab="500" type="button">500</button>
-        <button class="chip chip-sm" data-grab="all" type="button">All remaining</button>
-      </div>
+      <p id="volumePreviewHint" class="hint-line">Will output 1 EPUB (Ch. 1–100)</p>
 
-      <p id="volumePreviewHint" class="hint-line">
-        Will output 1 EPUB (Ch. 1–100)
-      </p>
+    </section>
 
-      <details class="volume-boundary-details">
-        <summary>Auto-discover and edit EPUB split points</summary>
+    <!-- Splits tab -->
+    <section id="tabSplits" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnSplits" hidden>
+      <div class="card">
         <p class="muted-xs">
-          Scan chapter titles for new books and interludes near each volume limit, loading the chapter list first if needed. Edit the chapter positions below to move or add splits; edited splits can be any distance apart.
+          Scan chapter titles for new books and interludes near each volume limit, loading the chapter list first if needed. Edit the chapter positions to move or add splits; edited splits can be any distance apart.
         </p>
-        <button id="discoverVolumeBoundariesBtn" class="btn btn-secondary btn-sm" type="button">
-          Auto-discover split points
-        </button>
-        <label class="field volume-boundary-field">
-          <span>Split after chapter positions in this grab</span>
-          <input id="volumeBreaksInput" type="text" inputmode="numeric" placeholder="Automatic (title-aware)" />
-        </label>
+        <div class="field-row split-row">
+          <label class="field">
+            <span>Split after chapter positions in this grab</span>
+            <input id="volumeBreaksInput" type="text" inputmode="numeric" placeholder="Automatic (title-aware)" />
+          </label>
+          <button id="discoverVolumeBoundariesBtn" class="btn btn-secondary btn-sm" type="button">Auto-discover</button>
+        </div>
         <div id="volumeBoundaryPreview" class="muted-xs volume-boundary-preview" aria-live="polite"></div>
-      </details>
+      </div>
+    </section>
 
-      <details id="skipChaptersDetails" class="volume-boundary-details skip-chapters-details">
-        <summary>Skip chapters from EPUBs</summary>
+    <!-- Skips tab -->
+    <section id="tabSkips" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnSkips" hidden>
+      <div class="card">
         <p class="muted-xs">
           Selected chapters will still be fetched and cached, but left out of new and re-packed EPUBs. Markers show where each EPUB in this grab starts.
         </p>
         <div class="field-row skip-chapter-actions">
-          <button id="findAnnouncementChaptersBtn" class="btn btn-secondary btn-sm" type="button">
-            Find announcements
-          </button>
-          <button id="clearSkippedChaptersBtn" class="btn btn-ghost btn-sm" type="button">
-            Clear selection
-          </button>
+          <button id="findAnnouncementChaptersBtn" class="btn btn-secondary btn-sm" type="button">Find announcements</button>
+          <button id="clearSkippedChaptersBtn" class="btn btn-ghost btn-sm" type="button">Clear selection</button>
         </div>
         <div class="field-row cache-manager-filter">
           <input id="skipChapterFilterInput" type="search" placeholder="Filter chapters…" />
           <span id="skipChapterSelectionSummary" class="muted-xs" aria-live="polite">0 skipped</span>
         </div>
-        <div id="skipChapterList" class="cache-chapter-list" role="group" aria-label="Chapters to skip"></div>
-      </details>
+        <div id="skipChapterList" class="cache-chapter-list skip-chapter-list" role="group" aria-label="Chapters to skip"></div>
+      </div>
     </section>
 
-    <!-- ElevenReader / TTS Options -->
-    <section id="optionsCard" class="card" hidden>
-      <details id="cleanupDetails" class="cleanup-details">
-        <summary>2. ElevenReader Cleanup</summary>
+    <!-- Options tab -->
+    <section id="tabOptions" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnOptions">
+      <div class="card">
+        <div class="section-head"><h3>ElevenReader cleanup</h3></div>
         <div class="toggle-list">
           <label class="toggle-item">
             <input id="optRemoveAuthorNotes" type="checkbox" checked />
@@ -217,99 +209,95 @@
             <span>Include cover image</span>
           </label>
         </div>
-      </details>
-    </section>
-
-    <!-- Run & Progress Card -->
-    <section id="actionCard" class="card" hidden>
-      <div class="action-buttons">
-        <button id="startRunBtn" class="btn btn-primary btn-block" type="button">
-          Fetch &amp; Download EPUBs
-        </button>
-        <button id="stopRunBtn" class="btn btn-danger" type="button" hidden>
-          Stop
-        </button>
-      </div>
-
-      <div class="throttle-row">
-        <label for="delaySecondsInput" class="muted-xs">
-          Polite delay between uncached pages (avoids 403 blocks):
-        </label>
-        <div class="throttle-input-wrap">
-          <input id="delaySecondsInput" type="number" min="2" max="30" step="0.5" value="7.5" />
-          <span class="muted-xs">sec</span>
-        </div>
-      </div>
-
-      <div id="progressPanel" class="progress-panel" hidden>
-        <div class="progress-meta">
-          <div class="progress-left">
-            <span id="progressCountText" class="progress-count">0 / 100</span>
-            <span id="etaText" class="eta-text" hidden></span>
+        <div class="throttle-row">
+          <label for="delaySecondsInput" class="muted-xs">
+            Polite delay between uncached pages (avoids 403 blocks):
+          </label>
+          <div class="throttle-input-wrap">
+            <input id="delaySecondsInput" type="number" min="2" max="30" step="0.5" value="7.5" />
+            <span class="muted-xs">sec</span>
           </div>
-          <span id="waitCountdownText" class="wait-pill" hidden>
-            <span class="wait-label">Polite Wait</span>
-            <span class="wait-time">7.0s</span>
-          </span>
         </div>
-        <div class="progress-track">
-          <div id="progressBarFill" class="progress-fill" style="width: 0%"></div>
-        </div>
-        <p id="progressDetailText" class="progress-detail">Preparing…</p>
       </div>
 
-      <div id="volumesListWrap" class="volumes-wrap" hidden>
-        <div class="volumes-head">
-          <h4>Generated Volumes</h4>
-          <button id="clearVolumesBtn" type="button" class="btn btn-secondary btn-sm">
-            Clear history
-          </button>
+      <div id="cacheCard" class="card" hidden>
+        <div class="section-head">
+          <h3>Local chapter cache</h3>
+          <span id="cacheSummaryLabel" class="muted-xs">0 chapters stored</span>
         </div>
-        <ul id="volumesList" class="volumes-list"></ul>
-      </div>
-    </section>
-
-    <!-- Local Cache Management Card -->
-    <section id="cacheCard" class="card" hidden>
-      <div class="section-head">
-        <h3>Local Chapter Cache</h3>
-        <span id="cacheSummaryLabel" class="muted-xs">0 chapters stored</span>
-      </div>
-      <p class="muted-xs">
-        Fetched chapters stay cached locally so interrupted runs resume instantly and re-packing costs zero requests.
-      </p>
-      <div class="field-row" style="margin-top: 8px;">
-        <button id="repackCachedBtn" class="btn btn-secondary btn-sm" type="button">
-          Re-pack All Cached Chapters
-        </button>
-        <button id="clearCacheBtn" class="btn btn-ghost btn-sm" type="button">
-          Clear All
-        </button>
-      </div>
-      <details id="cacheManagerDetails" class="cache-manager-details">
-        <summary>Export, import or clear specific chapters</summary>
-        <p class="muted-xs cache-manager-help">
-          Export saves this series' cached chapters as a JSON file. Import merges that file into this series.
+        <p class="muted-xs">
+          Fetched chapters stay cached locally so interrupted runs resume instantly and re-packing costs zero requests.
         </p>
-        <div class="field-row cache-manager-actions">
-          <button id="exportCacheBtn" class="btn btn-secondary btn-sm" type="button">Export</button>
-          <button id="importCacheBtn" class="btn btn-secondary btn-sm" type="button">Import</button>
-          <input id="importCacheFileInput" type="file" accept=".json,application/json" hidden />
+        <div class="field-row" style="margin-top: 8px;">
+          <button id="repackCachedBtn" class="btn btn-secondary btn-sm" type="button">Re-pack all cached</button>
+          <button id="clearCacheBtn" class="btn btn-ghost btn-sm" type="button">Clear all</button>
         </div>
-        <div class="field-row cache-manager-filter">
-          <input id="cacheChapterFilterInput" type="search" placeholder="Filter cached chapters…" />
-          <button id="selectVisibleCacheBtn" class="btn btn-ghost btn-sm" type="button">Select visible</button>
-        </div>
-        <div id="cacheChapterList" class="cache-chapter-list" role="group" aria-label="Cached chapters"></div>
-        <div class="field-row cache-manager-footer">
-          <span id="cacheSelectionSummary" class="muted-xs" aria-live="polite">0 selected</span>
-          <button id="clearSelectedCacheBtn" class="btn btn-danger btn-sm" type="button" disabled>
-            Clear selected
-          </button>
-        </div>
-      </details>
+        <details id="cacheManagerDetails" class="cache-manager-details">
+          <summary>Export, import or clear specific chapters</summary>
+          <p class="muted-xs cache-manager-help">
+            Export saves this series' cached chapters as a JSON file. Import merges that file into this series.
+          </p>
+          <div class="field-row cache-manager-actions">
+            <button id="exportCacheBtn" class="btn btn-secondary btn-sm" type="button">Export</button>
+            <button id="importCacheBtn" class="btn btn-secondary btn-sm" type="button">Import</button>
+            <input id="importCacheFileInput" type="file" accept=".json,application/json" hidden />
+          </div>
+          <div class="field-row cache-manager-filter">
+            <input id="cacheChapterFilterInput" type="search" placeholder="Filter cached chapters…" />
+            <button id="selectVisibleCacheBtn" class="btn btn-ghost btn-sm" type="button">Select visible</button>
+          </div>
+          <div id="cacheChapterList" class="cache-chapter-list" role="group" aria-label="Cached chapters"></div>
+          <div class="field-row cache-manager-footer">
+            <span id="cacheSelectionSummary" class="muted-xs" aria-live="polite">0 selected</span>
+            <button id="clearSelectedCacheBtn" class="btn btn-danger btn-sm" type="button" disabled>Clear selected</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="card version-card">
+        <span class="muted">Version <span id="extVersionLabel"></span></span>
+        <button id="updateExtBtn" class="btn btn-ghost btn-sm" type="button" title="Check GitHub for latest build and update in-place">
+          Check for update
+        </button>
+      </div>
     </section>
   </main>
+
+  <!-- Docked run bar: always visible -->
+  <section id="actionCard" class="dock" hidden>
+    <div id="volumesListWrap" class="volumes-wrap" hidden>
+      <div class="volumes-head">
+        <h4>Generated Volumes</h4>
+        <button id="clearVolumesBtn" type="button" class="btn btn-secondary btn-sm">Clear history</button>
+      </div>
+      <ul id="volumesList" class="volumes-list"></ul>
+    </div>
+    <div id="progressPanel" class="progress-panel" hidden>
+      <div class="progress-meta">
+        <div class="progress-left">
+          <span id="progressCountText" class="progress-count">0 / 100</span>
+          <span id="etaText" class="eta-text" hidden></span>
+        </div>
+        <span id="waitCountdownText" class="wait-pill" hidden>
+          <span class="wait-label">Polite Wait</span>
+          <span class="wait-time">7.0s</span>
+        </span>
+      </div>
+      <div class="progress-track">
+        <div id="progressBarFill" class="progress-fill" style="width: 0%"></div>
+      </div>
+      <p id="progressDetailText" class="progress-detail">Preparing…</p>
+    </div>
+    <p id="dockSummaryText" class="dock-summary"></p>
+    <div class="action-buttons">
+      <button id="startRunBtn" class="btn btn-primary btn-block btn-lg" type="button">
+        Download EPUBs
+      </button>
+      <button id="stopRunBtn" class="btn btn-danger btn-lg" type="button" hidden>
+        Stop
+      </button>
+    </div>
+  </section>
 
   <script type="module" src="sidepanel.js"></script>
 </body>

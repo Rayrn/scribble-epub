@@ -153,11 +153,17 @@ async function loadSidePanel(options = {}) {
     tabs: { onActivated: event(), onUpdated: event(), query: async () => options.tabs || [] },
     scripting: { executeScript: async (...args) => options.executeScript?.(...args) || [] },
   };
+  const themeButtons = ["light", "system", "dark"].map((choice) => {
+    const button = makeElement();
+    button.dataset.themeChoice = choice;
+    return button;
+  });
   const document = {
     activeElement: null,
+    documentElement: { dataset: {} },
     getElementById: byId,
     querySelector: () => byId("wait-time"),
-    querySelectorAll: (selector) => selector === "[data-grab]" ? chips : [],
+    querySelectorAll: (selector) => selector === "[data-grab]" ? chips : selector === "[data-theme-choice]" ? themeButtons : [],
     createElement: (tag) => {
       const element = makeElement();
       element.tagName = tag;
@@ -2064,4 +2070,166 @@ test("re-packing takes the shared operation lock around its cover fetch and refu
   assert.equal(cacheReads, 0);
   assert.equal(lockHeldDuringCover, null);
   assert.match(panel.byId("statusBanner").textContent, /in progress/);
+});
+
+test("settings live in tabs: one panel shows at a time, and only Options before a story is loaded", async () => {
+  const { byId, internals } = await loadSidePanel();
+  const panels = ["tabPlan", "tabSplits", "tabSkips", "tabOptions"];
+  const visible = () => panels.filter((id) => !byId(id).hidden);
+
+  // With no story only Options shows, without the tab strip, so the updater stays reachable.
+  internals.renderStoryState();
+  assert.deepEqual(visible(), ["tabOptions"]);
+  assert.equal(byId("panelTabs").hidden, true);
+
+  internals.state.seriesId = "series-a";
+  internals.renderStoryState();
+  assert.deepEqual(visible(), ["tabPlan"]);
+  assert.equal(byId("panelTabs").hidden, false);
+  assert.equal(byId("actionCard").hidden, false);
+
+  byId("tabBtnSkips").listeners.get("click")[0]();
+  assert.deepEqual(visible(), ["tabSkips"]);
+  assert.equal(byId("tabBtnSkips").getAttribute("aria-selected"), "true");
+  assert.equal(byId("tabBtnPlan").getAttribute("aria-selected"), "false");
+
+  // The chosen tab survives a re-render, and arrow keys move between tabs.
+  internals.renderStoryState();
+  assert.deepEqual(visible(), ["tabSkips"]);
+  let prevented = false;
+  byId("tabBtnSkips").listeners.get("keydown")[0]({ key: "ArrowRight", preventDefault: () => { prevented = true; } });
+  assert.deepEqual(visible(), ["tabOptions"]);
+  assert.equal(byId("tabBtnOptions").focused, true);
+  assert.equal(prevented, true);
+  byId("tabBtnPlan").listeners.get("keydown")[0]({ key: "ArrowLeft", preventDefault() {} });
+  assert.deepEqual(visible(), ["tabOptions"], "wraps from Plan to the last tab");
+  byId("tabBtnOptions").listeners.get("keydown")[0]({ key: "a", preventDefault() { assert.fail("other keys are left alone"); } });
+});
+
+test("the docked run bar summarises the plan, with split and skip counts on the tabs", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  byId("startNumberInput").value = "1";
+  byId("totalToGrabInput").value = "250";
+  byId("chunkSizeInput").value = "100";
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs", "no exact count without the chapter list");
+  assert.match(byId("dockSummaryText").textContent, /^250 chapters → about 3 EPUBs · ~/);
+  assert.equal(byId("tabSplitsBadge").hidden, true);
+  assert.equal(byId("tabSkipsBadge").hidden, true);
+
+  byId("volumeBreaksInput").value = "50, 120";
+  internals.state.skippedChapterUrls = new Set(["/chapter/7"]);
+  internals.renderSkippedChapterList();
+  assert.equal(byId("tabSplitsBadge").textContent, 2);
+  assert.equal(byId("tabSkipsBadge").textContent, 1);
+  assert.equal(byId("tabSplitsBadge").hidden, false);
+  assert.match(byId("dockSummaryText").textContent, /· 2 splits edited · 1 skipped$/);
+
+  // Edited splits change the estimate: a split at the last chapter leaves one EPUB, not three.
+  byId("volumeBreaksInput").value = "250";
+  internals.renderSkippedChapterList();
+  assert.match(byId("dockSummaryText").textContent, /^250 chapters → about 1 EPUB · /);
+  assert.match(byId("volumePreviewHint").textContent, /^About 1 EPUB /);
+
+  internals.state.grabAllRemaining = true;
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs", "all-remaining with an unknown total has no count");
+});
+
+test("the theme toggle overrides the system theme and the choice is saved and restored", async () => {
+  const { document, savedPrefs, internals } = await loadSidePanel();
+  const [light, system, dark] = document.querySelectorAll("[data-theme-choice]");
+  assert.equal(document.documentElement.dataset.theme, undefined, "follows the system by default");
+  assert.equal(system.getAttribute("aria-pressed"), "true");
+
+  await dark.listeners.get("click")[0]();
+  assert.equal(document.documentElement.dataset.theme, "dark");
+  assert.equal(savedPrefs.theme, "dark");
+  assert.equal(dark.getAttribute("aria-pressed"), "true");
+  assert.equal(system.getAttribute("aria-pressed"), "false");
+
+  await light.listeners.get("click")[0]();
+  assert.equal(document.documentElement.dataset.theme, "light");
+  assert.equal(savedPrefs.theme, "light");
+
+  await system.listeners.get("click")[0]();
+  assert.equal(document.documentElement.dataset.theme, undefined);
+  assert.equal(savedPrefs.theme, "system");
+
+  const restored = await loadSidePanel({ storageGet: async (defaults) => ({ ...defaults, theme: "light" }) });
+  assert.equal(restored.document.documentElement.dataset.theme, "light");
+  const junk = await loadSidePanel({ storageGet: async (defaults) => ({ ...defaults, theme: "neon" }) });
+  assert.equal(junk.document.documentElement.dataset.theme, undefined, "unknown saved values fall back to system");
+});
+
+test("the EPUB count is exact once the chapter list is loaded, and follows splits and skips", async () => {
+  const { byId, internals } = await loadSidePanel({ chunkChaptersIntoVolumes: realChunkChaptersIntoVolumes });
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.tocEntries = Array.from({ length: 30 }, (_, index) => ({
+    index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
+  }));
+  state.totalChapters = 30;
+  byId("totalToGrabInput").value = "30";
+  byId("chunkSizeInput").value = "10";
+  internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
+  assert.equal(byId("startRunBtn").textContent, "Download 3 EPUBs");
+  assert.match(byId("volumePreviewHint").textContent, /^Will output 3 EPUBs /);
+  assert.match(byId("dockSummaryText").textContent, /^30 chapters → 3 EPUBs · /);
+
+  byId("volumeBreaksInput").value = "30";
+  byId("volumeBreaksInput").listeners.get("input")[0]();
+  assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
+
+  // A volume whose chapters are all skipped produces no EPUB.
+  byId("volumeBreaksInput").value = "";
+  state.skippedChapterUrls = new Set(Array.from({ length: 10 }, (_, index) => `/chapter/${index + 1}`));
+  internals.renderSkippedChapterList();
+  assert.equal(byId("startRunBtn").textContent, "Download 2 EPUBs");
+
+  // Skipping everything is still exact: the run makes no EPUB.
+  state.skippedChapterUrls = new Set(state.tocEntries.map((entry) => entry.url));
+  internals.renderSkippedChapterList();
+  assert.equal(byId("startRunBtn").textContent, "Download 0 EPUBs");
+  assert.match(byId("dockSummaryText").textContent, /→ 0 EPUBs · /);
+
+  // A loaded list shorter than the series can be continued past by the run, so the count is an estimate.
+  state.skippedChapterUrls = new Set();
+  state.totalChapters = 60;
+  byId("totalToGrabInput").value = "60";
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs");
+  assert.match(byId("dockSummaryText").textContent, /^60 chapters → about 6 EPUBs · /);
+});
+
+test("the exact count follows what the run selects: fewer chapters than asked, and a start past the list", async () => {
+  const { byId, internals } = await loadSidePanel({ chunkChaptersIntoVolumes: realChunkChaptersIntoVolumes });
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.totalChapters = 30;
+  state.tocEntries = Array.from({ length: 30 }, (_, index) => ({
+    index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
+  }));
+  byId("chunkSizeInput").value = "100";
+  byId("totalToGrabInput").value = "100";
+  internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
+  // The default 100-chapter grab of a 30-chapter story only selects 30.
+  assert.match(byId("dockSummaryText").textContent, /^30 chapters → 1 EPUB · /);
+  assert.match(byId("volumePreviewHint").textContent, /^Will output 1 EPUB \(Ch\. 1–30,/);
+
+  // Chapter 35 is past the list: the run clamps it, so the panel must not claim zero EPUBs.
+  state.mode = "series";
+  byId("startNumberInput").value = "35";
+  await byId("startNumberInput").listeners.get("change")[0]();
+  assert.notEqual(byId("startRunBtn").textContent, "Download 0 EPUBs");
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs");
+  assert.match(byId("dockSummaryText").textContent, /about/);
+});
+
+test("Options is the visible panel in the page markup, so the updater works before any story renders", () => {
+  const html = fs.readFileSync(new URL("../../extension/sidepanel.html", import.meta.url), "utf8");
+  const hiddenInMarkup = (id) => new RegExp(`<[^>]*id="${id}"[^>]*\\shidden[\\s>]`).test(html);
+  assert.equal(hiddenInMarkup("tabOptions"), false);
+  for (const id of ["tabPlan", "tabSplits", "tabSkips", "panelTabs"]) assert.equal(hiddenInMarkup(id), true, id);
 });
