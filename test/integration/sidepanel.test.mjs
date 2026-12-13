@@ -13,6 +13,7 @@ import {
   toCleanerOptions,
 } from "../../extension/lib/run-controller.js";
 import { chunkChaptersIntoVolumes as realChunkChaptersIntoVolumes } from "../../extension/lib/epub.js";
+import * as panelState from "../../extension/lib/runner-panel-state.js";
 
 function event() {
   const listeners = [];
@@ -107,50 +108,6 @@ function makePort() {
     },
   };
 }
-
-const panelState = {
-  restoreContextForNewRunnerRun(previous, next, restore) {
-    const nextRunId = next?.context?.runId;
-    const isNewRun = !previous?.running || (nextRunId != null && nextRunId !== previous?.context?.runId);
-    if (!next?.running || !isNewRun || !next.context?.state?.seriesId) return false;
-    restore(next.context);
-    return true;
-  },
-  canStartBackgroundRun: (running, updating) => !running && !updating,
-  localOperationOwnsPanel: (local, remote) => Boolean(local && !remote),
-  mergeGeneratedVolumes: (existing, incoming) => [
-    ...existing.filter((volume) => !volume.background),
-    ...incoming.map((volume) => ({ filename: volume.filename, blobUrl: volume.url, background: true })),
-  ],
-  getBackgroundVolumeSignature: (volumes) => volumes.map((volume) => `${volume.url}\n${volume.filename}`).join("\n\n"),
-  resetRunnerSeriesState(state) {
-    state.tocEntries = [];
-    state.newestCachedChapter = null;
-  },
-  applyNewestCachedChapterIfCurrent(state, seriesId, selectedId, chapters) {
-    if (seriesId !== selectedId) return { applied: false, chapter: null };
-    const newest = [...chapters].sort((a, b) => {
-      const number = (chapter) => Number(chapter.title.match(/chapter\s+(\d+)/i)?.[1]) || Number(chapter.chapterId) || 0;
-      return number(a) - number(b);
-    }).at(-1) || null;
-    state.newestCachedChapter = newest;
-    return { applied: true, chapter: newest };
-  },
-  async hydrateCachedSeriesState(state, seriesId, { getSelectedSeriesId, getSeries, getChapters }) {
-    const [series, chapters] = await Promise.all([getSeries(seriesId), getChapters(seriesId)]);
-    if (getSelectedSeriesId() !== seriesId) return { applied: false, chapter: null };
-    if (series) {
-      if (!state.title) state.title = series.title || state.title;
-      if (!state.author || state.author === "Unknown Author") state.author = series.author || state.author;
-      if (!state.coverUrl) state.coverUrl = series.coverUrl || state.coverUrl;
-      if (!state.description) state.description = series.description || state.description;
-      if (!state.genres?.length) state.genres = series.genres || state.genres;
-      if (!state.totalChapters) state.totalChapters = series.totalChapters || state.totalChapters;
-      if (!state.tocEntries.length) state.tocEntries = series.tocEntries || state.tocEntries;
-    }
-    return panelState.applyNewestCachedChapterIfCurrent(state, seriesId, seriesId, chapters);
-  },
-};
 
 async function loadSidePanel(options = {}) {
   const port = makePort();
@@ -1576,6 +1533,22 @@ test("a worker that stops answering rejects a pending download request", async (
   const download = internals.requestBackgroundDownload("blob:pending", "pending.epub");
   port.onDisconnect.emit();
   await assert.rejects(download, /Receiving end does not exist/);
+});
+test("newest cached chapter follows chapter IDs when book chapter numbers restart", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const chapters = [
+    { chapterId: "900", title: "Chapter 3: Book Two", url: "/chapter/900" },
+    { chapterId: "100", title: "Chapter 50: Book One", url: "/chapter/100" },
+    { chapterId: "450", title: "Chapter 49: Book One", url: "/chapter/450" },
+  ];
+  const { internals } = await loadSidePanel({
+    ...seriesPageOptions(seriesUrl),
+    cache: { getChaptersForSeries: async () => chapters },
+  });
+  internals.state.seriesId = "411747";
+  const newest = await internals.refreshNewestCachedChapter();
+  assert.equal(newest.chapterId, "900");
+  assert.equal(internals.state.newestCachedChapter.chapterId, "900");
 });
 test("wait countdown callback shows a formatted delay and hides at zero", async () => {
   const { byId, internals } = await loadSidePanel();
