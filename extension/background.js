@@ -177,11 +177,13 @@ async function stopRun() {
 async function closeRunnerIfUnused() {
   if (pendingStarts || creatingRunner) return;
   const startsSeen = startsBegun;
-  const panels = await chrome.runtime.getContexts({ contextTypes: ["SIDE_PANEL"] });
-  if (panels.length > 0 || !(await chrome.offscreen.hasDocument())) return;
+  const hasOpenPanel = async () =>
+    (await chrome.runtime.getContexts({ contextTypes: ["SIDE_PANEL"] })).length > 0;
+  if (await hasOpenPanel() || !(await chrome.offscreen.hasDocument())) return;
   if (await isRunnerBusy()) return;
-  // A start may have begun while the checks above were waiting, so their answers are stale.
-  if (startsBegun !== startsSeen || pendingStarts || creatingRunner) return;
+  // A panel may have opened or a start may have begun while the checks above were waiting,
+  // so their answers are stale.
+  if (await hasOpenPanel() || startsBegun !== startsSeen || pendingStarts || creatingRunner) return;
   await chrome.offscreen.closeDocument();
   updateActionBadge({ running: false });
 }

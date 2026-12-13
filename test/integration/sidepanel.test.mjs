@@ -56,6 +56,7 @@ function makeElement() {
     appendChild(element) { children.push(element); },
     replaceChildren(...elements) { children.splice(0, children.length, ...elements); },
     click() { this.clicked = true; },
+    focus() { this.focused = true; },
     getAttribute(name) { return attributes.get(name) ?? null; },
     setAttribute(name, value) { attributes.set(name, String(value)); },
     closest(selector) {
@@ -153,6 +154,7 @@ async function loadSidePanel(options = {}) {
     scripting: { executeScript: async (...args) => options.executeScript?.(...args) || [] },
   };
   const document = {
+    activeElement: null,
     getElementById: byId,
     querySelector: () => byId("wait-time"),
     querySelectorAll: (selector) => selector === "[data-grab]" ? chips : [],
@@ -239,10 +241,10 @@ async function loadSidePanel(options = {}) {
       requestBackgroundDownload, requestOperationLock, releaseOperationLock,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
       renderVolumesList, savePrefs, updateVolumePreviewHint,
-      getCachedChapterStartNumber, showBanner,
+      getCachedChapterStartNumber, showBanner, renderSkippedChapterList,
     };
   })()`, sandbox, { filename: fileURLToPath(sourceUrl) });
-  return { port, byId, chrome, locks, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
+  return { port, byId, document, chrome, locks, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
 }
 
 function seriesPageOptions(seriesUrl, overrides = {}) {
@@ -1797,6 +1799,111 @@ test("an idle runner status arriving mid-start does not hide Stop", async () => 
   releaseSave();
   await starting;
   assert.equal(byId("stopRunBtn").hidden, true);
+});
+
+test("a numeric start preserved by discovery is not replaced by the first chapter on restore", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl));
+  internals.state.tocEntries = Array.from({ length: 5 }, (_, i) => ({
+    index: i + 1, title: `Chapter ${i + 1}`, url: `https://www.scribblehub.com/read/story/chapter/${i + 1}/`,
+  }));
+  internals.state.startUrl = null;
+  internals.state.startBySeriesIndex = true;
+  byId("startNumberInput").value = "3";
+
+  internals.renderTocDropdown("");
+
+  assert.equal(internals.state.startUrl, null);
+  assert.equal(internals.state.startBySeriesIndex, true);
+  assert.equal(byId("tocStartSelect").children.filter((option) => option.selected).map((option) => option.value).join(), "2");
+});
+
+test("skips changed during a run apply to the panel's next run once it ends", async () => {
+  const skipKey = "skippedChapterUrlsBySeries:411747";
+  const { internals } = await loadSidePanel({
+    storageGet: async (keys) => (keys === null ? { [skipKey]: ["/a", "/b"] } : { ...keys }),
+  });
+  const context = { runId: "run-1", state: { seriesId: "411747", tocEntries: [] }, skipUrls: ["/a"] };
+
+  internals.applyRemoteRunStatus({ running: true, context });
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/a"]);
+
+  internals.applyRemoteRunStatus({ running: false, context });
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/a", "/b"]);
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/a", "/b"]);
+});
+
+test("a late START_RUN reply does not overwrite a newer completed status", async () => {
+  let releaseStart;
+  const { byId, chrome, internals } = await loadSidePanel();
+  const answer = chrome.runtime.sendMessage;
+  chrome.runtime.sendMessage = (message) => message.type === "START_RUN"
+    ? new Promise((resolve) => { releaseStart = () => resolve({ ok: true, status: { running: true, context: { runId: "run-1" } } }); })
+    : answer(message);
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  internals.applyRemoteRunStatus({ running: false, context: { runId: "run-1", state: { seriesId: "series-a" } } });
+  releaseStart();
+  await starting;
+
+  assert.equal(internals.state.running, false);
+  assert.equal(byId("startRunBtn").disabled, false);
+});
+
+test("re-pack maps split positions from a start typed as a chapter number", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const cachedChapters = Array.from({ length: 20 }, (_, index) => ({
+    seriesId: "411747",
+    chapterId: String(index + 1),
+    title: `Chapter ${index + 1}: Story`,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+    rawContentHtml: `<p>Chapter ${index + 1}</p>`,
+  }));
+  let chunkOptions;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return cachedChapters; },
+      async countChaptersForSeries() { return cachedChapters.length; },
+    },
+    chunkChaptersIntoVolumes: (_chapters, options) => {
+      chunkOptions = options;
+      return [];
+    },
+  }));
+  byId("chunkSizeInput").value = "10";
+  byId("volumeBreaksInput").value = "6, 15";
+  byId("startNumberInput").value = "1";
+  internals.state.tocEntries = cachedChapters.map((chapter, index) => ({ ...chapter, index: index + 1 }));
+  internals.state.startUrl = null;
+  internals.state.startBySeriesIndex = true;
+
+  await internals.handleRepackCached();
+
+  assert.deepEqual(Array.from(chunkOptions?.manualBreaks ?? []), [6, 15]);
+});
+
+test("toggling a skip checkbox keeps keyboard focus on that chapter", async () => {
+  const { byId, document, internals } = await loadSidePanel();
+  internals.state.tocEntries = [1, 2, 3].map((index) => ({
+    index, title: `Chapter ${index}`, url: `https://www.scribblehub.com/read/story/chapter/${index}/`,
+  }));
+  const checkboxFor = (url) => byId("skipChapterList").children
+    .flatMap((row) => row.children || [])
+    .find((child) => child.dataset?.chapterUrl === url);
+
+  internals.renderSkippedChapterList();
+  const target = "https://www.scribblehub.com/read/story/chapter/2/";
+  document.activeElement = checkboxFor(target);
+  internals.renderSkippedChapterList();
+
+  assert.equal(checkboxFor(target).focused, true);
+  assert.notEqual(checkboxFor(target), document.activeElement);
 });
 
 test("settings edited while a run is starting are kept when the run's own status arrives", async () => {

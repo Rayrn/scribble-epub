@@ -352,6 +352,32 @@ test("a start that begins while the idle checks wait is not closed by their stal
   assert.equal(harness.isDocumentOpen(), true);
 });
 
+test("a panel that opens while the idle checks wait keeps the runner open", async () => {
+  const panels = [];
+  let releaseStatus;
+  const statusGate = new Promise((resolve) => { releaseStatus = resolve; });
+  const harness = createBackgroundHarness({
+    panels,
+    runner: async (message) => {
+      if (message.type === "RUNNER_GET_STATUS") {
+        await statusGate;
+        return { running: false };
+      }
+      return { ok: true };
+    },
+  });
+  harness.setDocumentOpen(true);
+
+  await harness.invoke({ type: "RUNNER_IDLE" });
+  await until(() => harness.runnerMessages.some((message) => message.type === "RUNNER_GET_STATUS"));
+  panels.push({ contextType: "SIDE_PANEL" });
+  releaseStatus();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual(harness.closeCalls, []);
+  assert.equal(harness.isDocumentOpen(), true);
+});
+
 test("an idle report does not close a runner that a start is still creating", async () => {
   let finishCreate;
   const harness = createBackgroundHarness({

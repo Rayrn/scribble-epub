@@ -49,6 +49,7 @@ const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:
 // Every story's saved skip selection, loaded at boot and kept current from storage changes.
 const savedSkipSelections = new Map();
 let startingRun = false;
+let runnerStatusCount = 0;
 let activeLaunch = null;
 let runnerStatus = null;
 let tabInspectionGeneration = 0;
@@ -189,6 +190,7 @@ async function clearNavigationHeadersSafe() {
 
 function applyRemoteRunStatus(status) {
   if (!status) return;
+  runnerStatusCount += 1;
   if (status.running) tabInspectionGeneration += 1;
   const previousRunnerStatus = runnerStatus;
   const wasRunnerRunning = Boolean(previousRunnerStatus?.running);
@@ -228,6 +230,8 @@ function applyRemoteRunStatus(status) {
   if (wasRunnerRunning && !status.running) {
     const seriesId = status.context?.state?.seriesId || state.seriesId;
     if (state.seriesId !== seriesId) return;
+    // Skips changed while the run was active apply to the next one.
+    if (applySavedSkipSelection()) renderSkippedChapterList();
     hydrateFromCachedSeries(seriesId)
       .then((hydrated) => {
         if (!hydrated || state.seriesId !== seriesId) return;
@@ -955,7 +959,7 @@ function renderTocDropdown(filterText = "", { selectFallback = true } = {}) {
     select.appendChild(opt);
   }
 
-  if (selectFallback && filtered.length > 0 && !filtered.some((e) => e.url === state.startUrl)) {
+  if (selectFallback && filtered.length > 0 && !filtered.some((e) => e.index - 1 === startIndex)) {
     const firstMatch = filtered[0];
     select.value = String(firstMatch.index - 1);
     chooseTocEntry(firstMatch);
@@ -984,11 +988,19 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   for (const [key, { newValue }] of Object.entries(changes)) {
     const seriesId = rememberSkipSelection(key, newValue);
     if (seriesId && seriesId === state.seriesId) {
-      state.skippedChapterUrls = new Set(savedSkipSelections.get(seriesId));
+      applySavedSkipSelection();
       renderSkippedChapterList();
     }
   }
 });
+
+/** Show the saved skip selection for the open story. Returns false when none is saved. */
+function applySavedSkipSelection() {
+  const saved = savedSkipSelections.get(state.seriesId);
+  if (!saved) return false;
+  state.skippedChapterUrls = new Set(saved);
+  return true;
+}
 
 function resetSkippedChapterSelectionForStoryChange(previousSeriesId) {
   if (previousSeriesId === state.seriesId) return;
@@ -1010,6 +1022,8 @@ async function saveSkippedChapterUrls() {
 
 function renderSkippedChapterList() {
   const list = $("skipChapterList");
+  const focusedUrl = document.activeElement?.dataset?.chapterUrl;
+  let refocus = null;
   list.replaceChildren();
   $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
   if (state.tocEntries.length === 0) {
@@ -1035,6 +1049,7 @@ function renderSkippedChapterList() {
     checkbox.type = "checkbox";
     checkbox.checked = state.skippedChapterUrls.has(entry.url);
     checkbox.dataset.chapterUrl = entry.url;
+    if (entry.url === focusedUrl) refocus = checkbox;
     const title = document.createElement("span");
     title.textContent = `#${entry.index} · ${entry.title}`;
     row.append(checkbox, title);
@@ -1046,6 +1061,8 @@ function renderSkippedChapterList() {
     empty.textContent = "No chapters match this filter.";
     list.appendChild(empty);
   }
+  // Rebuilding the rows drops keyboard focus, so put it back on the same chapter.
+  refocus?.focus();
 }
 
 async function hydrateFromCachedSeries(seriesId) {
@@ -1302,6 +1319,7 @@ async function launchBackgroundRun() {
   // The run uses the settings as they are now; later edits apply to the next run.
   const config = JSON.parse(JSON.stringify(buildBackgroundRunConfig(manualBreaks)));
   const launch = { cancelled: false };
+  const statusesBefore = runnerStatusCount;
   activeLaunch = launch;
   startingRun = true;
   syncUpdateButtonDisabledState();
@@ -1315,7 +1333,8 @@ async function launchBackgroundRun() {
     }
     const result = await request({ type: "START_RUN", config });
     if (result?.cancelled) showBanner("Background start cancelled.", "info");
-    else if (result?.status) applyRemoteRunStatus(result.status);
+    // A status broadcast during the request is newer than the reply that carries the first one.
+    else if (result?.status && runnerStatusCount === statusesBefore) applyRemoteRunStatus(result.status);
   } catch (err) {
     showBanner(err.message, "error");
   } finally {
@@ -1421,6 +1440,8 @@ async function handleRepackCached() {
   if (breaks == null) return;
   // Re-pack with the story and settings as they are now, even if they change while it works.
   const story = { ...state, tocEntries: [...state.tocEntries] };
+  // A start typed as a chapter number has no URL until it is resolved against the loaded list.
+  story.startUrl = story.tocEntries[getGrabStartIndex()]?.url ?? state.startUrl;
   const skippedUrls = [...state.skippedChapterUrls];
   const chunkSize = getChunkSize();
   const seriesTitle = readMetadataInputs().title || state.title || "Series";
@@ -1752,6 +1773,8 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 // Boot
 $("extVersionLabel").textContent = `v${chrome.runtime.getManifest().version}`;
 await Promise.all([loadPrefs(), loadSavedSkipSelections()]);
+// A run's status can restore its context before the saved selections have loaded.
+if (!runnerStatus?.running && applySavedSkipSelection()) renderSkippedChapterList();
 await detectActiveTab({ silentIfNonScribble: true });
 
 // Silent background check for newer GitHub Release
