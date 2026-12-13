@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { discoverVolumeBoundarySuggestions, getVolumeBoundaryWindow } from "../../extension/lib/epub.js";
 
 function event() {
   const listeners = [];
@@ -27,6 +28,7 @@ function makeElement() {
     textContent: "",
     innerHTML: "",
     style: {},
+    dataset: {},
     listeners,
     children,
     classList: {
@@ -46,6 +48,9 @@ function makeElement() {
     click() { this.clicked = true; },
     getAttribute(name) { return attributes.get(name) ?? null; },
     setAttribute(name, value) { attributes.set(name, String(value)); },
+    closest(selector) {
+      return selector === "input[data-chapter-url]" && this.dataset.chapterUrl ? this : null;
+    },
     querySelector(selector) {
       if (!queriedElements.has(selector)) queriedElements.set(selector, makeElement());
       return queriedElements.get(selector);
@@ -170,6 +175,11 @@ async function loadSidePanel(options = {}) {
   });
   const cache = options.cache || {};
   const fetcherOptions = options.fetcher || {};
+  const storageDefaults = (keys) => {
+    if (typeof keys === "string") return { [keys]: savedPrefs[keys] };
+    if (Array.isArray(keys)) return Object.fromEntries(keys.map((key) => [key, savedPrefs[key]]));
+    return { ...keys };
+  };
   const chrome = {
     runtime: {
       connect: ({ name }) => {
@@ -181,7 +191,7 @@ async function loadSidePanel(options = {}) {
     storage: { local: {
       get: async (defaults) => options.storageGet
         ? options.storageGet(defaults)
-        : ({ ...defaults, ...savedPrefs }),
+        : ({ ...storageDefaults(defaults), ...savedPrefs }),
       set: async (values) => options.storageSet
         ? options.storageSet(values)
         : Object.assign(savedPrefs, values),
@@ -239,6 +249,8 @@ async function loadSidePanel(options = {}) {
     console,
     confirm: options.confirm || (() => true),
     ChapterCache,
+    discoverVolumeBoundarySuggestions,
+    getVolumeBoundaryWindow,
     parseSafeHtml: options.parseSafeHtml || (() => null),
     buildEpubBytes: options.buildEpubBytes || (async () => new Uint8Array()),
     chunkChaptersIntoVolumes: options.chunkChaptersIntoVolumes || (() => []),
@@ -264,6 +276,7 @@ async function loadSidePanel(options = {}) {
       handleExportSeriesCache, handleClearSelectedCache, setStartPoint, renderStoryState, renderTocDropdown,
       hydrateFromCachedSeries, applyParsedDocument, detectActiveTab,
       handleLoadFullToc, launchBackgroundRun, handleRepackCached,
+      loadSkippedChapterUrls, saveSkippedChapterUrls, autoDiscoverVolumeBoundaries,
       clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
       requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
       contextConnection,
@@ -820,7 +833,7 @@ test("side panel handles preference storage failures and keeps safe defaults", a
   await internals.savePrefs();
   internals.updateVolumePreviewHint();
   assert.equal(internals.state.running, false);
-  assert.match(byId("volumePreviewHint").textContent, /100 per book/);
+  assert.match(byId("volumePreviewHint").textContent, /around 100 chapters each, up to 110/);
 });
 
 test("side panel resolves and rejects browser download requests and clears local volumes", async () => {
@@ -977,7 +990,366 @@ test("repacking reports an empty cache and downloads EPUBs from cached chapters"
   assert.equal(download.filename, "Story.epub");
   port.send({ type: "DOWNLOAD_RESULT", requestId: download.requestId, downloadId: 81 });
   await repacking;
-  assert.match(byId("statusBanner").textContent, /Re-packed 1 cached chapter/);
+  assert.match(byId("statusBanner").textContent, /Re-packed 1 chapter\(s\) into 1 EPUB volume/);
+});
+
+test("repacking skips cached URL variants by selected TOC chapter identity", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const chapter = {
+    seriesId: "411747", chapterId: "2", title: "Announcement!",
+    url: "https://www.scribblehub.com/read/story/chapter/2/?cached=1", rawContentHtml: "<p>Announcement</p>",
+  };
+  let epubChapters = null;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return [chapter]; },
+      async countChaptersForSeries() { return 1; },
+    },
+    chunkChaptersIntoVolumes: (chapters) => [{
+      bookTitle: "Story", filename: "Story.epub", volumeIndex: 1, chapters,
+    }],
+    buildEpubBytes: async ({ chapters }) => {
+      epubChapters = chapters;
+      return new Uint8Array([1]);
+    },
+  }));
+  internals.state.tocEntries = [{
+    seriesId: "411747", chapterId: "2", title: "Announcement!",
+    url: "https://www.scribblehub.com/read/story/chapter/2/",
+  }];
+  internals.state.skippedChapterUrls = new Set([internals.state.tocEntries[0].url]);
+
+  await internals.handleRepackCached();
+
+  assert.equal(epubChapters, null, "the fully skipped volume should not be built");
+  assert.match(byId("statusBanner").textContent, /Re-packed 0 chapter\(s\) into 0 EPUB volume\(s\); 1 selected chapter\(s\) skipped/);
+});
+
+test("repacking passes edited split positions to the volume chunker", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const cachedChapters = Array.from({ length: 20 }, (_, index) => ({
+    seriesId: "411747",
+    chapterId: String(index + 1),
+    title: `Chapter ${index + 1}: Story`,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+    rawContentHtml: `<p>Chapter ${index + 1}</p>`,
+  }));
+  let chunkOptions;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return cachedChapters; },
+      async countChaptersForSeries() { return cachedChapters.length; },
+    },
+    chunkChaptersIntoVolumes: (_chapters, options) => {
+      chunkOptions = options;
+      return [];
+    },
+  }));
+  byId("chunkSizeInput").value = "10";
+  byId("volumeBreaksInput").value = "6, 15";
+  internals.state.tocEntries = cachedChapters.map((chapter, index) => ({
+    ...chapter, index: index + 1,
+  }));
+  internals.state.startUrl = cachedChapters[0].url;
+
+  await internals.handleRepackCached();
+
+  assert.deepEqual(Array.from(chunkOptions.manualBreaks), [6, 15]);
+});
+
+test("repacking a partial cache keeps only split positions within that cache", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const cachedChapters = Array.from({ length: 10 }, (_, index) => ({
+    seriesId: "411747",
+    chapterId: String(index + 1),
+    title: `Chapter ${index + 1}: Story`,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+    rawContentHtml: `<p>Chapter ${index + 1}</p>`,
+  }));
+  let chunkOptions;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return cachedChapters; },
+      async countChaptersForSeries() { return cachedChapters.length; },
+    },
+    chunkChaptersIntoVolumes: (_chapters, options) => {
+      chunkOptions = options;
+      return [];
+    },
+  }));
+  byId("chunkSizeInput").value = "10";
+  byId("volumeBreaksInput").value = "6, 15";
+  internals.state.tocEntries = Array.from({ length: 20 }, (_, index) => ({
+    seriesId: "411747", chapterId: String(index + 1), index: index + 1,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+  }));
+  internals.state.startUrl = internals.state.tocEntries[0].url;
+
+  await internals.handleRepackCached();
+
+  assert.deepEqual(Array.from(chunkOptions.manualBreaks), [6]);
+  assert.match(byId("statusBanner").textContent, /Re-packed 10 chapter/);
+});
+
+test("repacking maps split positions from the selected start onto cached chapter identities", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const cachedChapters = Array.from({ length: 20 }, (_, index) => ({
+    seriesId: "411747", chapterId: String(index + 1), title: `Chapter ${index + 1}`,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+    rawContentHtml: "<p>Story</p>",
+  }));
+  let chunkOptions;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return cachedChapters; },
+      async countChaptersForSeries() { return cachedChapters.length; },
+    },
+    chunkChaptersIntoVolumes: (_chapters, options) => {
+      chunkOptions = options;
+      return [];
+    },
+  }));
+  internals.state.tocEntries = cachedChapters.map((chapter, index) => ({ ...chapter, index: index + 1 }));
+  internals.state.startUrl = cachedChapters[10].url;
+  byId("totalToGrabInput").value = "8";
+  byId("chunkSizeInput").value = "10";
+  byId("volumeBreaksInput").value = "3, 8";
+
+  await internals.handleRepackCached();
+
+  assert.deepEqual(Array.from(chunkOptions.manualBreaks), [13, 18]);
+});
+
+test("starting a run is cancelled if the story or skip selection changes while preferences save", async () => {
+  let releaseSave;
+  const { port, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  internals.restoreRunnerContext({
+    state: { seriesId: "series-b", mode: "series", title: "Story B", tocEntries: [] },
+    skipUrls: ["/chapter/b"],
+  });
+  releaseSave();
+  await starting;
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+});
+
+test("starting a run is cancelled if visible run settings change while preferences save", async () => {
+  let releaseSave;
+  const { port, byId, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  byId("chunkSizeInput").value = "25";
+  releaseSave();
+  await starting;
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  assert.match(byId("statusBanner").textContent, /run settings changed/);
+});
+
+test("repacking is cancelled if the selected story changes while its cache is loading", async () => {
+  let resolveCachedChapters;
+  let cacheReads = 0;
+  let chunkCalls = 0;
+  const panel = await loadSidePanel({
+    cache: {
+      getChaptersForSeries: () => cacheReads++ === 0
+        ? new Promise((resolve) => { resolveCachedChapters = resolve; })
+        : Promise.resolve([]),
+    },
+    chunkChaptersIntoVolumes: () => {
+      chunkCalls += 1;
+      return [];
+    },
+  });
+  panel.internals.state.seriesId = "series-a";
+  panel.internals.state.mode = "series";
+  panel.internals.state.title = "Story A";
+  panel.internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  panel.internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  const repacking = panel.internals.handleRepackCached();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  panel.internals.restoreRunnerContext({
+    state: { seriesId: "series-b", mode: "series", title: "Story B", tocEntries: [] },
+    skipUrls: ["/chapter/b"],
+  });
+  resolveCachedChapters([{
+    seriesId: "series-a", chapterId: "1", title: "Chapter 1",
+    url: "https://www.scribblehub.com/read/story-a/chapter/1/", rawContentHtml: "<p>A</p>",
+  }]);
+  await repacking;
+
+  assert.equal(chunkCalls, 0);
+  assert.match(panel.byId("statusBanner").textContent, /story or run settings changed/);
+});
+
+test("tab inspection stops after a background run restores its settings", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  let resolveCachedSeries;
+  let saves = 0;
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    tabs: [],
+    parseSeriesDocument: () => ({
+      seriesId: "411747", seriesUrl, title: "Inspected Story", author: "Author",
+      coverUrl: null, description: "", genres: [], totalChapters: 0,
+      firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+    cache: {
+      getSeries: () => new Promise((resolve) => { resolveCachedSeries = resolve; }),
+      async getChaptersForSeries() { return []; },
+      async saveSeries() { saves += 1; },
+    },
+  }));
+
+  const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
+  await new Promise((resolve) => setImmediate(resolve));
+  panel.internals.applyRemoteRunStatus({
+    running: true,
+    context: {
+      runId: "background-run-1",
+      state: {
+        seriesId: "411747", mode: "series", title: "Background Story", tocEntries: [],
+      },
+      manualBreaks: [20, 41],
+    },
+  });
+  resolveCachedSeries(null);
+  await inspection;
+
+  assert.equal(panel.internals.state.title, "Background Story");
+  assert.equal(panel.byId("volumeBreaksInput").value, "20, 41");
+  assert.equal(saves, 0, "inspection must not persist over the restored run context");
+});
+
+test("a pending chapter inspection cannot replace a newer tab selection", async () => {
+  let releaseFirstSave;
+  const firstSave = new Promise((resolve) => { releaseFirstSave = resolve; });
+  const chapters = {
+    first: {
+      seriesId: "first", title: "Chapter 1: First", url: "https://www.scribblehub.com/read/first/chapter/1/",
+      rawContentHtml: "<p>First</p>",
+    },
+    second: {
+      seriesId: "second", title: "Chapter 7: Second", url: "https://www.scribblehub.com/read/second/chapter/7/",
+      rawContentHtml: "<p>Second</p>",
+    },
+  };
+  const panel = await loadSidePanel({
+    tabs: [],
+    classifyScribbleUrl: (url) => ({ kind: "chapter", canonicalUrl: url }),
+    parseChapterDocument: (doc) => chapters[doc.story],
+    cache: {
+      async saveChapter(chapter) {
+        if (chapter.seriesId === "first") await firstSave;
+        return chapter;
+      },
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return []; },
+    },
+  });
+
+  const firstInspection = panel.internals.applyParsedDocument(
+    { story: "first" }, chapters.first.url,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  await panel.internals.applyParsedDocument({ story: "second" }, chapters.second.url);
+  releaseFirstSave();
+  await firstInspection;
+
+  assert.equal(panel.internals.state.seriesId, "second");
+  assert.equal(panel.internals.state.startUrl, chapters.second.url);
+  assert.equal(panel.byId("startChapterLabel").textContent, "Chapter 7: Second");
+});
+
+test("changing stories clears old skip choices before asynchronous cache hydration", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/series-b/story-b/";
+  let resolveCachedSeries;
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    tabs: [],
+    classifyScribbleUrl: (url) => ({ kind: "series", canonicalUrl: url, seriesId: "series-b" }),
+    parseSeriesDocument: () => ({
+      seriesId: "series-b", seriesUrl, title: "Story B", author: "Author",
+      coverUrl: null, description: "", genres: [], totalChapters: 0,
+      firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+    cache: {
+      getSeries: () => new Promise((resolve) => { resolveCachedSeries = resolve; }),
+      async getChaptersForSeries() { return []; },
+      async saveSeries() {},
+    },
+    storageGet: (key) => Promise.resolve({
+      [key]: key === "skippedChapterUrlsBySeries:series-b" ? ["/chapter/b"] : undefined,
+    }),
+  }));
+
+  panel.internals.state.seriesId = "series-a";
+  panel.internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
+
+  assert.equal(panel.internals.state.seriesId, "series-b");
+  assert.deepEqual(Array.from(panel.internals.state.skippedChapterUrls), []);
+  assert.deepEqual(Array.from(panel.internals.buildBackgroundRunConfig().skipUrls), []);
+
+  resolveCachedSeries(null);
+  await inspection;
+
+  assert.deepEqual(Array.from(panel.internals.state.skippedChapterUrls), ["/chapter/b"]);
+});
+
+test("an idle inspection cannot replace skip settings restored from a running background job", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  let releaseSkipRead;
+  let skipReadStarted;
+  const started = new Promise((resolve) => { skipReadStarted = resolve; });
+  const delayedRead = new Promise((resolve) => { releaseSkipRead = resolve; });
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    tabs: [],
+    parseSeriesDocument: () => ({
+      seriesId: "411747", seriesUrl, title: "Inspected Story", author: "Author",
+      coverUrl: null, description: "", genres: [], totalChapters: 0,
+      firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+    storageGet: (keys) => typeof keys === "string"
+      ? (skipReadStarted(), delayedRead)
+      : Object.fromEntries(Object.keys(keys).map((key) => [key, keys[key]])),
+  }));
+
+  const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
+  await started;
+  panel.internals.applyRemoteRunStatus({
+    running: true,
+    context: {
+      runId: "background-run-2",
+      state: { seriesId: "411747", mode: "series", title: "Background Story", tocEntries: [] },
+      manualBreaks: [20, 41],
+      skipUrls: ["https://www.scribblehub.com/read/story/chapter/announcement/"],
+    },
+  });
+  releaseSkipRead({ "skippedChapterUrls:411747": ["stale-storage-selection"] });
+  await inspection;
+
+  assert.equal(panel.internals.state.title, "Background Story");
+  assert.deepEqual([...panel.internals.state.skippedChapterUrls], [
+    "https://www.scribblehub.com/read/story/chapter/announcement/",
+  ]);
+  assert.equal(panel.byId("volumeBreaksInput").value, "20, 41");
 });
 
 test("TOC loading reports fetch errors and cancellation and always restores controls", async () => {
@@ -1048,6 +1420,202 @@ test("first, continue, cached, and TOC start controls select their corresponding
   byId("tocStartSelect").listeners.get("change")[0]({ target: { value: "0" } });
   assert.equal(state.startUrl, "/chapter/4");
   assert.equal(byId("startNumberInput").value, 4);
+});
+
+test("auto-discovered split points are editable run settings", async () => {
+  const { byId, internals } = await loadSidePanel();
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.startUrl = "/chapter/1";
+  state.tocEntries = Array.from({ length: 225 }, (_, index) => ({
+    index: index + 1,
+    title: `Chapter ${index + 1}: Story`,
+    url: `/chapter/${index + 1}`,
+  }));
+  state.tocEntries[96].title = "Interlude – Royalty";
+  state.tocEntries[199].title = "Chapter One – New Book";
+  byId("totalToGrabInput").value = "225";
+  byId("chunkSizeInput").value = "100";
+  byId("discoverVolumeBoundariesBtn").listeners.get("click")[0]();
+
+  assert.equal(byId("volumeBreaksInput").value, "96, 199");
+  assert.match(byId("volumeBoundaryPreview").textContent, /Interlude.*Interlude – Royalty/);
+  assert.match(byId("volumeBoundaryPreview").textContent, /New book.*Chapter One – New Book/);
+
+  byId("volumeBreaksInput").value = "90, 190";
+  const config = internals.buildBackgroundRunConfig();
+  assert.deepEqual(Array.from(config.manualBreaks), [90, 190]);
+});
+
+test("all-remaining split discovery stays within the runner's 5,000-chapter limit", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  internals.state.startUrl = "/chapter/1";
+  internals.state.grabAllRemaining = true;
+  internals.state.tocEntries = Array.from({ length: 6000 }, (_, index) => ({
+    index: index + 1,
+    title: `Chapter ${index + 1}: Story`,
+    url: `/chapter/${index + 1}`,
+  }));
+
+  internals.autoDiscoverVolumeBoundaries();
+
+  const breaks = byId("volumeBreaksInput").value.split(",").map(Number);
+  assert.equal(breaks.length, 49);
+  assert.ok(breaks.every((position) => position <= 5000));
+  assert.equal(breaks.at(-1), 4900);
+});
+
+test("announcement discovery selects per-series chapters to skip and clears the selection", async () => {
+  const { byId, internals, savedPrefs } = await loadSidePanel();
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.tocEntries = [
+    { index: 1, title: "Chapter 1: Story", url: "/chapter/1" },
+    { index: 2, title: "Announcement! Bite the Stars", url: "/chapter/2" },
+  ];
+  await byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
+
+  assert.equal(byId("skipChapterSelectionSummary").textContent, "1 skipped");
+  assert.equal(byId("skipChapterList").children[1].children[0].checked, true);
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/2"]);
+  assert.deepEqual(Array.from(savedPrefs["skippedChapterUrlsBySeries:series-a"]), ["/chapter/2"]);
+
+  await byId("clearSkippedChaptersBtn").listeners.get("click")[0]();
+  assert.equal(byId("skipChapterSelectionSummary").textContent, "0 skipped");
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), []);
+});
+
+test("skip selections load only for the currently selected series", async () => {
+  let resolveSeriesA;
+  const { internals } = await loadSidePanel({
+    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
+      ? new Promise((resolve) => { resolveSeriesA = resolve; })
+      : Promise.resolve({ [key]: ["/chapter/b"] }),
+  });
+  internals.state.seriesId = "series-a";
+  const loadingA = internals.loadSkippedChapterUrls("series-a");
+  internals.state.seriesId = "series-b";
+  await internals.loadSkippedChapterUrls("series-b");
+  resolveSeriesA({ "skippedChapterUrlsBySeries:series-a": ["/chapter/a"] });
+  await loadingA;
+
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/b"]);
+});
+
+test("a pending skip-storage read cannot overwrite a newly selected announcement", async () => {
+  let resolveStoredSelection;
+  const { byId, internals } = await loadSidePanel({
+    storageGet: (key) => {
+      if (key === "skippedChapterUrlsBySeries:series-a") {
+        return new Promise((resolve) => { resolveStoredSelection = resolve; });
+      }
+      return Promise.resolve(typeof key === "string" ? { [key]: undefined } : key);
+    },
+  });
+  internals.state.seriesId = "series-a";
+  internals.state.tocEntries = [
+    { index: 1, title: "Chapter 1: Story", url: "/chapter/1" },
+    { index: 2, title: "Announcement! Update", url: "/chapter/announcement" },
+  ];
+  const loading = internals.loadSkippedChapterUrls("series-a");
+
+  await byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
+  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": [] });
+  await loading;
+
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/announcement"]);
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/announcement"]);
+});
+
+test("a run waits for pending stored skip selections before sending its config", async () => {
+  let resolveStoredSelection;
+  const { port, internals } = await loadSidePanel({
+    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
+      ? new Promise((resolve) => { resolveStoredSelection = resolve; })
+      : Promise.resolve(typeof key === "string" ? { [key]: undefined } : key),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+
+  const loading = internals.loadSkippedChapterUrls("series-a");
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": ["/chapter/announcement"] });
+  await Promise.all([loading, starting]);
+
+  const startMessage = port.messages.find((message) => message.type === "START_RUN");
+  assert.deepEqual(Array.from(startMessage.config.skipUrls), ["/chapter/announcement"]);
+});
+
+test("a run revalidates split positions after waiting for stored skips", async () => {
+  let resolveStoredSelection;
+  const { port, byId, internals } = await loadSidePanel({
+    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
+      ? new Promise((resolve) => { resolveStoredSelection = resolve; })
+      : Promise.resolve(typeof key === "string" ? { [key]: undefined } : key),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  byId("volumeBreaksInput").value = "25";
+
+  const loading = internals.loadSkippedChapterUrls("series-a");
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  byId("volumeBreaksInput").value = "not-a-number";
+  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": [] });
+  await Promise.all([loading, starting]);
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  assert.match(byId("statusBanner").textContent, /unique positive chapter counts/);
+});
+
+test("a run waits for pending skip-selection writes before starting", async () => {
+  let releaseSkipSave;
+  const { port, byId, internals } = await loadSidePanel({
+    storageSet: (values) => values["skippedChapterUrlsBySeries:series-a"]
+      ? new Promise((resolve) => { releaseSkipSave = resolve; })
+      : Promise.resolve(),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+
+  const checkbox = makeElement();
+  checkbox.checked = true;
+  checkbox.dataset.chapterUrl = "/chapter/announcement";
+  const saving = byId("skipChapterList").listeners.get("change")[0]({ target: checkbox });
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  releaseSkipSave();
+  await Promise.all([saving, starting]);
+
+  const startMessage = port.messages.find((message) => message.type === "START_RUN");
+  assert.deepEqual(Array.from(startMessage.config.skipUrls), ["/chapter/announcement"]);
+});
+
+test("skip saves capture the initiating series and keep series settings independent", async () => {
+  const { internals, savedPrefs } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  const savingA = internals.saveSkippedChapterUrls();
+  internals.state.seriesId = "series-b";
+  internals.state.skippedChapterUrls = new Set(["/chapter/b"]);
+  const savingB = internals.saveSkippedChapterUrls();
+  await Promise.all([savingA, savingB]);
+
+  assert.deepEqual(Array.from(savedPrefs["skippedChapterUrlsBySeries:series-a"]), ["/chapter/a"]);
+  assert.deepEqual(Array.from(savedPrefs["skippedChapterUrlsBySeries:series-b"]), ["/chapter/b"]);
 });
 
 test("extension update handles a denied lock and an explicit force install", async () => {
@@ -1170,6 +1738,8 @@ test("restoring a background run restores its TOC and user-selected settings", a
     startNumber: 2,
     totalToGrab: 50,
     chunkSize: 25,
+    manualBreaks: [20, 41],
+    skipUrls: ["https://www.scribblehub.com/read/example/chapter/3/"],
     delaySeconds: 3.5,
     options: { removeAuthorNotes: false, cleanDividers: false, flattenTables: true, includeCover: false },
   });
@@ -1181,6 +1751,8 @@ test("restoring a background run restores its TOC and user-selected settings", a
   assert.equal(byId("optCleanDividers").checked, false);
   assert.equal(byId("optFlattenTables").checked, true);
   assert.equal(byId("optIncludeCover").checked, false);
+  assert.equal(byId("volumeBreaksInput").value, "20, 41");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["https://www.scribblehub.com/read/example/chapter/3/"]);
 });
 
 test("starting without a chosen chapter explains how to select a start point", async () => {

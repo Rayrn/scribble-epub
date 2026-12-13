@@ -108,6 +108,7 @@ function flattenTableElement(table, doc) {
     } else {
       p.textContent = cells.join(" — ");
     }
+    // Keep one paragraph per source row so EPUB readers and TTS pause between rows.
     wrapper.appendChild(p);
   }
 

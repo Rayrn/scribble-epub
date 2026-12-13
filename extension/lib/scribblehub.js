@@ -72,9 +72,59 @@ export function extractChapterNumberFromTitle(title) {
   if (!title) return null;
   const chMatch = title.match(/\b(?:chapter|ch\.?)\s*(\d+(?:\.\d+)?)\b/i);
   if (chMatch) return Number(chMatch[1]);
+  const wordMatch = title.match(/\b(?:chapter|ch\.?)\s+([a-z]+(?:[- ][a-z]+)*)(?=\s*(?:[:–—-]|$))/i);
+  if (wordMatch) {
+    const parsed = parseEnglishChapterNumber(wordMatch[1]);
+    if (parsed != null) return parsed;
+  }
   const leadingMatch = title.trim().match(/^#?(\d+)(?:\s*[-:.)]|\s+)/);
   if (leadingMatch) return Number(leadingMatch[1]);
   return null;
+}
+
+function parseEnglishChapterNumber(raw) {
+  const units = {
+    zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+    ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
+    seventeen: 17, eighteen: 18, nineteen: 19,
+  };
+  const tens = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+  const words = raw.toLowerCase().replace(/-/g, " ").split(/\s+/).filter((word) => word !== "and");
+  const parseUnderThousand = (parts) => {
+    if (parts.length === 1 && Object.hasOwn(units, parts[0])) return units[parts[0]];
+    if (parts.length === 1 && Object.hasOwn(tens, parts[0])) return tens[parts[0]];
+    if (parts.length === 2 && Object.hasOwn(tens, parts[0]) &&
+        Object.hasOwn(units, parts[1]) && units[parts[1]] > 0 && units[parts[1]] < 10) {
+      return tens[parts[0]] + units[parts[1]];
+    }
+    if (parts.length >= 2 && parts[1] === "hundred" &&
+        Object.hasOwn(units, parts[0]) && units[parts[0]] > 0 && units[parts[0]] < 10) {
+      if (parts.length === 2) return units[parts[0]] * 100;
+      if (parts.length === 3 && Object.hasOwn(units, parts[2])) {
+        return units[parts[0]] * 100 + units[parts[2]];
+      }
+      if (parts.length === 3 && Object.hasOwn(tens, parts[2])) {
+        return units[parts[0]] * 100 + tens[parts[2]];
+      }
+      if (parts.length === 4 && Object.hasOwn(tens, parts[2]) &&
+          Object.hasOwn(units, parts[3]) && units[parts[3]] > 0 && units[parts[3]] < 10) {
+        return units[parts[0]] * 100 + tens[parts[2]] + units[parts[3]];
+      }
+    }
+    return null;
+  };
+
+  const thousandIndex = words.indexOf("thousand");
+  if (thousandIndex >= 0) {
+    if (words.indexOf("thousand", thousandIndex + 1) >= 0) return null;
+    const thousands = parseUnderThousand(words.slice(0, thousandIndex));
+    const remainderWords = words.slice(thousandIndex + 1);
+    const remainder = remainderWords.length ? parseUnderThousand(remainderWords) : 0;
+    return thousands != null && thousands > 0 && remainder != null
+      ? thousands * 1000 + remainder
+      : null;
+  }
+  return parseUnderThousand(words);
 }
 
 /**
@@ -181,7 +231,15 @@ export function normalizeTocOldestFirst(entries, firstChapterUrl = null) {
     }
   }
 
-  // 3. Compare chapter numbers in titles near the start vs end, or fallback to chapterId (WordPress post ID).
+  // Chapter IDs are WordPress post IDs and remain chronological when book chapter numbers reset.
+  const firstId = Number(deduped[0].chapterId);
+  const lastId = Number(deduped[deduped.length - 1].chapterId);
+  if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId) {
+    if (firstId > lastId) deduped.reverse();
+    return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+  }
+
+  // 3. Fall back to chapter numbers in titles when chronological IDs are unavailable.
   const firstNum = extractChapterNumberFromTitle(deduped[0].title);
   const lastNum = extractChapterNumberFromTitle(deduped[deduped.length - 1].title);
   if (firstNum !== null && lastNum !== null && firstNum !== lastNum) {
@@ -189,12 +247,6 @@ export function normalizeTocOldestFirst(entries, firstChapterUrl = null) {
       deduped.reverse();
     }
     return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
-  }
-
-  const firstId = Number(deduped[0].chapterId);
-  const lastId = Number(deduped[deduped.length - 1].chapterId);
-  if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId > lastId) {
-    deduped.reverse();
   }
 
   return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
@@ -264,21 +316,10 @@ export function parseSeriesDocument(doc, pageUrl) {
   }
 
   const pageTocEntries = parseTocEntriesFromDoc(doc, pageUrl);
-  // Only trust order="1" on page 1 when the list is complete or its first visible entry
-  // is explicitly titled Chapter 1. A paginated TOC can reuse page-relative order values.
-  const orderOneEntry = pageTocEntries.find((e) => e.order === 1);
-  if (
-    !firstChapterUrl &&
-    orderOneEntry &&
-    (pageTocEntries.length >= totalChapters || extractChapterNumberFromTitle(orderOneEntry.title) === 1)
-  ) {
-    firstChapterUrl = orderOneEntry.url;
-  } else if (
-    !firstChapterUrl &&
-    pageTocEntries.length > 0 &&
-    totalChapters &&
-    pageTocEntries.length >= totalChapters
-  ) {
+  // A partial newest-first TOC can begin with a new book's "Chapter One" and
+  // can reuse page-relative order values, so infer the series start only when
+  // the visible TOC is known to be complete.
+  if (!firstChapterUrl && totalChapters && pageTocEntries.length >= totalChapters) {
     const normalized = normalizeTocOldestFirst(pageTocEntries, null);
     firstChapterUrl = normalized[0]?.url || null;
   }
@@ -541,7 +582,7 @@ export class ScribbleFetcher {
       parseInt(page1Doc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "0", 10) ||
       page1Entries.length;
 
-    const clampedTarget = Math.max(1, Math.min(total, Math.floor(Number(targetIndex) || 1)));
+    let clampedTarget = Math.max(1, Math.min(total, Math.floor(Number(targetIndex) || 1)));
 
     // If all chapters fit on page 1, normalize oldest-first and index directly
     if (page1Entries.length >= total) {
@@ -549,40 +590,66 @@ export class ScribbleFetcher {
       return sorted[clampedTarget - 1] || sorted[0];
     }
 
-    // Determine whether Scribble Hub's TOC is descending (default: newest first) or ascending (toc_order=asc)
+    // Scribble Hub can reset order values on each page. Prefer chronological chapter IDs,
+    // and trust order values only when page 1's range fits the global edge of the TOC.
     let isDescending = true;
+    let orderIsGlobal = false;
+    let chronologicalTotal = total;
     if (page1Entries.length >= 2) {
       const first = page1Entries[0];
       const last = page1Entries[page1Entries.length - 1];
-      const n1 = extractChapterNumberFromTitle(first.title);
-      const n2 = extractChapterNumberFromTitle(last.title);
-      if (n1 !== null && n2 !== null && n1 !== n2) {
-        isDescending = n1 > n2;
-      } else if (Number.isFinite(first.order) && Number.isFinite(last.order)) {
-        isDescending = first.order > last.order;
-      } else {
-        isDescending = Number(first.chapterId) > Number(last.chapterId);
-      }
-    }
+      const firstId = Number(first.chapterId);
+      const lastId = Number(last.chapterId);
+      const hasChapterIdDirection = Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId;
+      const chapterIdsDescending = hasChapterIdDirection && firstId > lastId;
+      const hasOrderDirection = Number.isFinite(first.order) && Number.isFinite(last.order) && first.order !== last.order;
+      const orderDescending = hasOrderDirection && first.order > last.order;
+      const orderAscending = hasOrderDirection && first.order < last.order;
+      const orderValues = page1Entries.map((entry) => entry.order);
+      const ordersFollowDirection = hasOrderDirection && orderValues.every((order, index) =>
+        index === 0 || (orderDescending ? order < orderValues[index - 1] : order > orderValues[index - 1])
+      );
+      const highestOrder = Math.max(first.order, last.order);
+      const orderFitsGlobalDescending = orderDescending && ordersFollowDirection &&
+        highestOrder > page1Entries.length && highestOrder >= total - page1Entries.length;
+      const orderFitsGlobalAscending = orderAscending && ordersFollowDirection && first.order === 1 &&
+        hasChapterIdDirection && !chapterIdsDescending;
+      orderIsGlobal = (orderFitsGlobalDescending || orderFitsGlobalAscending) &&
+        (!hasChapterIdDirection || (orderDescending === chapterIdsDescending));
 
-    // A partial page can contain page-relative order values. Accept an order match only
-    // when it is consistent with the visible chronological direction or chapter title.
-    const directOnPage1 = page1Entries.find((e) => e.order === clampedTarget);
-    if (
-      directOnPage1 &&
-      (!isDescending || extractChapterNumberFromTitle(directOnPage1.title) === clampedTarget)
-    ) {
-      return { ...directOnPage1, index: clampedTarget };
+      if (orderIsGlobal) {
+        isDescending = orderDescending;
+        if (isDescending) {
+          chronologicalTotal = highestOrder;
+          // A cached total can outlive chapters being removed from the live TOC.
+          // Once page 1 gives us the current global edge, do not calculate a page
+          // beyond that edge (which would otherwise produce ?toc=0).
+          clampedTarget = Math.min(clampedTarget, chronologicalTotal);
+        }
+      } else if (hasChapterIdDirection) {
+        isDescending = firstId > lastId;
+      } else {
+        const n1 = extractChapterNumberFromTitle(first.title);
+        const n2 = extractChapterNumberFromTitle(last.title);
+        if (n1 !== null && n2 !== null && n1 !== n2) isDescending = n1 > n2;
+      }
     }
 
     const pageSize = page1Entries.length || 15;
 
-    const offsetFromTop = isDescending ? total - clampedTarget : clampedTarget - 1;
+    const offsetFromTop = isDescending ? chronologicalTotal - clampedTarget : clampedTarget - 1;
     const targetPage = Math.floor(offsetFromTop / pageSize) + 1;
     const indexInPage = offsetFromTop % pageSize;
 
-    if (targetPage === 1 && page1Entries[indexInPage]) {
-      return { ...page1Entries[indexInPage], index: clampedTarget };
+    const exactPage1Order = orderIsGlobal
+      ? page1Entries.find((entry) => entry.order === clampedTarget)
+      : null;
+    if (exactPage1Order) {
+      return { ...exactPage1Order, index: clampedTarget };
+    }
+    const positionalPage1Entry = page1Entries[indexInPage];
+    if (targetPage === 1 && positionalPage1Entry) {
+      return { ...positionalPage1Entry, index: clampedTarget };
     }
 
     const targetTocUrl = `${seriesUrl}?toc=${targetPage}`;
@@ -595,7 +662,7 @@ export class ScribbleFetcher {
       throw new Error(`TOC page ${targetPage} returned no chapters.`);
     }
 
-    const byOrder = entries.find((e) => e.order === clampedTarget);
+    const byOrder = orderIsGlobal ? entries.find((e) => e.order === clampedTarget) : null;
     if (byOrder) {
       return { ...byOrder, index: clampedTarget };
     }

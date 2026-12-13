@@ -404,6 +404,8 @@ function getRunnerContext(config = {}, runId = null) {
     startNumber: config.startNumber,
     totalToGrab: config.totalToGrab,
     chunkSize: config.chunkSize,
+    manualBreaks: config.manualBreaks,
+    skipUrls: config.skipUrls,
     delaySeconds: config.delaySeconds,
     options: config.options,
     titleOverride: config.titleOverride,

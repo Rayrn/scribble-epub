@@ -34,6 +34,13 @@ test("classifyScribbleUrl parses series and chapter URLs accurately", () => {
   assert.equal(classifyScribbleUrl("not a URL").kind, "other");
   assert.equal(classifyScribbleUrl("https://scribblehub.com/account/").kind, "other");
   assert.equal(extractChapterNumberFromTitle("Chapter 3.5: The Return"), 3.5);
+  assert.equal(extractChapterNumberFromTitle("Chapter Sixty-Nine — Carve-Out"), 69);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Hundred and Five: New Book"), 105);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Hundred and Twenty-Five: New Book"), 125);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Hundred and Twenty Five: New Book"), 125);
+  assert.equal(extractChapterNumberFromTitle("Chapter Nine Hundred and Ninety-Nine: Finale"), 999);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Thousand and Twenty-Five: New Arc"), 1025);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Thousand Two Hundred and Thirty-Five: New Arc"), 1235);
   assert.equal(extractChapterNumberFromTitle("Interlude: No number"), null);
 });
 
@@ -145,13 +152,25 @@ test("series parsing uses fallback metadata and removes collapsed description co
   assert.equal(series.author, "Unknown Author");
   assert.equal(series.totalChapters, 8);
   assert.equal(series.description, "A long description  with details");
-  assert.equal(series.firstChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1/");
+  assert.equal(series.firstChapterUrl, null, "an incomplete TOC cannot establish the series' first chapter");
   assert.equal(series.continueChapterLabel, "Continue reading");
   assert.equal(series.genres.length, 0);
   const chapterPage = parseSeriesDocument(parseMiniHtml("<title>Story page</title>"),
     "https://www.scribblehub.com/read/411747-story/chapter/1/");
   assert.equal(chapterPage.seriesUrl, "https://www.scribblehub.com/read/411747-story/chapter/1/");
   assert.equal(chapterPage.title, "Story page");
+});
+
+test("series parsing does not infer the series start from a new book's Chapter One", () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const doc = parseMiniHtml(`<span class="cnt_toc">4</span><ol class="toc_ol">
+    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter One: New Book</a></li>
+    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter Eighty-Eight: Previous Book</a></li>
+  </ol>`);
+
+  const series = parseSeriesDocument(doc, seriesUrl);
+
+  assert.equal(series.firstChapterUrl, null);
 });
 
 test("chapter parsing falls back to headings and navigation text while skipping invalid targets", () => {
@@ -225,6 +244,18 @@ test("normalizeTocOldestFirst flips Scribble Hub reverse-chronological TOCs to o
   assert.equal(extractChapterNumberFromTitle(sorted[0].title), 507);
 });
 
+test("normalizeTocOldestFirst uses chronological chapter IDs across title resets", () => {
+  const sorted = normalizeTocOldestFirst([
+    { url: "new-book-chapter-2", chapterId: "1002", title: "Chapter Two: New Start" },
+    { url: "old-book-chapter-88", chapterId: "1001", title: "Chapter Eighty-Eight: Finale" },
+  ]);
+
+  assert.deepEqual(sorted.map(({ url, index }) => [url, index]), [
+    ["old-book-chapter-88", 1],
+    ["new-book-chapter-2", 2],
+  ]);
+});
+
 test("normalizeTocOldestFirst uses explicit order and deduplicates chapter URLs", () => {
   const newestFirst = [
     { url: "chapter-3", title: "Chapter 3", order: 3 },
@@ -292,6 +323,116 @@ test("parseSeriesDocument and resolveSeriesChapterByIndex jump to true Chapter 1
   assert.equal(requestedUrls.length, 1);
   assert.equal(ch1.url, "https://www.scribblehub.com/read/411747-rebirth/chapter/1001/");
   assert.equal(ch1.title, "Chapter 1: Beginning");
+});
+
+test("chapter resolver uses TOC chronology across reset chapter titles", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const requested = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requested.push(url);
+    return parseMiniHtml(`<ol class="toc_ol">
+      <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1002/">Chapter One</a></li>
+      <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter One: Beginning</a></li>
+    </ol>`);
+  };
+  const newestFirstPage = parseMiniHtml(`<span class="cnt_toc">4</span><ol class="toc_ol">
+    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter Two: New Book</a></li>
+    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter One: New Book</a></li>
+  </ol>`);
+
+  const firstChapter = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl,
+    totalChapters: 4,
+    targetIndex: 1,
+    initialDoc: newestFirstPage,
+  });
+
+  assert.deepEqual(requested, [`${baseUrl}?toc=2`]);
+  assert.equal(firstChapter.chapterId, "1001");
+  assert.equal(firstChapter.title, "Chapter One: Beginning");
+});
+
+test("chapter resolver uses global order metadata when the cached total is stale", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const requests = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requests.push(url);
+    return parseMiniHtml("<p>Unexpected TOC request</p>");
+  };
+  const newestFirstPage = parseMiniHtml(`<span class="cnt_toc">50</span><ol class="toc_ol">
+    ${Array.from({ length: 15 }, (_, index) => {
+      const chapter = 51 - index;
+      return `<li class="toc_w" order="${chapter}"><a class="toc_a" href="/read/411747-story/chapter/${1000 + chapter}/">Chapter ${chapter}</a></li>`;
+    }).join("")}
+  </ol>`);
+
+  const chapter40 = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl,
+    totalChapters: 50,
+    targetIndex: 40,
+    initialDoc: newestFirstPage,
+  });
+
+  assert.deepEqual(requests, []);
+  assert.equal(chapter40.chapterId, "1040");
+  assert.equal(chapter40.order, 40);
+});
+
+test("chapter resolver clamps a stale target to the refreshed newest-first TOC edge", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const requests = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requests.push(url);
+    return parseMiniHtml("<p>Unexpected TOC request</p>");
+  };
+  const newestFirstPage = parseMiniHtml(`<ol class="toc_ol">
+    ${Array.from({ length: 15 }, (_, index) => {
+      const chapter = 45 - index;
+      return `<li class="toc_w" order="${chapter}"><a class="toc_a" href="/read/411747-story/chapter/${1000 + chapter}/">Chapter ${chapter}</a></li>`;
+    }).join("")}
+  </ol>`);
+
+  const chapter = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl,
+    totalChapters: 50,
+    targetIndex: 50,
+    initialDoc: newestFirstPage,
+  });
+
+  assert.deepEqual(requests, []);
+  assert.equal(chapter.chapterId, "1045");
+  assert.equal(chapter.order, 45);
+  assert.equal(chapter.index, 45);
+});
+
+test("chapter resolver uses chapter IDs when reset titles contradict list direction", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const requested = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requested.push(url);
+    return parseMiniHtml(`<ol class="toc_ol">
+      <li><a class="toc_a" href="/read/411747-story/chapter/1002/">Chapter Two</a></li>
+      <li><a class="toc_a" href="/read/411747-story/chapter/1001/">Chapter One: Beginning</a></li>
+    </ol>`);
+  };
+  const newestFirstPage = parseMiniHtml(`<span class="cnt_toc">4</span><ol class="toc_ol">
+    <li><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter Two: New Book</a></li>
+    <li><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter Eighty-Eight: Previous Book Finale</a></li>
+  </ol>`);
+
+  const firstChapter = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl,
+    totalChapters: 4,
+    targetIndex: 1,
+    initialDoc: newestFirstPage,
+  });
+
+  assert.deepEqual(requested, [`${baseUrl}?toc=2`]);
+  assert.equal(firstChapter.chapterId, "1001");
 });
 
 test("full TOC pagination follows chained referers and reports completion", async () => {

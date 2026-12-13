@@ -565,6 +565,8 @@ test("persisted runner context retains all settings needed to restore the panel"
   const config = {
     ...startConfig,
     delaySeconds: 3.5,
+    manualBreaks: [96, 199],
+    skipUrls: ["https://www.scribblehub.com/read/example/chapter/12/"],
     options: { removeAuthorNotes: false, cleanDividers: false, flattenTables: true, includeCover: false },
     state: {
       ...startConfig.state,
@@ -579,6 +581,8 @@ test("persisted runner context retains all settings needed to restore the panel"
   assert.equal(context.delaySeconds, 3.5);
   assert.deepEqual(JSON.parse(JSON.stringify(context.options)), config.options);
   assert.equal(context.chunkSize, 10);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.manualBreaks)), config.manualBreaks);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.skipUrls)), config.skipUrls);
 });
 
 test("panel reconnect during offscreen teardown receives cleared volume URLs", async () => {
