@@ -572,7 +572,7 @@ export class ScribbleFetcher {
       parseInt(page1Doc.querySelector("span.cnt_toc")?.textContent?.replace(/,/g, "") || "0", 10) ||
       page1Entries.length;
 
-    const clampedTarget = Math.max(1, Math.min(total, Math.floor(Number(targetIndex) || 1)));
+    let clampedTarget = Math.max(1, Math.min(total, Math.floor(Number(targetIndex) || 1)));
 
     // If all chapters fit on page 1, normalize oldest-first and index directly
     if (page1Entries.length >= total) {
@@ -609,7 +609,13 @@ export class ScribbleFetcher {
 
       if (orderIsGlobal) {
         isDescending = orderDescending;
-        if (isDescending) chronologicalTotal = highestOrder;
+        if (isDescending) {
+          chronologicalTotal = highestOrder;
+          // A cached total can outlive chapters being removed from the live TOC.
+          // Once page 1 gives us the current global edge, do not calculate a page
+          // beyond that edge (which would otherwise produce ?toc=0).
+          clampedTarget = Math.min(clampedTarget, chronologicalTotal);
+        }
       } else if (hasChapterIdDirection) {
         isDescending = firstId > lastId;
       } else {

@@ -365,6 +365,34 @@ test("chapter resolver uses global order metadata when the cached total is stale
   assert.equal(chapter40.order, 40);
 });
 
+test("chapter resolver clamps a stale target to the refreshed newest-first TOC edge", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const requests = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requests.push(url);
+    return parseMiniHtml("<p>Unexpected TOC request</p>");
+  };
+  const newestFirstPage = parseMiniHtml(`<ol class="toc_ol">
+    ${Array.from({ length: 15 }, (_, index) => {
+      const chapter = 45 - index;
+      return `<li class="toc_w" order="${chapter}"><a class="toc_a" href="/read/411747-story/chapter/${1000 + chapter}/">Chapter ${chapter}</a></li>`;
+    }).join("")}
+  </ol>`);
+
+  const chapter = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl,
+    totalChapters: 50,
+    targetIndex: 50,
+    initialDoc: newestFirstPage,
+  });
+
+  assert.deepEqual(requests, []);
+  assert.equal(chapter.chapterId, "1045");
+  assert.equal(chapter.order, 45);
+  assert.equal(chapter.index, 45);
+});
+
 test("chapter resolver uses chapter IDs when reset titles contradict list direction", async () => {
   const baseUrl = "https://www.scribblehub.com/series/411747/story/";
   const requested = [];
