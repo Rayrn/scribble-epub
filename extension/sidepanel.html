@@ -235,10 +235,10 @@
         <details id="cacheManagerDetails" class="cache-manager-details">
           <summary>Export, import or clear specific chapters</summary>
           <p class="muted-xs cache-manager-help">
-            Export saves this series' cached chapters as a JSON file. Import merges that file into this series.
+            Export saves the ticked chapters as a JSON file, or all of this series' cached chapters when none are ticked. Import merges that file into this series.
           </p>
           <div class="field-row cache-manager-actions">
-            <button id="exportCacheBtn" class="btn btn-secondary btn-sm" type="button">Export</button>
+            <button id="exportCacheBtn" class="btn btn-secondary btn-sm" type="button">Export all</button>
             <button id="importCacheBtn" class="btn btn-secondary btn-sm" type="button">Import</button>
             <input id="importCacheFileInput" type="file" accept=".json,application/json" hidden />
           </div>

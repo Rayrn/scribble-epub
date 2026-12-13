@@ -118,7 +118,10 @@ async function loadSidePanel(options = {}) {
   const revokedUrls = [];
   const windowListeners = new Map();
   const URLApi = class TestURL extends URL {};
-  URLApi.createObjectURL = () => "blob:test-" + (revokedUrls.length + createdElements.length + 1);
+  URLApi.createObjectURL = (blob) => {
+    options.onObjectUrl?.(blob);
+    return "blob:test-" + (revokedUrls.length + createdElements.length + 1);
+  };
   URLApi.revokeObjectURL = (url) => revokedUrls.push(url);
   const byId = (id) => {
     if (!nodes.has(id)) nodes.set(id, makeElement());
@@ -625,6 +628,61 @@ test("cache import confirms replacements, imports normalised records, and report
 
   await internals.handleImportSeriesCache({ target: { files: [{ text: async () => "not json" }], value: "bad.json" } });
   assert.match(byId("statusBanner").textContent, /Cache import failed/);
+});
+
+test("export is limited to the ticked chapters and says so", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const records = ["1", "2", "3"].map((id) => ({
+    seriesId: "411747", chapterId: id, title: `Chapter ${id}`, url: `https://www.scribblehub.com/read/story/chapter/${id}/`,
+    rawContentHtml: `<p>${id}</p>`,
+  }));
+  let exported = null;
+  let pendingBlob = null;
+  const { byId, createdElements, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getSeries() { return { seriesId: "411747", seriesUrl, title: "Example Story", author: "A" }; },
+      async getChaptersForSeries() { return records; },
+      async countChaptersForSeries() { return records.length; },
+      async saveSeries() {},
+    },
+    sanitizeFilename: (name) => name.replaceAll(" ", "-"),
+    onObjectUrl: (blob) => { pendingBlob = blob; },
+  }));
+  internals.state.seriesId = "411747";
+  byId("cacheManagerDetails").open = true;
+  await byId("cacheManagerDetails").listeners.get("toggle")[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  const exportClick = async () => {
+    await byId("exportCacheBtn").listeners.get("click")[0]();
+    await new Promise((resolve) => setImmediate(resolve));
+    exported = JSON.parse(await pendingBlob.text());
+  };
+  const lastLink = () => createdElements.filter((element) => element.tagName === "a").at(-1);
+
+  assert.equal(byId("exportCacheBtn").textContent, "Export all");
+  await exportClick();
+  assert.deepEqual(exported.chapters.map((chapter) => chapter.chapterId), ["1", "2", "3"]);
+  assert.equal(lastLink().download, "Example-Story-cache.json");
+
+  // Tick chapters 1 and 3 in the manager.
+  const rows = byId("cacheChapterList").children;
+  for (const index of [0, 2]) {
+    const checkbox = rows[index].children[0];
+    checkbox.checked = true;
+    checkbox.listeners.get("change")[0]();
+  }
+  assert.equal(byId("exportCacheBtn").textContent, "Export selected (2)");
+  await exportClick();
+  assert.deepEqual(exported.chapters.map((chapter) => chapter.chapterId), ["1", "3"]);
+  assert.equal(lastLink().download, "Example-Story-cache-partial.json");
+  assert.match(byId("statusBanner").textContent, /Exported 2 of 3 cached chapter/);
+
+  // Ticking everything exports the full set, so it is not marked partial.
+  rows[1].children[0].checked = true;
+  rows[1].children[0].listeners.get("change")[0]();
+  await exportClick();
+  assert.equal(exported.chapters.length, 3);
+  assert.equal(lastLink().download, "Example-Story-cache.json");
 });
 
 test("empty cache views and exports explain that there is nothing stored", async () => {
