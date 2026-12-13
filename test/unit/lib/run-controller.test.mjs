@@ -220,6 +220,11 @@ test("title lookahead honours an edited split and keeps announcement selections 
     ],
   ]);
   assert.deepEqual(edited.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 2 });
+
+  // An edited split further away than the chunk size plus its window holds back title lookahead.
+  const farSplit = await runWithBreaks([18]);
+  assert.deepEqual(farSplit.emittedTitles.map((titles) => titles.length), [17, 2]);
+  assert.deepEqual(farSplit.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 2 });
 });
 
 test("a skipped TOC chapter stays omitted when its cache URL differs", async () => {

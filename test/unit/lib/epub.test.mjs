@@ -163,6 +163,16 @@ test("manual volume breaks override automatic splits and retain every chapter", 
   assert.deepEqual(volumes.flatMap(({ chapters: volume }) => volume), chapters);
 });
 
+test("edited splits may be any distance apart and positions past the list are ignored", () => {
+  const chapters = Array.from({ length: 60 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
+
+  const farApart = chunkChaptersIntoVolumes(chapters, { chunkSize: 10, manualBreaks: [35] });
+  assert.deepEqual(farApart.map(({ chapters: volume }) => volume.length), [35, 10, 10, 5]);
+
+  const pastEnd = chunkChaptersIntoVolumes(chapters.slice(0, 25), { chunkSize: 10, manualBreaks: [40] });
+  assert.deepEqual(pastEnd.map(({ chapters: volume }) => volume.length), [10, 10, 5]);
+});
+
 test("automatic boundaries do not split a final remainder shorter than the target", () => {
   const chapters = Array.from({ length: 95 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
   chapters[90] = { title: "Interlude – Late Story" };

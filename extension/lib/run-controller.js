@@ -3,6 +3,7 @@ import {
   buildEpubBytes,
   chunkChaptersIntoVolumes,
   getVolumeBoundaryWindow,
+  normaliseManualBreaks,
   sanitizeFilename,
 } from "./epub.js";
 import {
@@ -95,6 +96,7 @@ export async function runDownloadJob(config, {
   const state = { ...config.state };
   const options = config.options;
   const chunkSize = Math.max(1, Number(config.chunkSize) || 100);
+  const manualBreaks = normaliseManualBreaks(config.manualBreaks || []);
   const startNumber = Math.max(1, Number(config.startNumber) || 1);
   const maxChapters = state.grabAllRemaining
     ? MAX_CHAPTERS_PER_RUN
@@ -180,15 +182,13 @@ export async function runDownloadJob(config, {
   // Pack the first volume from the collected chapters; manual split positions are
   // relative to the whole run, so shift them past chapters already flushed.
   const flushVolume = async (progressTotal) => {
-    const manualBreaks = (config.manualBreaks || [])
-      .map(Number)
-      .filter((breakAfter) => Number.isInteger(breakAfter) && breakAfter > flushedCount)
-      .map((breakAfter) => breakAfter - flushedCount);
     const [volume] = chunkChapters(collected, {
       chunkSize,
       startNumber: startNumber + flushedCount,
       seriesTitle: config.titleOverride || state.title || "Series",
-      manualBreaks,
+      manualBreaks: manualBreaks
+        .filter((breakAfter) => breakAfter > flushedCount)
+        .map((breakAfter) => breakAfter - flushedCount),
     });
     volume.volumeIndex = volumeCount + 1;
     if (progressTotal !== undefined) reportProgress(collectedCount, progressTotal, `Packing ${volume.filename}…`);
@@ -294,9 +294,12 @@ export async function runDownloadJob(config, {
       etaTracker.waitTotalMs = 0;
       reportProgress(collectedCount, targetTotal, `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapter.title}`);
 
-      // Flush once a manual split is reached or enough chapters are held to choose a title-aware split.
-      const manualBreakReached = (config.manualBreaks || []).map(Number).includes(flushedCount + collected.length);
-      const hasTitleLookahead = collected.length > chunkSize + getVolumeBoundaryWindow(chunkSize);
+      // Flush when the next edited split is reached. Without one pending, flush once enough
+      // chapters are held to choose a title-aware split.
+      const nextManualBreak = manualBreaks.find((breakAfter) => breakAfter > flushedCount);
+      const manualBreakReached = nextManualBreak === flushedCount + collected.length;
+      const hasTitleLookahead = nextManualBreak === undefined &&
+        collected.length > chunkSize + getVolumeBoundaryWindow(chunkSize);
       if (manualBreakReached || hasTitleLookahead) {
         await flushVolume(targetTotal);
         etaTracker.flushedCount = flushedCount;

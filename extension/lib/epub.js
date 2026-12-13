@@ -137,9 +137,16 @@ export function discoverVolumeBoundarySuggestions(chapters, { chunkSize = 100 } 
   return suggestions;
 }
 
+/** Unique positive integer split positions, in ascending order. */
+export function normaliseManualBreaks(manualBreaks = []) {
+  return [...new Set(manualBreaks.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+}
+
 /**
  * Split an ordered (oldest -> newest) list into volumes near N chapters, preferring title markers.
- * Explicit break positions are one-based chapter counts within the supplied list.
+ * Explicit break positions are one-based chapter counts within the supplied list. They define
+ * every volume up to the last one at any size; positions past the end of the list are ignored,
+ * and chapters after the last position are split automatically.
  */
 export function chunkChaptersIntoVolumes(
   chapters,
@@ -157,12 +164,12 @@ export function chunkChaptersIntoVolumes(
   const cleanSeries = sanitizeFilename(seriesTitle);
 
   const windows = getVolumeBoundaryWindow(safeChunk);
-  const requestedBreaks = [...new Set(manualBreaks.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+  const requestedBreaks = normaliseManualBreaks(manualBreaks).filter((cut) => cut <= chapters.length);
   const volumes = [];
   let offset = 0;
   while (offset < chapters.length) {
     const target = offset + safeChunk;
-    const manualCut = requestedBreaks.find((cut) => cut > offset && cut <= offset + safeChunk + windows);
+    const manualCut = requestedBreaks.find((cut) => cut > offset);
     const hasFullVolumeRemaining = chapters.length - offset > safeChunk;
     const suggestedCut = hasFullVolumeRemaining
       ? findSuggestedCut(chapters, target, windows, offset)?.cut

@@ -12,6 +12,7 @@ import {
   toCleanerOptions,
 } from "../../extension/lib/run-controller.js";
 import { RUN_STATE_KEYS } from "../../extension/lib/run-context.js";
+import { chunkChaptersIntoVolumes as realChunkChaptersIntoVolumes } from "../../extension/lib/epub.js";
 
 function event() {
   const listeners = [];
@@ -1457,6 +1458,89 @@ test("auto-discovered split points are editable run settings", async () => {
   byId("volumeBreaksInput").value = "90, 190";
   const config = internals.buildBackgroundRunConfig();
   assert.deepEqual(Array.from(config.manualBreaks), [90, 190]);
+});
+
+test("edited split positions may be far apart and positions past the grab are ignored", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  byId("totalToGrabInput").value = "300";
+  byId("chunkSizeInput").value = "100";
+  byId("volumeBreaksInput").value = "250, 417, 77";
+  byId("volumeBreaksInput").listeners.get("input")[0]();
+
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().manualBreaks), [77, 250]);
+  assert.match(byId("volumeBoundaryPreview").textContent, /1 position\(s\) after chapter 300 are ignored/);
+  assert.doesNotMatch(byId("statusBanner").textContent, /split/i);
+});
+
+test("the skip list marks where each EPUB in the grab starts", async () => {
+  const { byId, internals } = await loadSidePanel({ chunkChaptersIntoVolumes: realChunkChaptersIntoVolumes });
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.tocEntries = Array.from({ length: 30 }, (_, index) => ({
+    index: index + 1,
+    title: `Chapter ${index + 1}: Story`,
+    url: `/chapter/${index + 1}`,
+  }));
+  byId("totalToGrabInput").value = "20";
+  byId("chunkSizeInput").value = "10";
+  internals.setStartPoint({ url: "/chapter/3", label: "#3", startNumber: 3 });
+
+  const markers = () => byId("skipChapterList").children
+    .filter((child) => child.className === "skip-split-marker")
+    .map((marker) => marker.textContent);
+  const rowBefore = (text) => {
+    const children = byId("skipChapterList").children;
+    return children[children.findIndex((child) => child.textContent === text) + 1].children[1].textContent;
+  };
+  assert.deepEqual(markers(), ["EPUB 1 starts here", "EPUB 2 starts here"]);
+  assert.equal(rowBefore("EPUB 2 starts here"), "#13 · Chapter 13: Story");
+
+  byId("volumeBreaksInput").value = "5";
+  byId("volumeBreaksInput").listeners.get("input")[0]();
+  assert.deepEqual(markers(), ["EPUB 1 starts here", "EPUB 2 starts here", "EPUB 3 starts here"]);
+  assert.equal(rowBefore("EPUB 2 starts here"), "#8 · Chapter 8: Story");
+  assert.equal(rowBefore("EPUB 3 starts here"), "#18 · Chapter 18: Story");
+});
+
+test("discovery actions load the chapter list when needed without moving the start", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const entries = Array.from({ length: 3 }, (_, index) => ({
+    index: index + 1,
+    title: index === 1 ? "Announcement: Break" : `Chapter ${index + 1}: Story`,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+  }));
+  let tocLoads = 0;
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    fetcher: {
+      async fetchSeriesTocOldestFirst() {
+        tocLoads += 1;
+        return entries;
+      },
+      async clearNavigationHeaders() {},
+    },
+  }));
+  const { byId, internals } = panel;
+  internals.setStartPoint({ url: entries[2].url, label: "Chapter 3", startNumber: 3 });
+
+  const finding = byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  const request = panel.port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
+  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: request.requestId, acquired: true });
+  await finding;
+
+  assert.equal(tocLoads, 1);
+  assert.equal(internals.state.startUrl, entries[2].url);
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), [entries[1].url]);
+
+  await internals.autoDiscoverVolumeBoundaries();
+  assert.equal(tocLoads, 1, "an already-loaded chapter list is reused");
+
+  internals.state.tocEntries = [];
+  internals.state.seriesUrl = "";
+  await internals.autoDiscoverVolumeBoundaries();
+  assert.equal(tocLoads, 1);
+  assert.match(byId("statusBanner").textContent, /series page/);
 });
 
 test("all-remaining split discovery stays within the runner's 5,000-chapter limit", async () => {

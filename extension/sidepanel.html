@@ -162,7 +162,7 @@
       <details class="volume-boundary-details">
         <summary>Auto-discover and edit EPUB split points</summary>
         <p class="muted-xs">
-          Scan the loaded chapter list for new books and interludes near each volume limit. Edit the chapter positions below to move splits.
+          Scan chapter titles for new books and interludes near each volume limit, loading the chapter list first if needed. Edit the chapter positions below to move or add splits; edited splits can be any distance apart.
         </p>
         <button id="discoverVolumeBoundariesBtn" class="btn btn-secondary btn-sm" type="button">
           Auto-discover split points
@@ -177,7 +177,7 @@
       <details id="skipChaptersDetails" class="volume-boundary-details skip-chapters-details">
         <summary>Skip chapters from EPUBs</summary>
         <p class="muted-xs">
-          Selected chapters will still be fetched and cached, but left out of new and re-packed EPUBs.
+          Selected chapters will still be fetched and cached, but left out of new and re-packed EPUBs. Markers show where each EPUB in this grab starts.
         </p>
         <div class="field-row skip-chapter-actions">
           <button id="findAnnouncementChaptersBtn" class="btn btn-secondary btn-sm" type="button">
