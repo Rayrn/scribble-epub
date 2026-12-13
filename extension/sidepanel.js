@@ -953,6 +953,7 @@ async function hydrateFromCachedSeries(seriesId) {
 }
 
 async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
+  if (state.running || runnerStatus?.running) return;
   const previousSeriesId = state.seriesId;
   const info = classifyScribbleUrl(url);
   if (info.kind === "other") {
@@ -984,6 +985,7 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
     state.continueChapterLabel = parsed.continueChapterLabel;
 
     await hydrateFromCachedSeries(state.seriesId);
+    if (state.running || runnerStatus?.running) return;
     await cache.saveSeries({
       seriesId: state.seriesId,
       seriesUrl: state.seriesUrl,
@@ -994,6 +996,7 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
       genres: state.genres,
       totalChapters: state.totalChapters,
     });
+    if (state.running || runnerStatus?.running) return;
     const newestCachedChapter = state.newestCachedChapter;
 
     if (state.tocEntries.length > 0) {
@@ -1042,9 +1045,11 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
     // Immediately cache the already-open chapter for free (zero network cost)!
     if (parsedCh.rawContentHtml) {
       await cache.saveChapter(parsedCh);
+      if (state.running || runnerStatus?.running) return;
     }
 
     await hydrateFromCachedSeries(state.seriesId);
+    if (state.running || runnerStatus?.running) return;
 
     const chNum = extractChapterNumberFromTitle(parsedCh.title) || 1;
     setStartPoint({
@@ -1062,13 +1067,15 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null) {
     $("volumeBoundaryPreview").textContent = "";
   }
   await loadSkippedChapterUrls(state.seriesId);
+  if (state.running || runnerStatus?.running) return;
   renderStoryState();
 }
 
 async function detectActiveTab({ silentIfNonScribble = false } = {}) {
-  if (state.running) return;
+  if (state.running || runnerStatus?.running) return;
   try {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (state.running || runnerStatus?.running) return;
     if (!tab?.id || !tab.url) {
       if (!silentIfNonScribble) {
         showBanner("No active browser tab found.", "error");
@@ -1092,6 +1099,7 @@ async function detectActiveTab({ silentIfNonScribble = false } = {}) {
         html: document.documentElement.outerHTML,
       }),
     });
+    if (state.running || runnerStatus?.running) return;
 
     if (!inj?.result?.html) {
       throw new Error("Could not read active tab HTML.");
@@ -1099,11 +1107,6 @@ async function detectActiveTab({ silentIfNonScribble = false } = {}) {
 
     const inspectedInfo = classifyScribbleUrl(inj.result.href);
     if (inspectedInfo.kind === "other") return;
-    if (runnerStatus?.running) {
-      const runningSeriesId = runnerStatus.context?.state?.seriesId;
-      if (!runningSeriesId || runningSeriesId !== inspectedInfo.seriesId) return;
-    }
-
     const doc = parseSafeHtml(inj.result.html);
     await applyParsedDocument(doc, inj.result.href, inj.result.html, tab.id);
   } catch (err) {
@@ -1395,9 +1398,13 @@ async function handleRepackCached() {
       (a, b) => (Number(a.chapterId) || 0) - (Number(b.chapterId) || 0)
     );
   }
+  const skippedChapterIds = new Set(state.tocEntries
+    .filter((entry) => state.skippedChapterUrls.has(entry.url) && entry.chapterId)
+    .map((entry) => `${entry.seriesId || state.seriesId}:${entry.chapterId}`));
   ordered = ordered.map((chapter) => ({
     ...chapter,
-    omitFromEpub: state.skippedChapterUrls.has(chapter.url),
+    omitFromEpub: state.skippedChapterUrls.has(chapter.url) ||
+      (chapter.chapterId && skippedChapterIds.has(`${chapter.seriesId || state.seriesId}:${chapter.chapterId}`)),
   }));
   const skippedCount = ordered.filter((chapter) => chapter.omitFromEpub).length;
 

@@ -156,6 +156,9 @@ export async function runDownloadJob(config, {
   let cover = null;
   let volumeDeliveryFailed = false;
   const skipUrls = new Set(config.skipUrls || []);
+  const skippedChapterIds = new Set((state.tocEntries || [])
+    .filter((entry) => skipUrls.has(entry.url) && entry.chapterId)
+    .map((entry) => `${entry.seriesId || state.seriesId}:${entry.chapterId}`));
   try {
     reportProgress(0, state.grabAllRemaining ? "All" : maxChapters, "Checking series metadata…");
     await fetchMetadata();
@@ -238,8 +241,10 @@ export async function runDownloadJob(config, {
         chapter = await cache.saveChapter(chapter);
       }
       refererUrl = targetUrl;
-      collected.push({ ...chapter, omitFromEpub: skipUrls.has(chapter.url) });
-      if (skipUrls.has(chapter.url)) omittedCount += 1;
+      const omitFromEpub = skipUrls.has(chapter.url) || skipUrls.has(targetUrl) ||
+        (chapter.chapterId && skippedChapterIds.has(`${chapter.seriesId || state.seriesId}:${chapter.chapterId}`));
+      collected.push({ ...chapter, omitFromEpub });
+      if (omitFromEpub) omittedCount += 1;
       collectedCount += 1;
       etaTracker.doneCount = collectedCount;
       etaTracker.waitTotalMs = 0;

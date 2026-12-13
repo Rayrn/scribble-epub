@@ -993,6 +993,76 @@ test("repacking reports an empty cache and downloads EPUBs from cached chapters"
   assert.match(byId("statusBanner").textContent, /Re-packed 1 chapter\(s\) into 1 EPUB volume/);
 });
 
+test("repacking skips cached URL variants by selected TOC chapter identity", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const chapter = {
+    seriesId: "411747", chapterId: "2", title: "Announcement!",
+    url: "https://www.scribblehub.com/read/story/chapter/2/?cached=1", rawContentHtml: "<p>Announcement</p>",
+  };
+  let epubChapters = null;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return [chapter]; },
+      async countChaptersForSeries() { return 1; },
+    },
+    chunkChaptersIntoVolumes: (chapters) => [{
+      bookTitle: "Story", filename: "Story.epub", volumeIndex: 1, chapters,
+    }],
+    buildEpubBytes: async ({ chapters }) => {
+      epubChapters = chapters;
+      return new Uint8Array([1]);
+    },
+  }));
+  internals.state.tocEntries = [{
+    seriesId: "411747", chapterId: "2", title: "Announcement!",
+    url: "https://www.scribblehub.com/read/story/chapter/2/",
+  }];
+  internals.state.skippedChapterUrls = new Set([internals.state.tocEntries[0].url]);
+
+  await internals.handleRepackCached();
+
+  assert.equal(epubChapters, null, "the fully skipped volume should not be built");
+  assert.match(byId("statusBanner").textContent, /Re-packed 0 chapter\(s\) into 0 EPUB volume\(s\); 1 selected chapter\(s\) skipped/);
+});
+
+test("tab inspection stops after a background run restores its settings", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  let resolveCachedSeries;
+  let saves = 0;
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    tabs: [],
+    parseSeriesDocument: () => ({
+      seriesId: "411747", seriesUrl, title: "Inspected Story", author: "Author",
+      coverUrl: null, description: "", genres: [], totalChapters: 0,
+      firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+    cache: {
+      getSeries: () => new Promise((resolve) => { resolveCachedSeries = resolve; }),
+      async getChaptersForSeries() { return []; },
+      async saveSeries() { saves += 1; },
+    },
+  }));
+
+  const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
+  await new Promise((resolve) => setImmediate(resolve));
+  panel.internals.applyRemoteRunStatus({
+    running: true,
+    context: {
+      runId: "background-run-1",
+      state: {
+        seriesId: "411747", mode: "series", title: "Background Story", tocEntries: [],
+      },
+      manualBreaks: [20, 41],
+    },
+  });
+  resolveCachedSeries(null);
+  await inspection;
+
+  assert.equal(panel.internals.state.title, "Background Story");
+  assert.equal(panel.byId("volumeBreaksInput").value, "20, 41");
+  assert.equal(saves, 0, "inspection must not persist over the restored run context");
+});
+
 test("TOC loading reports fetch errors and cancellation and always restores controls", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   const failed = await loadSidePanel(seriesPageOptions(seriesUrl, {

@@ -130,6 +130,49 @@ test("skipped chapters remain cached but are omitted from EPUB output", async ()
   assert.deepEqual(result, { collectedCount: 2, packedCount: 1, omittedCount: 1, volumeCount: 1 });
 });
 
+test("a skipped TOC chapter stays omitted when its cache URL differs", async () => {
+  const cachedChapter = {
+    seriesId: "series-a", chapterId: "2", title: "Announcement!", url: "/cached/chapter/2",
+    rawContentHtml: "body",
+  };
+  let epubChapters = [];
+  class CacheMock {
+    async getNextUrlMapForSeries() { return new Map(); }
+    async getChapterByUrl() { return null; }
+    async getChapterById() { return cachedChapter; }
+  }
+  class FetcherMock {
+    constructor() {}
+    async clearNavigationHeaders() {}
+  }
+
+  const result = await runDownloadJob({
+    state: {
+      mode: "series", seriesId: "series-a", seriesUrl: "/series", title: "Example", author: "Author",
+      totalChapters: 1, startBySeriesIndex: true, startUrl: "/toc/chapter/2", grabAllRemaining: false,
+      tocEntries: [{
+        index: 1, title: "Announcement!", url: "/toc/chapter/2", seriesId: "series-a", chapterId: "2",
+      }],
+    },
+    options: { includeCover: false },
+    startNumber: 1, totalToGrab: 1, chunkSize: 1, delaySeconds: 0,
+    skipUrls: ["/toc/chapter/2"],
+  }, {
+    dependencies: {
+      ChapterCache: CacheMock,
+      ScribbleFetcher: FetcherMock,
+      classifyScribbleUrl: () => ({ kind: "chapter", seriesId: "series-a", chapterId: "2" }),
+      buildEpubBytes: async ({ chapters }) => {
+        epubChapters = chapters;
+        return new Uint8Array([1]);
+      },
+    },
+  });
+
+  assert.equal(epubChapters.length, 0);
+  assert.deepEqual(result, { collectedCount: 1, packedCount: 0, omittedCount: 1, volumeCount: 0 });
+});
+
 test("cancellation keeps the cached chapter and always clears navigation headers", async () => {
   const abort = new AbortController();
   const emitted = [];
