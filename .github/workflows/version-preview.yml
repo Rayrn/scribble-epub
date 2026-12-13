@@ -19,12 +19,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # The PR merge checkout is used only to read its manifest; no scripts from it are executed.
+      # The version rule is loaded from the default branch, never from the pull request, because this
+      # job has a write token. The PR merge checkout is read only for its manifest, which is parsed as data.
+      - name: Checkout the version script from the default branch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Checkout pull request merge result
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository }}
           ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: pr
           persist-credentials: false
 
       - name: Calculate and update version preview comment
@@ -35,34 +46,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          BASE_VERSION="$(jq -r '.version // empty' extension/manifest.json)"
-          if [[ ! "$BASE_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
-            echo "Manifest version must use major.minor.patch format: $BASE_VERSION" >&2
-            exit 1
-          fi
-          MAJOR="${BASH_REMATCH[1]}"
-          MINOR="${BASH_REMATCH[2]}"
-
-          # Mirrors release.yml: the patch is one more than the highest existing vMAJOR.MINOR.* tag, or 0.
-          TAG_REFS="$(gh api \
-            "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$MAJOR.$MINOR." \
-            --paginate --jq '.[].ref')"
-          LAST_PATCH=""
-          while IFS= read -r ref; do
-            if [[ "$ref" =~ ^refs/tags/v${MAJOR}\.${MINOR}\.([0-9]+)$ ]]; then
-              # 10# forces base 10: bash would read a zero-padded patch such as 010 as octal.
-              patch=$((10#${BASH_REMATCH[1]}))
-              if [[ -z "$LAST_PATCH" || "$patch" -gt "$LAST_PATCH" ]]; then LAST_PATCH="$patch"; fi
-            fi
-          done <<< "$TAG_REFS"
-          if [[ -n "$LAST_PATCH" ]]; then
-            NEXT_PATCH=$((LAST_PATCH + 1))
-            LATEST_TAG="v$MAJOR.$MINOR.$LAST_PATCH"
-          else
-            NEXT_PATCH=0
-            LATEST_TAG="none for $MAJOR.$MINOR"
-          fi
-          VERSION="$MAJOR.$MINOR.$NEXT_PATCH"
+          # Tags that start with vMAJOR.MINOR. are filtered inside the script, so fetch every release tag.
+          NEXT="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref' \
+            | node trusted/scripts/next-version.mjs pr/extension/manifest.json --json)"
+          VERSION="$(jq -r '.version' <<< "$NEXT")"
+          LATEST_TAG="$(jq -r '.latestTag // "none for this minor"' <<< "$NEXT")"
 
           cat > version-preview-comment.md <<EOF
           <!-- scribble-epub-version-preview -->
