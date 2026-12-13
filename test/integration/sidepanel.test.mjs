@@ -1047,6 +1047,10 @@ test("repacking passes edited split positions to the volume chunker", async () =
   }));
   byId("chunkSizeInput").value = "10";
   byId("volumeBreaksInput").value = "6, 15";
+  internals.state.tocEntries = cachedChapters.map((chapter, index) => ({
+    ...chapter, index: index + 1,
+  }));
+  internals.state.startUrl = cachedChapters[0].url;
 
   await internals.handleRepackCached();
 
@@ -1075,11 +1079,68 @@ test("repacking a partial cache keeps only split positions within that cache", a
   }));
   byId("chunkSizeInput").value = "10";
   byId("volumeBreaksInput").value = "6, 15";
+  internals.state.tocEntries = Array.from({ length: 20 }, (_, index) => ({
+    seriesId: "411747", chapterId: String(index + 1), index: index + 1,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+  }));
+  internals.state.startUrl = internals.state.tocEntries[0].url;
 
   await internals.handleRepackCached();
 
   assert.deepEqual(Array.from(chunkOptions.manualBreaks), [6]);
   assert.match(byId("statusBanner").textContent, /Re-packed 10 chapter/);
+});
+
+test("repacking maps split positions from the selected start onto cached chapter identities", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const cachedChapters = Array.from({ length: 20 }, (_, index) => ({
+    seriesId: "411747", chapterId: String(index + 1), title: `Chapter ${index + 1}`,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+    rawContentHtml: "<p>Story</p>",
+  }));
+  let chunkOptions;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return cachedChapters; },
+      async countChaptersForSeries() { return cachedChapters.length; },
+    },
+    chunkChaptersIntoVolumes: (_chapters, options) => {
+      chunkOptions = options;
+      return [];
+    },
+  }));
+  internals.state.tocEntries = cachedChapters.map((chapter, index) => ({ ...chapter, index: index + 1 }));
+  internals.state.startUrl = cachedChapters[10].url;
+  byId("totalToGrabInput").value = "8";
+  byId("chunkSizeInput").value = "10";
+  byId("volumeBreaksInput").value = "3, 8";
+
+  await internals.handleRepackCached();
+
+  assert.deepEqual(Array.from(chunkOptions.manualBreaks), [13, 18]);
+});
+
+test("starting a run is cancelled if the story or skip selection changes while preferences save", async () => {
+  let releaseSave;
+  const { port, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  internals.restoreRunnerContext({
+    state: { seriesId: "series-b", mode: "series", title: "Story B", tocEntries: [] },
+    skipUrls: ["/chapter/b"],
+  });
+  releaseSave();
+  await starting;
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
 });
 
 test("tab inspection stops after a background run restores its settings", async () => {

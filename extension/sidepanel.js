@@ -366,6 +366,35 @@ function getManualVolumeBreaks(maxChapters, { ignoreOutOfRange = false } = {}) {
   return breaks;
 }
 
+function getCachedChapterIndex(entry, chapters) {
+  if (!entry) return -1;
+  const urlIndex = chapters.findIndex((chapter) => chapter.url === entry.url);
+  if (urlIndex >= 0 || !entry.chapterId) return urlIndex;
+  return chapters.findIndex((chapter) =>
+    String(chapter.chapterId) === String(entry.chapterId) &&
+    String(chapter.seriesId || state.seriesId) === String(entry.seriesId || state.seriesId));
+}
+
+function mapManualBreaksToCachedChapters(chapters) {
+  const selectionLimit = state.grabAllRemaining
+    ? 5000
+    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+  const breaks = getManualVolumeBreaks(selectionLimit, { ignoreOutOfRange: true });
+  if (breaks == null || breaks.length === 0) return breaks;
+
+  const startIndex = state.tocEntries.findIndex((entry) => entry.url === state.startUrl);
+  if (startIndex < 0) {
+    showBanner("Manual split positions need the loaded chapter list to map them onto cached chapters.", "error");
+    return null;
+  }
+
+  const selectedEntries = state.tocEntries.slice(startIndex, startIndex + selectionLimit);
+  return breaks.flatMap((position) => {
+    const index = getCachedChapterIndex(selectedEntries[position - 1], chapters);
+    return index >= 0 ? [index + 1] : [];
+  });
+}
+
 function autoDiscoverVolumeBoundaries() {
   if (!state.tocEntries.length) {
     showBanner("Load the full chapter list before auto-discovering editable split points.", "info");
@@ -1301,12 +1330,19 @@ async function launchBackgroundRun() {
     ? 5000
     : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
   if (getManualVolumeBreaks(requestedChapters) === null) return;
+  const config = JSON.parse(JSON.stringify(buildBackgroundRunConfig()));
+  const seriesId = config.state.seriesId;
+  const selectionRevision = skippedChapterSelectionRevision;
   await savePrefs();
   if (!canStartBackgroundRun(state.running, updateInProgress)) return;
+  if (state.seriesId !== seriesId || skippedChapterSelectionRevision !== selectionRevision) {
+    showBanner("The story or skipped chapters changed while preparing the download. Review the selection and start again.", "info");
+    return;
+  }
   $("startRunBtn").disabled = true;
   $("updateExtBtn").disabled = true;
   showBanner("Starting background download…", "info");
-  postContextMessage({ type: "START_RUN", config: buildBackgroundRunConfig() }, { queueWhenDisconnected: true });
+  postContextMessage({ type: "START_RUN", config }, { queueWhenDisconnected: true });
 }
 
 async function handleLoadFullToc() {
@@ -1444,9 +1480,9 @@ async function handleRepackCached() {
   const skippedCount = ordered.filter((chapter) => chapter.omitFromEpub).length;
 
   const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
-  // Cached re-packs can contain only part of the selection that created these
-  // saved cuts. Keep cuts that still fit and ignore the stale remainder.
-  const manualBreaks = getManualVolumeBreaks(ordered.length, { ignoreOutOfRange: true });
+  // Split positions are relative to the selected grab, while a re-pack may
+  // include older or newer cached chapters. Map each cut by chapter identity.
+  const manualBreaks = mapManualBreaksToCachedChapters(ordered);
   if (manualBreaks == null) return;
   const firstNum = extractChapterNumberFromTitle(ordered[0]?.title) || 1;
   const volumes = chunkChaptersIntoVolumes(ordered, {
