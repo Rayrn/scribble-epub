@@ -10,6 +10,8 @@ const OPERATION_LOCK = "scribble-epub-operation";
 
 let activeController = null;
 let activeStatus = { running: false, volumes: [] };
+// Download requests the service worker has not answered yet.
+let pendingDownloads = 0;
 
 function createAbortError() {
   const error = new Error("Aborted");
@@ -54,7 +56,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ ok: true });
       return false;
     case "RUNNER_GET_STATUS":
-      sendResponse(activeStatus);
+      sendResponse({ ...activeStatus, downloadsPending: pendingDownloads > 0 });
       return false;
     case "RUNNER_CLEAR_VOLUMES":
       clearVolumes();
@@ -68,13 +70,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 /** Ask the service worker to download an EPUB, cancelling it if the run stopped meanwhile. */
 async function download(url, filename, signal) {
   if (signal.aborted) throw createAbortError();
+  pendingDownloads += 1;
   const request = chrome.runtime.sendMessage({ type: "DOWNLOAD", url, filename, saveAs: false });
-  // A download ID that arrives after Stop is cancelled rather than left running.
+  // A download ID that arrives after Stop is cancelled rather than left running. This document
+  // must stay open until then, so it reports itself idle only once every request has settled.
   request.then((result) => {
     if (signal.aborted && Number.isInteger(result?.downloadId)) {
       notify({ type: "CANCEL_DOWNLOAD", downloadId: result.downloadId });
     }
-  }, () => {});
+  }, () => {}).finally(() => {
+    pendingDownloads -= 1;
+    if (!activeController && pendingDownloads === 0) notify({ type: "RUNNER_IDLE" });
+  });
   // Stop ends the run at once instead of waiting for the browser to answer.
   let onAbort;
   const aborted = new Promise((_, reject) => {
@@ -121,7 +128,7 @@ async function start(config, controller) {
   } finally {
     activeController = null;
     publishStatus({ running: false, waitVisible: false, wait: "" });
-    notify({ type: "RUNNER_IDLE" });
+    if (pendingDownloads === 0) notify({ type: "RUNNER_IDLE" });
   }
 }
 
@@ -133,5 +140,5 @@ function clearVolumes() {
 
 // While idle, remind the service worker so it can close this document once no panel needs it.
 setInterval(() => {
-  if (!activeController) notify({ type: "RUNNER_IDLE" });
+  if (!activeController && pendingDownloads === 0) notify({ type: "RUNNER_IDLE" });
 }, IDLE_REPORT_MS);

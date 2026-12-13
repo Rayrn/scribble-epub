@@ -143,7 +143,9 @@ async function askRunner(message) {
 
 async function isRunnerBusy() {
   if (!(await chrome.offscreen.hasDocument())) return false;
-  return Boolean((await askRunner({ type: "RUNNER_GET_STATUS" }))?.running);
+  const status = await askRunner({ type: "RUNNER_GET_STATUS" });
+  // A download request still waiting for its answer needs this document, even after Stop.
+  return Boolean(status?.running || status?.downloadsPending);
 }
 
 /** Start a run in the offscreen runner, which refuses it while another operation holds the lock. */

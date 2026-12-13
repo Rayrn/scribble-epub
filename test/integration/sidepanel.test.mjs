@@ -69,7 +69,7 @@ function makeElement() {
   };
 }
 
-const RESULT_TYPES = new Set(["DOWNLOAD_RESULT"]);
+const RESULT_TYPES = new Set(["DOWNLOAD_RESULT", "RUNNER_STATUS_RESULT"]);
 
 // A stand-in for chrome.runtime messaging. `messages` records every request the panel sends;
 // `send` delivers a broadcast, or answers a request when given a *_RESULT with its requestId.
@@ -241,7 +241,7 @@ async function loadSidePanel(options = {}) {
       requestBackgroundDownload, withOperationLock,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
       renderVolumesList, savePrefs, updateVolumePreviewHint,
-      getCachedChapterStartNumber, showBanner, renderSkippedChapterList,
+      getCachedChapterStartNumber, showBanner, renderSkippedChapterList, loadSavedSkipSelections,
     };
   })()`, sandbox, { filename: fileURLToPath(sourceUrl) });
   return { port, byId, document, chrome, locks, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
@@ -1937,6 +1937,73 @@ test("toggling a skip checkbox keeps keyboard focus on that chapter", async () =
 
   assert.equal(checkboxFor(target).focused, true);
   assert.notEqual(checkboxFor(target), document.activeElement);
+});
+
+test("the initial status reply is dropped when a newer broadcast arrived first", async () => {
+  const { port, internals } = await loadSidePanel();
+  const initial = port.messages.find((message) => message.type === "RUNNER_GET_STATUS");
+
+  port.send({ type: "RUNNER_STATUS", status: { running: false, countText: "newer" } });
+  port.send({ type: "RUNNER_STATUS_RESULT", requestId: initial.requestId, running: true, context: { runId: "old", state: { seriesId: "s" } } });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(internals.state.running, false);
+});
+
+test("a failed initial status request does not reset a run a broadcast already reported", async () => {
+  const { port, internals } = await loadSidePanel();
+
+  port.send({ type: "RUNNER_STATUS", status: { running: true, context: { runId: "r", state: { seriesId: "s" } } } });
+  assert.equal(internals.state.running, true);
+  port.onDisconnect.emit();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(internals.state.running, true);
+});
+
+test("the boot read of saved skips does not overwrite a selection that changed while it was pending", async () => {
+  const key = "skippedChapterUrlsBySeries:s";
+  let releaseRead;
+  let slow = false;
+  const { chrome, internals } = await loadSidePanel({
+    storageGet: async (keys) => {
+      if (keys !== null || !slow) return keys === null ? {} : { ...keys };
+      await new Promise((resolve) => { releaseRead = resolve; });
+      return { [key]: ["/stale"] };
+    },
+  });
+
+  slow = true;
+  const loading = internals.loadSavedSkipSelections();
+  await new Promise((resolve) => setImmediate(resolve));
+  chrome.storage.onChanged.emit({ [key]: { newValue: ["/fresh"] } }, "local");
+  releaseRead();
+  await loading;
+
+  internals.state.seriesId = "s";
+  internals.resetSkippedChapterSelectionForStoryChange("other");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/fresh"]);
+});
+
+test("an older echo of this panel's own skip write does not replace a newer local selection", async () => {
+  const key = "skippedChapterUrlsBySeries:s";
+  const { chrome, internals } = await loadSidePanel();
+  internals.state.seriesId = "s";
+
+  internals.state.skippedChapterUrls = new Set(["/a"]);
+  await internals.saveSkippedChapterUrls();
+  internals.state.skippedChapterUrls = new Set(["/a", "/b"]);
+  await internals.saveSkippedChapterUrls();
+
+  // Notifications for both writes arrive afterwards, oldest first.
+  chrome.storage.onChanged.emit({ [key]: { newValue: ["/a"] } }, "local");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/a", "/b"]);
+  chrome.storage.onChanged.emit({ [key]: { newValue: ["/a", "/b"] } }, "local");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/a", "/b"]);
+
+  // A change from another panel is still accepted.
+  chrome.storage.onChanged.emit({ [key]: { newValue: ["/a", "/b", "/x"] } }, "local");
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/a", "/b", "/x"]);
 });
 
 test("settings edited while a run is starting are kept when the run's own status arrives", async () => {

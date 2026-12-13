@@ -352,6 +352,21 @@ test("a start that begins while the idle checks wait is not closed by their stal
   assert.equal(harness.isDocumentOpen(), true);
 });
 
+test("a runner with a download request still pending is not closed as idle", async () => {
+  let status = { running: false, downloadsPending: true };
+  const harness = createBackgroundHarness({ runner: () => status });
+  harness.setDocumentOpen(true);
+
+  await harness.invoke({ type: "RUNNER_IDLE" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(harness.isDocumentOpen(), true);
+
+  status = { running: false, downloadsPending: false };
+  await harness.invoke({ type: "RUNNER_IDLE" });
+  await until(() => !harness.isDocumentOpen());
+  assert.deepEqual(harness.closeCalls, ["closed"]);
+});
+
 test("a panel that opens while the idle checks wait keeps the runner open", async () => {
   const panels = [];
   let releaseStatus;

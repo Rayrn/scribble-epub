@@ -181,6 +181,29 @@ test("Stop ends a run at once while the browser download is pending, then cancel
   assert.ok(sent.some((message) => message.type === "CANCEL_DOWNLOAD" && message.downloadId === 91));
 });
 
+test("the runner stays open after Stop until a pending download request settles", async () => {
+  const { ask, sent, downloads, intervals } = await loadOffscreen({
+    runDownloadJob: async (_config, { onVolume }) => { await onVolume(new Uint8Array([1]), "late.epub"); },
+  });
+  const idleReports = () => sent.filter((message) => message.type === "RUNNER_IDLE").length;
+  await ask({ type: "RUNNER_START", config: {} });
+  await settle();
+  await ask({ type: "RUNNER_STOP" });
+  await settle();
+
+  // The run is over, but the browser has not answered, so the document must not invite a close.
+  assert.equal(idleReports(), 0);
+  assert.equal((await ask({ type: "RUNNER_GET_STATUS" })).downloadsPending, true);
+  intervals[0].callback();
+  assert.equal(idleReports(), 0);
+
+  downloads[0].resolve({ downloadId: 91 });
+  await settle();
+  assert.ok(sent.some((message) => message.type === "CANCEL_DOWNLOAD" && message.downloadId === 91));
+  assert.equal(idleReports(), 1);
+  assert.equal((await ask({ type: "RUNNER_GET_STATUS" })).downloadsPending, false);
+});
+
 test("a failed run is published as idle even when nobody is listening", async () => {
   const { ask, statuses } = await loadOffscreen({
     noListeners: true,

@@ -69,8 +69,13 @@ chrome.runtime.onMessage.addListener((message) => {
 });
 
 // No runner answers when none is open, which means nothing is running.
+// A status broadcast that arrives first is newer than this reply, so the reply is dropped.
+const statusesBeforeInitialReply = runnerStatusCount;
+const applyInitialStatus = (status) => {
+  if (runnerStatusCount === statusesBeforeInitialReply) applyRemoteRunStatus(status);
+};
 chrome.runtime.sendMessage({ type: "RUNNER_GET_STATUS" })
-  .then((status) => applyRemoteRunStatus(status || { running: false }), () => applyRemoteRunStatus({ running: false }));
+  .then((status) => applyInitialStatus(status || { running: false }), () => applyInitialStatus({ running: false }));
 
 const cache = new ChapterCache();
 const fetcher = new ScribbleFetcher({
@@ -945,25 +950,47 @@ function renderTocDropdown(filterText = "", { selectFallback = true } = {}) {
 async function loadSavedSkipSelections() {
   try {
     const stored = await chrome.storage.local.get(null);
-    for (const [key, urls] of Object.entries(stored || {})) rememberSkipSelection(key, urls);
+    // Entries already updated by a storage change or a local edit are newer than this snapshot.
+    for (const [key, urls] of Object.entries(stored || {})) rememberSkipSelection(key, urls, { overwrite: false });
   } catch (err) {
     showBanner(`Could not load skipped chapter selections: ${err.message}`, "error");
   }
 }
 
-function rememberSkipSelection(key, urls) {
-  if (!key.startsWith(`${SKIPPED_CHAPTERS_STORAGE_KEY}:`)) return false;
-  const seriesId = decodeURIComponent(key.slice(SKIPPED_CHAPTERS_STORAGE_KEY.length + 1));
-  savedSkipSelections.set(seriesId, Array.isArray(urls) ? urls : []);
+/** The series a storage key holds skips for, or null for any other key. */
+function skipSelectionSeriesId(key) {
+  return key.startsWith(`${SKIPPED_CHAPTERS_STORAGE_KEY}:`)
+    ? decodeURIComponent(key.slice(SKIPPED_CHAPTERS_STORAGE_KEY.length + 1))
+    : null;
+}
+
+function rememberSkipSelection(key, urls, { overwrite = true } = {}) {
+  const seriesId = skipSelectionSeriesId(key);
+  if (seriesId === null) return false;
+  if (overwrite || !savedSkipSelections.has(seriesId)) {
+    savedSkipSelections.set(seriesId, Array.isArray(urls) ? urls : []);
+  }
   return seriesId;
 }
+
+// This panel's own writes come back as storage notifications. An older echo must not replace a
+// newer local selection, so each write is remembered until its notification arrives.
+const pendingSkipEchoes = [];
+const skipEchoSignature = (seriesId, urls) => `${seriesId}\n${JSON.stringify(urls)}`;
 
 // Another panel may change the open story's skip selection.
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   for (const [key, { newValue }] of Object.entries(changes)) {
+    const changedSeriesId = skipSelectionSeriesId(key);
+    if (changedSeriesId === null) continue;
+    const echo = pendingSkipEchoes.indexOf(skipEchoSignature(changedSeriesId, newValue));
+    if (echo >= 0) {
+      pendingSkipEchoes.splice(echo, 1);
+      continue;
+    }
     const seriesId = rememberSkipSelection(key, newValue);
-    if (seriesId && seriesId === state.seriesId) {
+    if (seriesId === state.seriesId) {
       applySavedSkipSelection();
       renderSkippedChapterList();
     }
@@ -989,9 +1016,13 @@ async function saveSkippedChapterUrls() {
   if (!seriesId) return;
   const urls = [...state.skippedChapterUrls];
   savedSkipSelections.set(seriesId, urls);
+  const signature = skipEchoSignature(seriesId, urls);
+  pendingSkipEchoes.push(signature);
   try {
     await chrome.storage.local.set({ [skippedChapterStorageKey(seriesId)]: urls });
   } catch (err) {
+    const failed = pendingSkipEchoes.indexOf(signature);
+    if (failed >= 0) pendingSkipEchoes.splice(failed, 1);
     showBanner(`Could not save skipped chapter selections: ${err.message}`, "error");
   }
 }
