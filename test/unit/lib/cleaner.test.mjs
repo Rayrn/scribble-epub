@@ -71,6 +71,22 @@ test("cleaner preserves optional notes and flattens mixed stat rows and spoiler 
   assert.doesNotMatch(xhtml, /toggle|<p>\s*<\/p>/);
 });
 
+test("cleaner preserves each multi-cell status row as one separate paragraph", () => {
+  const xhtml = cleanChapterToXhtml({
+    rawContentHtml: `
+      <table>
+        <tr><td>Race:</td><td>Nephilim</td></tr>
+        <tr><td>Primary Class:</td><td>Mirror Knight (20)</td></tr>
+        <tr><td>Secondary Class:</td><td>None</td></tr>
+      </table>
+    `,
+    chapterTitle: "Status",
+    parseHtml: parseMiniHtml,
+  });
+
+  assert.match(xhtml, /<p><strong>Race:<\/strong> Nephilim<\/p><p><strong>Primary Class:<\/strong> Mirror Knight \(20\)<\/p><p><strong>Secondary Class:<\/strong> None<\/p>/);
+});
+
 test("cleaner emits a placeholder when sanitising leaves no body content", () => {
   const xhtml = cleanChapterToXhtml({
     rawContentHtml: "<script>unsafe()</script><p> &nbsp; </p><button>discard</button>",
