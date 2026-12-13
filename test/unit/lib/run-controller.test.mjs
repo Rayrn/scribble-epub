@@ -650,3 +650,78 @@ test("chapter challenge failure reports the actionable error and packs already c
   assert.equal(statuses.at(-1).banner, "Verify your Scribble Hub session.");
   assert.equal(cleared, 1);
 });
+
+// The side panel predicts the EPUB count by chunking the whole selection at once, while the run
+// flushes volumes as chapters arrive. Both must agree across splits, interludes, new-book titles,
+// chapter-number resets and skips, or the panel's "Download N EPUBs" would be wrong.
+test("the run produces the number of EPUBs the side panel predicts", async () => {
+  const { chunkChaptersIntoVolumes } = await import("../../../extension/lib/epub.js");
+  const { createChapterSkipMatcher } = await import("../../../extension/lib/run-controller.js");
+  let seed = 12345;
+  const random = (max) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return Math.floor(seed / 65536) % max; // high bits: an LCG's low bits cycle
+  };
+  const special = [
+    (n) => `Interlude – Side story ${n}`,
+    (n) => `Book 2: Chapter 1`,
+    (n) => `Chapter 1: A new start`,
+    (n) => `Volume 3 – Prologue`,
+    (n) => `Announcement! Update ${n}`,
+    (n) => `Epilogue`,
+  ];
+
+  for (let scenario = 0; scenario < 80; scenario += 1) {
+    const total = 15 + random(60);
+    const tocEntries = Array.from({ length: total }, (_, index) => ({
+      index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
+      seriesId: "series-a", chapterId: String(index + 1),
+    }));
+    for (let n = random(5); n > 0; n -= 1) {
+      const at = random(total);
+      tocEntries[at].title = special[random(special.length)](at + 1);
+    }
+    const startIndex = random(Math.max(1, total - 5));
+    const grab = 1 + random(total - startIndex);
+    const chunkSize = 3 + random(15);
+    const breakCount = random(4);
+    const manualBreaks = [...new Set(Array.from({ length: breakCount }, () => 1 + random(grab + 5)))].sort((a, b) => a - b);
+    const skipUrls = tocEntries.filter(() => random(6) === 0).map((entry) => entry.url);
+
+    const selection = tocEntries.slice(startIndex, startIndex + grab);
+    const isSkipped = createChapterSkipMatcher(tocEntries, skipUrls, "series-a");
+    const predicted = chunkChaptersIntoVolumes(selection, {
+      chunkSize, manualBreaks: manualBreaks.filter((cut) => cut <= grab),
+    }).filter((volume) => volume.chapters.some((chapter) => !isSkipped(chapter))).length;
+
+    class CacheMock {
+      async getChapterByUrl(url) {
+        const entry = tocEntries.find((candidate) => candidate.url === url);
+        return entry ? { ...entry, rawContentHtml: `<p>${entry.title}</p>` } : null;
+      }
+      async getNextUrlMapForSeries() { return new Map(); }
+      async saveChapter(chapter) { return chapter; }
+    }
+    class FetcherMock {
+      async clearNavigationHeaders() {}
+    }
+    const result = await runDownloadJob({
+      state: {
+        mode: "series", seriesId: "series-a", seriesUrl: "/series", title: "Example", author: "Author",
+        totalChapters: total, startBySeriesIndex: true, startUrl: tocEntries[startIndex].url, tocEntries,
+        grabAllRemaining: false,
+      },
+      options: { includeCover: false },
+      startNumber: startIndex + 1, totalToGrab: grab, chunkSize, delaySeconds: 0, manualBreaks, skipUrls,
+    }, {
+      dependencies: {
+        ChapterCache: CacheMock, ScribbleFetcher: FetcherMock,
+        buildEpubBytes: async () => new Uint8Array([1]),
+      },
+    });
+    assert.equal(
+      result.volumeCount, predicted,
+      `scenario ${scenario}: total ${total}, start ${startIndex + 1}, grab ${grab}, chunk ${chunkSize}, breaks [${manualBreaks}], skips ${skipUrls.length}`,
+    );
+  }
+});
