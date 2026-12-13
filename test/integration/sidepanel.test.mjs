@@ -2170,6 +2170,7 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   state.tocEntries = Array.from({ length: 30 }, (_, index) => ({
     index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
   }));
+  state.totalChapters = 30;
   byId("totalToGrabInput").value = "30";
   byId("chunkSizeInput").value = "10";
   internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
@@ -2186,4 +2187,25 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   state.skippedChapterUrls = new Set(Array.from({ length: 10 }, (_, index) => `/chapter/${index + 1}`));
   internals.renderSkippedChapterList();
   assert.equal(byId("startRunBtn").textContent, "Download 2 EPUBs");
+
+  // Skipping everything is still exact: the run makes no EPUB.
+  state.skippedChapterUrls = new Set(state.tocEntries.map((entry) => entry.url));
+  internals.renderSkippedChapterList();
+  assert.equal(byId("startRunBtn").textContent, "Download 0 EPUBs");
+  assert.match(byId("dockSummaryText").textContent, /→ 0 EPUBs · /);
+
+  // A loaded list shorter than the series can be continued past by the run, so the count is an estimate.
+  state.skippedChapterUrls = new Set();
+  state.totalChapters = 60;
+  byId("totalToGrabInput").value = "60";
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs");
+  assert.match(byId("dockSummaryText").textContent, /^60 chapters → about 6 EPUBs · /);
+});
+
+test("Options is the visible panel in the page markup, so the updater works before any story renders", () => {
+  const html = fs.readFileSync(new URL("../../extension/sidepanel.html", import.meta.url), "utf8");
+  const hiddenInMarkup = (id) => new RegExp(`<[^>]*id="${id}"[^>]*\\shidden[\\s>]`).test(html);
+  assert.equal(hiddenInMarkup("tabOptions"), false);
+  for (const id of ["tabPlan", "tabSplits", "tabSkips", "panelTabs"]) assert.equal(hiddenInMarkup(id), true, id);
 });

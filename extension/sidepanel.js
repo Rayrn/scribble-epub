@@ -446,8 +446,12 @@ function showBanner(message, kind = "info") {
  * skip logic as the run. Without it, edited splits are honoured and the rest is sized by chunk.
  */
 function planVolumeCount(grabCount, chunkSize) {
-  const planned = getVolumeStartsByUrl().size;
-  if (planned > 0) return { count: planned, exact: true };
+  // Exact only when the whole chapter list is loaded, the start is in it and the splits parse.
+  // A fully skipped grab is still exact: the run makes no EPUB.
+  const listComplete = state.totalChapters > 0 && state.tocEntries.length >= state.totalChapters;
+  if (listComplete && getGrabStartIndex() >= 0 && getManualVolumeBreaks(getSelectionLimit(), { quiet: true }) !== null) {
+    return { count: getVolumeStartsByUrl().size, exact: true };
+  }
   const breaks = getManualVolumeBreaks(grabCount, { quiet: true }) || [];
   const tail = grabCount - (breaks.at(-1) ?? 0);
   return { count: breaks.length + (tail > 0 ? Math.ceil(tail / chunkSize) : 0), exact: false };
