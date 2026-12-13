@@ -1384,6 +1384,38 @@ test("the skip list marks where each EPUB in the grab starts", async () => {
   assert.deepEqual(markers(), ["EPUB 1 starts here", "EPUB 2 starts here", "EPUB 3 starts here"]);
   assert.equal(rowBefore("EPUB 2 starts here"), "#8 · Chapter 8: Story");
   assert.equal(rowBefore("EPUB 3 starts here"), "#18 · Chapter 18: Story");
+
+  // Markers follow the runner's numbering: a fully skipped volume produces no EPUB, and a
+  // marker moves to its volume's first chapter that is not skipped. Ticking a box refreshes them.
+  const tick = (url) => {
+    const checkbox = makeElement();
+    checkbox.checked = true;
+    checkbox.dataset.chapterUrl = url;
+    return byId("skipChapterList").listeners.get("change")[0]({ target: checkbox });
+  };
+  await tick("/chapter/3");
+  assert.equal(rowBefore("EPUB 1 starts here"), "#4 · Chapter 4: Story");
+  for (let chapter = 8; chapter <= 17; chapter += 1) await tick(`/chapter/${chapter}`);
+  assert.deepEqual(markers(), ["EPUB 1 starts here", "EPUB 2 starts here"]);
+  assert.equal(rowBefore("EPUB 2 starts here"), "#18 · Chapter 18: Story");
+});
+
+test("the chapter dropdown shows a start typed as a number before titles loaded", async () => {
+  const { byId, internals, createdElements } = await loadSidePanel();
+  internals.state.tocEntries = Array.from({ length: 5 }, (_, index) => ({
+    index: index + 1,
+    title: `Chapter ${index + 1}: Story`,
+    url: `/chapter/${index + 1}`,
+  }));
+  internals.state.startUrl = null;
+  internals.state.startBySeriesIndex = true;
+  byId("startNumberInput").value = "3";
+
+  internals.renderTocDropdown("", { selectFallback: false });
+
+  const selected = createdElements.filter((element) => element.tagName === "option" && element.selected);
+  assert.deepEqual(selected.map((option) => option.value), ["2"]);
+  assert.equal(internals.state.startUrl, null);
 });
 
 test("discovery actions load the chapter list when needed without moving the start", async () => {

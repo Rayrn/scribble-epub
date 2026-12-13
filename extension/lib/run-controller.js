@@ -295,8 +295,10 @@ export async function runDownloadJob(config, {
       reportProgress(collectedCount, targetTotal, `${fromCache ? "⚡ Cached" : "🌐 Fetched"}: ${chapter.title}`);
 
       // Flush when the next edited split is reached. Without one pending, flush once enough
-      // chapters are held to choose a title-aware split.
-      const nextManualBreak = manualBreaks.find((breakAfter) => breakAfter > flushedCount);
+      // chapters are held to choose a title-aware split. A split at or past the end of a known
+      // chapter list can never be reached, so it must not hold back automatic splitting.
+      const nextManualBreak = manualBreaks.find((breakAfter) => breakAfter > flushedCount &&
+        (!plannedTocSlice || breakAfter < plannedTocSlice.length));
       const manualBreakReached = nextManualBreak === flushedCount + collected.length;
       const hasTitleLookahead = nextManualBreak === undefined &&
         collected.length > chunkSize + getVolumeBoundaryWindow(chunkSize);

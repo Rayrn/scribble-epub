@@ -344,7 +344,11 @@ function getGrabStartIndex() {
   return state.startBySeriesIndex ? getStartNumber() - 1 : -1;
 }
 
-/** Map each chapter URL that opens an EPUB in this grab to that EPUB's number. */
+/**
+ * Map each chapter URL that opens an EPUB in this grab to that EPUB's number. Numbers match
+ * the runner's: a volume whose chapters are all skipped produces no EPUB and takes no number,
+ * and each marker sits on its volume's first chapter that is not skipped.
+ */
 function getVolumeStartsByUrl() {
   const starts = new Map();
   const startIndex = getGrabStartIndex();
@@ -353,11 +357,13 @@ function getVolumeStartsByUrl() {
   if (startIndex < 0 || manualBreaks === null) return starts;
   const chapters = state.tocEntries.slice(startIndex, startIndex + limit);
   const volumes = chunkChaptersIntoVolumes(chapters, { chunkSize: getChunkSize(), manualBreaks });
+  const isSkipped = createChapterSkipMatcher(state.tocEntries, [...state.skippedChapterUrls], state.seriesId);
   let offset = 0;
-  volumes.forEach((volume, index) => {
-    if (chapters[offset]) starts.set(chapters[offset].url, index + 1);
+  for (const volume of volumes) {
+    const firstIncluded = chapters.slice(offset, offset + volume.chapters.length).find((chapter) => !isSkipped(chapter));
+    if (firstIncluded) starts.set(firstIncluded.url, starts.size + 1);
     offset += volume.chapters.length;
-  });
+  }
   return starts;
 }
 
@@ -877,12 +883,14 @@ function renderTocDropdown(filterText = "", { selectFallback = true } = {}) {
   const select = $("tocStartSelect");
   select.innerHTML = "";
   const filtered = filterTocEntries(filterText);
+  // Also covers a start typed as a chapter number before the titles were loaded.
+  const startIndex = getGrabStartIndex();
 
   for (const entry of filtered) {
     const opt = document.createElement("option");
     opt.value = String(entry.index - 1);
     opt.textContent = `#${entry.index} — ${entry.title}`;
-    if (entry.url === state.startUrl) {
+    if (entry.index - 1 === startIndex) {
       opt.selected = true;
     }
     select.appendChild(opt);
@@ -1557,8 +1565,9 @@ $("skipChapterList").addEventListener("change", async (event) => {
   if (!checkbox) return;
   if (checkbox.checked) state.skippedChapterUrls.add(checkbox.dataset.chapterUrl);
   else state.skippedChapterUrls.delete(checkbox.dataset.chapterUrl);
+  // Skipping a volume's opening chapters moves or removes its EPUB marker.
+  renderSkippedChapterList();
   await saveSkippedChapterUrls();
-  $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
 });
 
 $("findAnnouncementChaptersBtn").addEventListener("click", async () => {
