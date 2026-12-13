@@ -44,23 +44,15 @@ jobs:
           mkdir -p dist/extension
           cp -R extension/. dist/extension/
 
+          # The release-main concurrency group serialises runs, so two runs cannot pick the same patch.
+          NEXT_VERSION="$(git tag --list | node scripts/next-version.mjs dist/extension/manifest.json)"
+          export NEXT_VERSION
+
           VERSION="$(node -e '
             const fs = require("fs");
             const mfPath = "dist/extension/manifest.json";
             const mf = JSON.parse(fs.readFileSync(mfPath, "utf8"));
-            const parts = String(mf.version || "0.1.0").split(".");
-            const major = parts[0] || "0";
-            const minor = parts[1] || "1";
-            // Patch = one more than the highest released vMAJOR.MINOR.* tag, or 0 for a new minor.
-            // The release-main concurrency group serialises runs, so two runs cannot pick the same patch.
-            const tagPattern = new RegExp(`^v${major}\\.${minor}\\.(\\d+)$`);
-            const patches = require("child_process")
-              .execFileSync("git", ["tag", "--list", `v${major}.${minor}.*`], { encoding: "utf8" })
-              .split("\n")
-              .map((tag) => tagPattern.exec(tag))
-              .filter(Boolean)
-              .map((match) => Number(match[1]));
-            const nextVer = `${major}.${minor}.${patches.length ? Math.max(...patches) + 1 : 0}`;
+            const nextVer = process.env.NEXT_VERSION;
             mf.version = nextVer;
             fs.writeFileSync(mfPath, JSON.stringify(mf, null, 2) + "\n");
             fs.writeFileSync(
