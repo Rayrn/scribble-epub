@@ -16,14 +16,14 @@ Every push to `main` builds a version-stamped `scribble-hub-to-epub.zip` GitHub 
 On every push to `main` (or manual `workflow_dispatch`), `.github/workflows/release.yml`:
 
 1. Syntax-checks the extension entrypoints and runs `npm test`.
-2. Copies `extension/` into a staging directory and stamps `manifest.json` with `"version": "0.1.<run_number>"` plus a `build.json` provenance file.
+2. Copies `extension/` into a staging directory and keeps the major and minor version from `extension/manifest.json`, stamps the workflow run number as the patch (for example `"version": "0.2.<run_number>"`), and adds a `build.json` provenance file. A minor or major release is made by changing the manifest version in a pull request; commit messages and PR titles do not affect it.
 3. Packages `scribble-hub-to-epub.zip` with `manifest.json` at the archive root.
-4. Publishes GitHub Release `v0.1.<run_number>` marked `--latest` on `Rayrn/scribble-epub`.
+4. Publishes GitHub Release `v<major>.<minor>.<run_number>` marked `--latest` on `Rayrn/scribble-epub`.
 
 ### 1-click in-place browser update
 
 1. When the Side Panel opens, `checkLatestRelease()` sends an authenticated browser `fetch` to `https://github.com/Rayrn/scribble-epub/releases/latest` and inspects the redirected tag URL.
-2. If the release tag is newer than `chrome.runtime.getManifest().version`, the header button highlights in amber (`Update v0.1.X`).
+2. If the release tag is newer than `chrome.runtime.getManifest().version`, the header button highlights in amber (`Update v0.2.X`).
 3. Clicking **Update** downloads `scribble-hub-to-epub.zip`, verifies every entry's CRC32 checksum in memory, writes updated files to your unpacked extension folder via Chrome's File System Access API, and triggers `chrome.runtime.reload()`.
 
 > [!NOTE]
