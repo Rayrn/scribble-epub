@@ -199,7 +199,8 @@ function applyRemoteRunStatus(status) {
   if (!localOperationOwnsUi) {
     state.running = Boolean(status.running) || Boolean(state.abortController);
     syncUpdateButtonDisabledState();
-    $("stopRunBtn").hidden = !state.running;
+    // Stop stays available while this panel is still preparing its own start.
+    $("stopRunBtn").hidden = !state.running && !startingRun;
     $("progressPanel").hidden = !state.running && !status.detail;
     if (status.running) $("actionCard").hidden = false;
     if (status.countText) $("progressCountText").textContent = status.countText;

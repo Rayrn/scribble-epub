@@ -1775,6 +1775,30 @@ test("Stop is available while a start is being prepared and cancels it before it
   assert.equal(byId("startRunBtn").disabled, false);
 });
 
+test("an idle runner status arriving mid-start does not hide Stop", async () => {
+  let releaseSave;
+  const { byId, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  byId("stopRunBtn").hidden = true;
+
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byId("stopRunBtn").hidden, false);
+
+  internals.applyRemoteRunStatus({ running: false });
+  assert.equal(byId("stopRunBtn").hidden, false);
+
+  byId("stopRunBtn").listeners.get("click")[0]();
+  releaseSave();
+  await starting;
+  assert.equal(byId("stopRunBtn").hidden, true);
+});
+
 test("settings edited while a run is starting are kept when the run's own status arrives", async () => {
   let releaseSave;
   const { port, byId, internals } = await loadSidePanel({
