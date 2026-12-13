@@ -387,11 +387,9 @@ function getVolumeStartsByUrl() {
   const chapters = state.tocEntries.slice(startIndex, startIndex + limit);
   const volumes = chunkChaptersIntoVolumes(chapters, { chunkSize: getChunkSize(), manualBreaks });
   const isSkipped = createChapterSkipMatcher(state.tocEntries, [...state.skippedChapterUrls], state.seriesId);
-  let offset = 0;
   for (const volume of volumes) {
-    const firstIncluded = chapters.slice(offset, offset + volume.chapters.length).find((chapter) => !isSkipped(chapter));
+    const firstIncluded = volume.chapters.find((chapter) => !isSkipped(chapter));
     if (firstIncluded) starts.set(firstIncluded.url, starts.size + 1);
-    offset += volume.chapters.length;
   }
   return starts;
 }
@@ -1255,10 +1253,7 @@ async function maybeFetchCoverBytes(story = state, includeCover = $("optIncludeC
   }
 }
 
-async function emitVolume(volumeDescriptor, coverAsset, {
-  story = state,
-  config = { ...metadataOverrides(), options: readEpubOptions() },
-} = {}) {
+async function emitVolume(volumeDescriptor, coverAsset, { story, config }) {
   const epubBytes = await buildVolumeEpub(volumeDescriptor, {
     state: story,
     config,
