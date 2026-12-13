@@ -158,6 +158,15 @@ export function detectSecurityChallenge(doc, status = 200) {
 /**
  * Extract TOC chapter links from a Series page or AJAX fragment document.
  */
+/** Visible text of a node with whitespace collapsed, or "" when the node is missing. */
+function cleanText(node) {
+  return (node?.textContent || "").replace(/\s+/g, " ").trim();
+}
+
+function abortError() {
+  return new DOMException("Aborted", "AbortError");
+}
+
 export function parseTocEntriesFromDoc(doc, baseUrl = "https://www.scribblehub.com/") {
   const anchors = [...doc.querySelectorAll("a.toc_a")];
   const entries = [];
@@ -181,7 +190,7 @@ export function parseTocEntriesFromDoc(doc, baseUrl = "https://www.scribblehub.c
       url: info.canonicalUrl,
       chapterId: info.chapterId,
       seriesId: info.seriesId,
-      title: (a.textContent || "").replace(/\s+/g, " ").trim() || `Chapter ${info.chapterId}`,
+      title: cleanText(a) || `Chapter ${info.chapterId}`,
       order: Number.isFinite(order) ? order : null,
     });
   }
@@ -292,7 +301,7 @@ export function parseSeriesDocument(doc, pageUrl) {
     if (!href) continue;
     const classified = classifyScribbleUrl(new URL(href, pageUrl).href);
     if (classified.kind !== "chapter") continue;
-    const label = (btn.textContent || "").replace(/\s+/g, " ").trim();
+    const label = cleanText(btn);
     if (/continue|reading\b/i.test(label) && !/^start\s+reading$/i.test(label)) {
       continueChapterUrl = classified.canonicalUrl;
       continueChapterLabel = label;
@@ -336,8 +345,8 @@ export function parseChapterDocument(doc, pageUrl) {
   const urlInfo = classifyScribbleUrl(pageUrl);
 
   const chapterTitle =
-    doc.querySelector("div.chapter-title")?.textContent?.replace(/\s+/g, " ").trim() ||
-    doc.querySelector("h1")?.textContent?.replace(/\s+/g, " ").trim() ||
+    cleanText(doc.querySelector("div.chapter-title")) ||
+    cleanText(doc.querySelector("h1")) ||
     `Chapter ${urlInfo.chapterId || ""}`.trim();
 
   const seriesAnchor =
@@ -348,7 +357,7 @@ export function parseChapterDocument(doc, pageUrl) {
   let seriesUrl = urlInfo.inferredSeriesUrl || null;
   let seriesTitle = "";
   if (seriesAnchor) {
-    seriesTitle = (seriesAnchor.textContent || "").replace(/\s+/g, " ").trim();
+    seriesTitle = cleanText(seriesAnchor);
     const rawSeriesHref = seriesAnchor.getAttribute("href");
     if (rawSeriesHref) {
       try {
@@ -365,7 +374,7 @@ export function parseChapterDocument(doc, pageUrl) {
   const authorAnchor =
     doc.querySelector("div.chp_byauthor a[href*='/profile/']") ||
     doc.querySelector("span.auth_name_fic");
-  const author = authorAnchor?.textContent?.replace(/\s+/g, " ").trim() || "";
+  const author = cleanText(authorAnchor);
 
   const contentEl = doc.querySelector("div#chp_raw") || doc.querySelector("div.fic_row");
   const rawContentHtml = contentEl ? contentEl.innerHTML : "";
@@ -420,6 +429,53 @@ export function parseChapterDocument(doc, pageUrl) {
 }
 
 /**
+ * Work out how page 1 of a paginated TOC is ordered.
+ * Returns whether it runs newest-first, whether its `order` values are global
+ * across pages, and the chronological total those values imply.
+ */
+function inspectTocPageOrder(page1Entries, total) {
+  // Scribble Hub can reset order values on each page. Prefer chronological chapter IDs,
+  // and trust order values only when page 1's range fits the global edge of the TOC.
+  let isDescending = true;
+  let orderIsGlobal = false;
+  let chronologicalTotal = total;
+  if (page1Entries.length >= 2) {
+    const first = page1Entries[0];
+    const last = page1Entries[page1Entries.length - 1];
+    const firstId = Number(first.chapterId);
+    const lastId = Number(last.chapterId);
+    const hasChapterIdDirection = Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId;
+    const chapterIdsDescending = hasChapterIdDirection && firstId > lastId;
+    const hasOrderDirection = Number.isFinite(first.order) && Number.isFinite(last.order) && first.order !== last.order;
+    const orderDescending = hasOrderDirection && first.order > last.order;
+    const orderAscending = hasOrderDirection && first.order < last.order;
+    const orderValues = page1Entries.map((entry) => entry.order);
+    const ordersFollowDirection = hasOrderDirection && orderValues.every((order, index) =>
+      index === 0 || (orderDescending ? order < orderValues[index - 1] : order > orderValues[index - 1])
+    );
+    const highestOrder = Math.max(first.order, last.order);
+    const orderFitsGlobalDescending = orderDescending && ordersFollowDirection &&
+      highestOrder > page1Entries.length && highestOrder >= total - page1Entries.length;
+    const orderFitsGlobalAscending = orderAscending && ordersFollowDirection && first.order === 1 &&
+      hasChapterIdDirection && !chapterIdsDescending;
+    orderIsGlobal = (orderFitsGlobalDescending || orderFitsGlobalAscending) &&
+      (!hasChapterIdDirection || (orderDescending === chapterIdsDescending));
+
+    if (orderIsGlobal) {
+      isDescending = orderDescending;
+      if (isDescending) chronologicalTotal = highestOrder;
+    } else if (hasChapterIdDirection) {
+      isDescending = firstId > lastId;
+    } else {
+      const n1 = extractChapterNumberFromTitle(first.title);
+      const n2 = extractChapterNumberFromTitle(last.title);
+      if (n1 !== null && n2 !== null && n1 !== n2) isDescending = n1 > n2;
+    }
+  }
+  return { isDescending, orderIsGlobal, chronologicalTotal };
+}
+
+/**
  * Polite Chrome-extension fetcher that chains Referer + Sec-Fetch-* headers
  * scoped strictly to this extension's initiator domain.
  */
@@ -445,7 +501,7 @@ export class ScribbleFetcher {
 
     while (remaining > 0) {
       if (signal?.aborted) {
-        throw new DOMException("Aborted", "AbortError");
+        throw abortError();
       }
       this.onWaitTick?.(remaining);
       const step = Math.min(250, remaining);
@@ -456,7 +512,7 @@ export class ScribbleFetcher {
             "abort",
             () => {
               clearTimeout(timer);
-              reject(new DOMException("Aborted", "AbortError"));
+              reject(abortError());
             },
             { once: true }
           );
@@ -467,25 +523,22 @@ export class ScribbleFetcher {
     this.onWaitTick?.(0);
   }
 
-  async setNavigationHeaders(refererUrl) {
-    const response = await chrome.runtime.sendMessage({
-      type: "FETCHER_SET_HEADERS",
-      refererUrl,
-    });
+  async sendWorkerMessage(message) {
+    const response = await chrome.runtime.sendMessage(message);
     if (response?.error) throw new Error(response.error);
   }
 
-  async clearNavigationHeaders() {
-    const response = await chrome.runtime.sendMessage({ type: "FETCHER_CLEAR_HEADERS" });
-    if (response?.error) throw new Error(response.error);
+  setNavigationHeaders(refererUrl) {
+    return this.sendWorkerMessage({ type: "FETCHER_SET_HEADERS", refererUrl });
+  }
+
+  clearNavigationHeaders() {
+    return this.sendWorkerMessage({ type: "FETCHER_CLEAR_HEADERS" });
   }
 
   async syncPartitionedCookies() {
     try {
-      const response = await chrome.runtime.sendMessage({
-        type: "FETCHER_SYNC_COOKIES",
-      });
-      if (response?.error) throw new Error(response.error);
+      await this.sendWorkerMessage({ type: "FETCHER_SYNC_COOKIES" });
     } catch {
       // Partitioned cookies API optional depending on Chrome flags/version.
     }
@@ -573,50 +626,10 @@ export class ScribbleFetcher {
       return sorted[clampedTarget - 1] || sorted[0];
     }
 
-    // Scribble Hub can reset order values on each page. Prefer chronological chapter IDs,
-    // and trust order values only when page 1's range fits the global edge of the TOC.
-    let isDescending = true;
-    let orderIsGlobal = false;
-    let chronologicalTotal = total;
-    if (page1Entries.length >= 2) {
-      const first = page1Entries[0];
-      const last = page1Entries[page1Entries.length - 1];
-      const firstId = Number(first.chapterId);
-      const lastId = Number(last.chapterId);
-      const hasChapterIdDirection = Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId;
-      const chapterIdsDescending = hasChapterIdDirection && firstId > lastId;
-      const hasOrderDirection = Number.isFinite(first.order) && Number.isFinite(last.order) && first.order !== last.order;
-      const orderDescending = hasOrderDirection && first.order > last.order;
-      const orderAscending = hasOrderDirection && first.order < last.order;
-      const orderValues = page1Entries.map((entry) => entry.order);
-      const ordersFollowDirection = hasOrderDirection && orderValues.every((order, index) =>
-        index === 0 || (orderDescending ? order < orderValues[index - 1] : order > orderValues[index - 1])
-      );
-      const highestOrder = Math.max(first.order, last.order);
-      const orderFitsGlobalDescending = orderDescending && ordersFollowDirection &&
-        highestOrder > page1Entries.length && highestOrder >= total - page1Entries.length;
-      const orderFitsGlobalAscending = orderAscending && ordersFollowDirection && first.order === 1 &&
-        hasChapterIdDirection && !chapterIdsDescending;
-      orderIsGlobal = (orderFitsGlobalDescending || orderFitsGlobalAscending) &&
-        (!hasChapterIdDirection || (orderDescending === chapterIdsDescending));
-
-      if (orderIsGlobal) {
-        isDescending = orderDescending;
-        if (isDescending) {
-          chronologicalTotal = highestOrder;
-          // A cached total can outlive chapters being removed from the live TOC.
-          // Once page 1 gives us the current global edge, do not calculate a page
-          // beyond that edge (which would otherwise produce ?toc=0).
-          clampedTarget = Math.min(clampedTarget, chronologicalTotal);
-        }
-      } else if (hasChapterIdDirection) {
-        isDescending = firstId > lastId;
-      } else {
-        const n1 = extractChapterNumberFromTitle(first.title);
-        const n2 = extractChapterNumberFromTitle(last.title);
-        if (n1 !== null && n2 !== null && n1 !== n2) isDescending = n1 > n2;
-      }
-    }
+    const { isDescending, orderIsGlobal, chronologicalTotal } = inspectTocPageOrder(page1Entries, total);
+    // A cached total can outlive chapters being removed from the live TOC. Once page 1
+    // gives us the current global edge, do not calculate a page beyond it (?toc=0).
+    clampedTarget = Math.min(clampedTarget, chronologicalTotal);
 
     const pageSize = page1Entries.length || 15;
 
@@ -763,7 +776,7 @@ export class ScribbleFetcher {
 
     while (collected.length < totalCount && lastBatchCount > 0) {
       if (signal?.aborted) {
-        throw new DOMException("Aborted", "AbortError");
+        throw abortError();
       }
       pageIndex += 1;
       const nextTocUrl = `${baseUrl}?toc=${pageIndex}`;
