@@ -598,16 +598,6 @@ export class ScribbleFetcher {
       }
     }
 
-    // A partial page can contain page-relative order values. Accept an order match only
-    // when it is consistent with the visible chronological direction or chapter title.
-    const directOnPage1 = page1Entries.find((e) => e.order === clampedTarget);
-    if (
-      directOnPage1 &&
-      (!isDescending || extractChapterNumberFromTitle(directOnPage1.title) === clampedTarget)
-    ) {
-      return { ...directOnPage1, index: clampedTarget };
-    }
-
     const pageSize = page1Entries.length || 15;
 
     const offsetFromTop = isDescending ? total - clampedTarget : clampedTarget - 1;

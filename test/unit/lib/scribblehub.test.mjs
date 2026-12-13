@@ -322,8 +322,8 @@ test("chapter resolver uses TOC chronology across reset chapter titles", async (
     </ol>`);
   };
   const newestFirstPage = parseMiniHtml(`<span class="cnt_toc">4</span><ol class="toc_ol">
-    <li class="toc_w" order="4"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter Two: New Book</a></li>
-    <li class="toc_w" order="3"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter Eighty-Eight: Previous Book Finale</a></li>
+    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter Two: New Book</a></li>
+    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter One: New Book</a></li>
   </ol>`);
 
   const firstChapter = await fetcher.resolveSeriesChapterByIndex({
