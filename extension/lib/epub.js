@@ -117,22 +117,28 @@ function findSuggestedCut(chapters, target, window, startOffset = 0) {
   return candidates[0] || null;
 }
 
+/**
+ * The next automatic cut after `offset`: a title-aware cut near the requested size, or the plain
+ * size when no title marker is close. Null once the remainder fits in a single volume.
+ */
+function nextAutomaticCut(chapters, offset, chunkSize) {
+  if (chapters.length - offset <= chunkSize) return null;
+  const target = offset + chunkSize;
+  const preferred = findSuggestedCut(chapters, target, getVolumeBoundaryWindow(chunkSize), offset);
+  const cut = preferred?.cut ?? target;
+  return {
+    cut,
+    type: preferred?.type || "size",
+    title: preferred?.title || chapters[cut]?.title || "",
+  };
+}
+
 /** Suggest split positions after scanning titles, falling back to the requested size. */
 export function discoverVolumeBoundarySuggestions(chapters, { chunkSize = 100 } = {}) {
   const safeChunk = normaliseChunkSize(chunkSize);
-  const window = getVolumeBoundaryWindow(safeChunk);
   const suggestions = [];
-  let offset = 0;
-  while (offset + safeChunk < chapters.length) {
-    const target = offset + safeChunk;
-    const preferred = findSuggestedCut(chapters, target, window, offset);
-    const cut = preferred?.cut ?? target;
-    suggestions.push({
-      afterIndex: cut,
-      type: preferred?.type || "size",
-      title: preferred?.title || chapters[cut]?.title || "",
-    });
-    offset = cut;
+  for (let next = nextAutomaticCut(chapters, 0, safeChunk); next; next = nextAutomaticCut(chapters, next.cut, safeChunk)) {
+    suggestions.push({ afterIndex: next.cut, type: next.type, title: next.title });
   }
   return suggestions;
 }
@@ -163,18 +169,12 @@ export function chunkChaptersIntoVolumes(
   const padWidth = Math.max(4, String(totalSpanEnd).length);
   const cleanSeries = sanitizeFilename(seriesTitle);
 
-  const windows = getVolumeBoundaryWindow(safeChunk);
   const requestedBreaks = normaliseManualBreaks(manualBreaks).filter((cut) => cut <= chapters.length);
   const volumes = [];
   let offset = 0;
   while (offset < chapters.length) {
-    const target = offset + safeChunk;
     const manualCut = requestedBreaks.find((cut) => cut > offset);
-    const hasFullVolumeRemaining = chapters.length - offset > safeChunk;
-    const suggestedCut = hasFullVolumeRemaining
-      ? findSuggestedCut(chapters, target, windows, offset)?.cut
-      : null;
-    const cut = Math.min(chapters.length, manualCut ?? suggestedCut ?? target);
+    const cut = Math.min(chapters.length, manualCut ?? nextAutomaticCut(chapters, offset, safeChunk)?.cut ?? chapters.length);
     const slice = chapters.slice(offset, cut);
     const rangeStart = baseStart + offset;
     const rangeEnd = rangeStart + slice.length - 1;
