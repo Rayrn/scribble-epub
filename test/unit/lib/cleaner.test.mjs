@@ -95,4 +95,3 @@ test("cleaner emits a placeholder when sanitising leaves no body content", () =>
   });
   assert.match(xhtml, /<p>\[Empty chapter\]<\/p>/);
 });
-

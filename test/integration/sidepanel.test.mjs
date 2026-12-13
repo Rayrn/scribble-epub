@@ -1063,6 +1063,85 @@ test("tab inspection stops after a background run restores its settings", async 
   assert.equal(saves, 0, "inspection must not persist over the restored run context");
 });
 
+test("a pending chapter inspection cannot replace a newer tab selection", async () => {
+  let releaseFirstSave;
+  const firstSave = new Promise((resolve) => { releaseFirstSave = resolve; });
+  const chapters = {
+    first: {
+      seriesId: "first", title: "Chapter 1: First", url: "https://www.scribblehub.com/read/first/chapter/1/",
+      rawContentHtml: "<p>First</p>",
+    },
+    second: {
+      seriesId: "second", title: "Chapter 7: Second", url: "https://www.scribblehub.com/read/second/chapter/7/",
+      rawContentHtml: "<p>Second</p>",
+    },
+  };
+  const panel = await loadSidePanel({
+    tabs: [],
+    classifyScribbleUrl: (url) => ({ kind: "chapter", canonicalUrl: url }),
+    parseChapterDocument: (doc) => chapters[doc.story],
+    cache: {
+      async saveChapter(chapter) {
+        if (chapter.seriesId === "first") await firstSave;
+        return chapter;
+      },
+      async getSeries() { return null; },
+      async getChaptersForSeries() { return []; },
+    },
+  });
+
+  const firstInspection = panel.internals.applyParsedDocument(
+    { story: "first" }, chapters.first.url,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  await panel.internals.applyParsedDocument({ story: "second" }, chapters.second.url);
+  releaseFirstSave();
+  await firstInspection;
+
+  assert.equal(panel.internals.state.seriesId, "second");
+  assert.equal(panel.internals.state.startUrl, chapters.second.url);
+  assert.equal(panel.byId("startChapterLabel").textContent, "Chapter 7: Second");
+});
+
+test("an idle inspection cannot replace skip settings restored from a running background job", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  let releaseSkipRead;
+  let skipReadStarted;
+  const started = new Promise((resolve) => { skipReadStarted = resolve; });
+  const delayedRead = new Promise((resolve) => { releaseSkipRead = resolve; });
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    tabs: [],
+    parseSeriesDocument: () => ({
+      seriesId: "411747", seriesUrl, title: "Inspected Story", author: "Author",
+      coverUrl: null, description: "", genres: [], totalChapters: 0,
+      firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+    storageGet: (keys) => typeof keys === "string"
+      ? (skipReadStarted(), delayedRead)
+      : Object.fromEntries(Object.keys(keys).map((key) => [key, keys[key]])),
+  }));
+
+  const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
+  await started;
+  panel.internals.applyRemoteRunStatus({
+    running: true,
+    context: {
+      runId: "background-run-2",
+      state: { seriesId: "411747", mode: "series", title: "Background Story", tocEntries: [] },
+      manualBreaks: [20, 41],
+      skipUrls: ["https://www.scribblehub.com/read/story/chapter/announcement/"],
+    },
+  });
+  releaseSkipRead({ "skippedChapterUrls:411747": ["stale-storage-selection"] });
+  await inspection;
+
+  assert.equal(panel.internals.state.title, "Background Story");
+  assert.deepEqual([...panel.internals.state.skippedChapterUrls], [
+    "https://www.scribblehub.com/read/story/chapter/announcement/",
+  ]);
+  assert.equal(panel.byId("volumeBreaksInput").value, "20, 41");
+});
+
 test("TOC loading reports fetch errors and cancellation and always restores controls", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   const failed = await loadSidePanel(seriesPageOptions(seriesUrl, {

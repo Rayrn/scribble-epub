@@ -219,4 +219,3 @@ test("EPUB optional metadata defaults cleanly and cover MIME types map to suppor
     assert.match(opf, new RegExp(`href="images/cover\\.${extension}" media-type="${mediaType}"`));
   }
 });
-
