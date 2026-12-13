@@ -1,48 +1,87 @@
+/* Dark is the default. Light follows the system unless the user picks a theme. */
 :root {
   color-scheme: light dark;
-  --bg: #0f172a;
-  --surface: #1e293b;
-  --surface-2: #0b1220;
-  --border: #334155;
-  --text: #f8fafc;
-  --text-muted: #94a3b8;
-  --accent: #6366f1;
-  --accent-hover: #4f46e5;
-  --accent-soft: rgba(99, 102, 241, 0.16);
-  --emerald: #10b981;
-  --emerald-soft: rgba(16, 185, 129, 0.16);
-  --amber: #f59e0b;
-  --amber-soft: rgba(245, 158, 11, 0.16);
-  --danger: #ef4444;
+  --bg: #0b1020;
+  --surface: #131a2e;
+  --surface-2: #1a2340;
+  --border: #2a3558;
+  --text: #e8ecf6;
+  --text-muted: #a3aed0;
+  --accent: #5558e8;
+  --accent-hover: #4a4dd6;
+  --accent-text: #a5b4fc;
+  --accent-soft: rgba(129, 140, 248, 0.18);
+  --emerald: #34d399;
+  --emerald-soft: rgba(52, 211, 153, 0.14);
+  --amber: #fbbf24;
+  --amber-soft: rgba(251, 191, 36, 0.14);
+  --danger: #dc2626;
+  --danger-text: #f87171;
+  --dock-shadow: rgba(0, 0, 0, 0.4);
   --radius: 10px;
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme]) {
+    color-scheme: light;
     --bg: #f1f5f9;
     --surface: #ffffff;
     --surface-2: #f8fafc;
     --border: #e2e8f0;
     --text: #0f172a;
-    --text-muted: #64748b;
+    --text-muted: #596579;
     --accent: #4f46e5;
     --accent-hover: #4338ca;
-    --accent-soft: rgba(79, 70, 229, 0.1);
-    --emerald: #059669;
-    --emerald-soft: rgba(5, 150, 105, 0.1);
-    --amber: #d97706;
-    --amber-soft: rgba(217, 119, 6, 0.12);
-    --danger: #dc2626;
+    --accent-text: #4338ca;
+    --accent-soft: #eef0ff;
+    --emerald: #047857;
+    --emerald-soft: #e3f6ee;
+    --amber: #b45309;
+    --amber-soft: #fdf0dc;
+    --danger-text: #dc2626;
+    --dock-shadow: rgba(15, 23, 42, 0.08);
   }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f1f5f9;
+  --surface: #ffffff;
+  --surface-2: #f8fafc;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --text-muted: #596579;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-text: #4338ca;
+  --accent-soft: #eef0ff;
+  --emerald: #047857;
+  --emerald-soft: #e3f6ee;
+  --amber: #b45309;
+  --amber-soft: #fdf0dc;
+  --danger-text: #dc2626;
+  --dock-shadow: rgba(15, 23, 42, 0.08);
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
 body {
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
   margin: 0;
-  padding: 0 0 24px 0;
+  padding: 0;
+  overflow: hidden;
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 13px;
   line-height: 1.45;
@@ -55,9 +94,7 @@ h1, h2, h3, h4, p {
 }
 
 .topbar {
-  position: sticky;
-  top: 0;
-  z-index: 10;
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -114,10 +151,177 @@ h1, h2, h3, h4, p {
 }
 
 .stack {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 12px;
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Theme toggle */
+.theme-toggle {
+  display: flex;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+
+.theme-toggle button {
+  min-width: 28px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.theme-toggle button[aria-pressed="true"] {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+/* Tabs */
+.tabs {
+  display: flex;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab {
+  flex: 1;
+  height: 38px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tab.active {
+  color: var(--accent-text);
+  border-bottom-color: var(--accent-text);
+  font-weight: 700;
+}
+
+.tab-badge {
+  margin-left: 5px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+/* Docked run bar */
+.dock {
+  flex: none;
+  padding: 10px 12px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  box-shadow: 0 -4px 12px var(--dock-shadow);
+}
+
+.dock-summary {
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.dock-summary:empty {
+  display: none;
+}
+
+.dock .progress-panel {
+  margin: 0 0 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.btn-lg {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.btn-danger.btn-lg {
+  min-width: 96px;
+}
+
+.story-card {
+  padding: 0;
+}
+
+.story-card .override-details {
+  margin-top: 6px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.start-chapter-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+#customStartUrlWrap {
+  margin-top: 6px;
+}
+
+.split-row {
+  align-items: flex-end;
+  margin-top: 8px;
+}
+
+.split-row .field {
+  flex: 1;
+  min-width: 0;
+}
+
+.split-row .btn {
+  flex-shrink: 0;
+  height: 32px;
+}
+
+.meta-count {
+  margin-left: 6px;
+  font-size: 11.5px;
+}
+
+.meta-cached {
+  color: var(--emerald);
+  font-weight: 600;
+}
+
+.version-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .card {
@@ -155,8 +359,8 @@ h1, h2, h3, h4, p {
 }
 
 .cover-box {
-  width: 52px;
-  height: 74px;
+  width: 34px;
+  height: 48px;
   flex-shrink: 0;
   border-radius: 6px;
   overflow: hidden;
@@ -206,7 +410,7 @@ h1, h2, h3, h4, p {
 .badge-indigo {
   background: var(--accent-soft);
   border-color: transparent;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .badge-emerald {
@@ -257,19 +461,6 @@ h1, h2, h3, h4, p {
   color: var(--text-muted);
 }
 
-.cleanup-details summary {
-  color: var(--text-muted);
-  font-size: 12.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  cursor: pointer;
-  user-select: none;
-}
-
-.cleanup-details .toggle-list {
-  margin-top: 9px;
-}
-
 .direction-pill {
   font-size: 10.5px;
   font-weight: 600;
@@ -277,14 +468,6 @@ h1, h2, h3, h4, p {
   border-radius: 999px;
   background: var(--emerald-soft);
   color: var(--emerald);
-}
-
-.sub-box {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 9px;
-  margin-bottom: 9px;
 }
 
 .field-label {
@@ -343,24 +526,6 @@ h1, h2, h3, h4, p {
   border-top: 1px solid var(--border);
 }
 
-.start-summary {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin-bottom: 9px;
-}
-
-.start-summary-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.start-summary-top .field-label {
-  margin-bottom: 2px;
-}
-
 .start-chapter-name {
   font-weight: 600;
   font-size: 12.5px;
@@ -371,7 +536,7 @@ h1, h2, h3, h4, p {
   background: none;
   border: none;
   padding: 0;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
@@ -432,37 +597,12 @@ select:focus {
 }
 
 .hint-line {
-  margin-top: 9px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--accent);
-}
-
-.volume-boundary-details {
-  margin-top: 9px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-}
-
-.volume-boundary-details summary {
-  color: var(--accent);
-  font-size: 11.5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  font-size: 12.5px;
   font-weight: 600;
-  cursor: pointer;
-  user-select: none;
-}
-
-.volume-boundary-details > p {
-  margin: 7px 0;
-  line-height: 1.45;
-}
-
-.volume-boundary-field {
-  margin-top: 8px;
-}
-
-.volume-boundary-field input {
-  width: 100%;
 }
 
 .volume-boundary-preview {
@@ -682,7 +822,7 @@ code {
 
 .progress-fill {
   height: 100%;
-  background: var(--accent);
+  background: var(--accent-text);
   transition: width 0.2s ease;
 }
 
@@ -703,7 +843,7 @@ code {
 
 .status-banner.error {
   border-color: var(--danger);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .status-banner.success {
@@ -713,9 +853,14 @@ code {
 
 /* Generated Volumes */
 .volumes-wrap {
-  margin-top: 11px;
-  padding-top: 9px;
-  border-top: 1px solid var(--border);
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dock .volumes-list {
+  max-height: 120px;
+  overflow-y: auto;
 }
 
 .volumes-wrap h4 {
@@ -767,7 +912,7 @@ code {
 }
 
 .cache-manager-details summary {
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
@@ -826,18 +971,18 @@ code {
 .skip-split-marker {
   margin-top: 4px;
   padding: 2px 7px;
-  border-left: 3px solid var(--accent);
+  border-left: 3px solid var(--accent-text);
   color: var(--text-muted);
   font-size: 11px;
   font-weight: 600;
 }
 
-.skip-chapters-details {
-  margin-top: 10px;
-}
-
 .skip-chapter-actions {
   margin-top: 8px;
+}
+
+.skip-chapter-list {
+  max-height: none;
 }
 
 #skipChapterSelectionSummary {

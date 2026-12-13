@@ -153,11 +153,17 @@ async function loadSidePanel(options = {}) {
     tabs: { onActivated: event(), onUpdated: event(), query: async () => options.tabs || [] },
     scripting: { executeScript: async (...args) => options.executeScript?.(...args) || [] },
   };
+  const themeButtons = ["light", "system", "dark"].map((choice) => {
+    const button = makeElement();
+    button.dataset.themeChoice = choice;
+    return button;
+  });
   const document = {
     activeElement: null,
+    documentElement: { dataset: {} },
     getElementById: byId,
     querySelector: () => byId("wait-time"),
-    querySelectorAll: (selector) => selector === "[data-grab]" ? chips : [],
+    querySelectorAll: (selector) => selector === "[data-grab]" ? chips : selector === "[data-theme-choice]" ? themeButtons : [],
     createElement: (tag) => {
       const element = makeElement();
       element.tagName = tag;
@@ -2064,4 +2070,95 @@ test("re-packing takes the shared operation lock around its cover fetch and refu
   assert.equal(cacheReads, 0);
   assert.equal(lockHeldDuringCover, null);
   assert.match(panel.byId("statusBanner").textContent, /in progress/);
+});
+
+test("settings live in tabs: one panel shows at a time, and none before a story is loaded", async () => {
+  const { byId, internals } = await loadSidePanel();
+  const panels = ["tabPlan", "tabSplits", "tabSkips", "tabOptions"];
+  const visible = () => panels.filter((id) => !byId(id).hidden);
+
+  internals.renderStoryState();
+  assert.deepEqual(visible(), []);
+  assert.equal(byId("panelTabs").hidden, true);
+
+  internals.state.seriesId = "series-a";
+  internals.renderStoryState();
+  assert.deepEqual(visible(), ["tabPlan"]);
+  assert.equal(byId("panelTabs").hidden, false);
+  assert.equal(byId("actionCard").hidden, false);
+
+  byId("tabBtnSkips").listeners.get("click")[0]();
+  assert.deepEqual(visible(), ["tabSkips"]);
+  assert.equal(byId("tabBtnSkips").getAttribute("aria-selected"), "true");
+  assert.equal(byId("tabBtnPlan").getAttribute("aria-selected"), "false");
+
+  // The chosen tab survives a re-render, and arrow keys move between tabs.
+  internals.renderStoryState();
+  assert.deepEqual(visible(), ["tabSkips"]);
+  let prevented = false;
+  byId("tabBtnSkips").listeners.get("keydown")[0]({ key: "ArrowRight", preventDefault: () => { prevented = true; } });
+  assert.deepEqual(visible(), ["tabOptions"]);
+  assert.equal(byId("tabBtnOptions").focused, true);
+  assert.equal(prevented, true);
+  byId("tabBtnPlan").listeners.get("keydown")[0]({ key: "ArrowLeft", preventDefault() {} });
+  assert.deepEqual(visible(), ["tabOptions"], "wraps from Plan to the last tab");
+  byId("tabBtnOptions").listeners.get("keydown")[0]({ key: "a", preventDefault() { assert.fail("other keys are left alone"); } });
+});
+
+test("the docked run bar summarises the plan, with split and skip counts on the tabs", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  byId("startNumberInput").value = "1";
+  byId("totalToGrabInput").value = "250";
+  byId("chunkSizeInput").value = "100";
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download 3 EPUBs");
+  assert.match(byId("dockSummaryText").textContent, /^250 chapters → 3 EPUBs · ~/);
+  assert.equal(byId("tabSplitsBadge").hidden, true);
+  assert.equal(byId("tabSkipsBadge").hidden, true);
+
+  byId("volumeBreaksInput").value = "50, 120";
+  internals.state.skippedChapterUrls = new Set(["/chapter/7"]);
+  internals.renderSkippedChapterList();
+  assert.equal(byId("tabSplitsBadge").textContent, 2);
+  assert.equal(byId("tabSkipsBadge").textContent, 1);
+  assert.equal(byId("tabSplitsBadge").hidden, false);
+  assert.match(byId("dockSummaryText").textContent, /· 2 splits edited · 1 skipped$/);
+
+  byId("totalToGrabInput").value = "100";
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
+
+  internals.state.grabAllRemaining = true;
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs", "all-remaining with an unknown total has no count");
+  internals.state.totalChapters = 100;
+  internals.updateVolumePreviewHint();
+  assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
+});
+
+test("the theme toggle overrides the system theme and the choice is saved and restored", async () => {
+  const { document, savedPrefs, internals } = await loadSidePanel();
+  const [light, system, dark] = document.querySelectorAll("[data-theme-choice]");
+  assert.equal(document.documentElement.dataset.theme, undefined, "follows the system by default");
+  assert.equal(system.getAttribute("aria-pressed"), "true");
+
+  await dark.listeners.get("click")[0]();
+  assert.equal(document.documentElement.dataset.theme, "dark");
+  assert.equal(savedPrefs.theme, "dark");
+  assert.equal(dark.getAttribute("aria-pressed"), "true");
+  assert.equal(system.getAttribute("aria-pressed"), "false");
+
+  await light.listeners.get("click")[0]();
+  assert.equal(document.documentElement.dataset.theme, "light");
+  assert.equal(savedPrefs.theme, "light");
+
+  await system.listeners.get("click")[0]();
+  assert.equal(document.documentElement.dataset.theme, undefined);
+  assert.equal(savedPrefs.theme, "system");
+
+  const restored = await loadSidePanel({ storageGet: async (defaults) => ({ ...defaults, theme: "light" }) });
+  assert.equal(restored.document.documentElement.dataset.theme, "light");
+  const junk = await loadSidePanel({ storageGet: async (defaults) => ({ ...defaults, theme: "neon" }) });
+  assert.equal(junk.document.documentElement.dataset.theme, undefined, "unknown saved values fall back to system");
 });

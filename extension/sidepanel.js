@@ -274,6 +274,7 @@ const PREF_DEFAULTS = {
   cleanDividers: true,
   flattenTables: true,
   includeCover: true,
+  theme: "system",
 };
 
 async function loadPrefs() {
@@ -283,6 +284,7 @@ async function loadPrefs() {
     $("totalToGrabInput").value = saved.totalToGrab;
     $("delaySecondsInput").value = saved.delaySeconds;
     applyEpubOptions(saved);
+    applyTheme(saved.theme);
     fetcher.setDelayMs(Number(saved.delaySeconds) * 1000);
   } catch {
     // Use HTML defaults
@@ -451,6 +453,9 @@ function updateVolumePreviewHint() {
 
   if (grabCount == null) {
     $("volumePreviewHint").textContent = `Will fetch all remaining chapters from Ch. ${startNum} onwards in EPUBs around ${chunkSize} chapters each (up to ${maxVolumeSize})`;
+    $("startRunBtn").textContent = "Download EPUBs";
+    planSummary = `Ch. ${startNum} onwards`;
+    updateDockSummary();
     return;
   }
 
@@ -458,7 +463,59 @@ function updateVolumePreviewHint() {
   const endNum = startNum + grabCount - 1;
   const estMs = Math.max(0, grabCount - 1) * (getDelaySeconds() * 1000 + 650) + 800;
   $("volumePreviewHint").textContent = `About ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
+  $("startRunBtn").textContent = `Download ${volCount} EPUB${volCount === 1 ? "" : "s"}`;
+  planSummary = `${grabCount} chapter${grabCount === 1 ? "" : "s"} → ${volCount} EPUB${volCount === 1 ? "" : "s"} · ~${formatDuration(estMs)} uncached`;
+  updateDockSummary();
 }
+
+// The Splits and Skips tab badges and the docked summary line follow the plan hint.
+let planSummary = "";
+
+function updateDockSummary() {
+  const splits = $("volumeBreaksInput").value.split(",").filter((part) => part.trim()).length;
+  const skipped = state.skippedChapterUrls.size;
+  $("tabSplitsBadge").textContent = splits;
+  $("tabSplitsBadge").hidden = splits === 0;
+  $("tabSkipsBadge").textContent = skipped;
+  $("tabSkipsBadge").hidden = skipped === 0;
+  const extras = [];
+  if (splits) extras.push(`${splits} split${splits === 1 ? "" : "s"} edited`);
+  if (skipped) extras.push(`${skipped} skipped`);
+  $("dockSummaryText").textContent = [planSummary, ...extras].filter(Boolean).join(" · ");
+}
+
+// Settings live in tabs; the run bar stays docked below them on every tab.
+const TABS = [
+  ["tabPlan", "tabBtnPlan"],
+  ["tabSplits", "tabBtnSplits"],
+  ["tabSkips", "tabBtnSkips"],
+  ["tabOptions", "tabBtnOptions"],
+];
+let activeTab = "tabPlan";
+
+function showTab(panelId) {
+  if (panelId) activeTab = panelId;
+  for (const [panel, button] of TABS) {
+    const selected = panel === panelId;
+    $(panel).hidden = !selected;
+    $(button).classList.toggle("active", selected);
+    $(button).setAttribute("aria-selected", String(selected));
+    $(button).setAttribute("tabindex", selected ? "0" : "-1");
+  }
+}
+
+for (const [panel, button] of TABS) {
+  $(button).addEventListener("click", () => showTab(panel));
+  $(button).addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (!step) return;
+    const next = TABS[(TABS.findIndex(([id]) => id === panel) + step + TABS.length) % TABS.length];
+    showTab(next[0]);
+    $(next[1]).focus();
+    event.preventDefault();
+  });
+}
+
 
 async function refreshCacheBadges() {
   if (!state.seriesId) {
@@ -788,9 +845,9 @@ function renderStoryState() {
   const hasStory = Boolean(state.seriesId || state.startUrl || state.startBySeriesIndex);
   $("emptyStateCard").hidden = hasStory;
   $("storyCard").hidden = !hasStory;
-  $("rangeCard").hidden = !hasStory;
-  $("optionsCard").hidden = !hasStory;
+  $("panelTabs").hidden = !hasStory;
   $("actionCard").hidden = !hasStory;
+  showTab(hasStory ? activeTab : null);
   if (!hasStory) return;
 
   $("pageModeBadge").textContent = state.mode === "chapter" ? "Chapter Tab" : "Series Page";
@@ -1033,6 +1090,7 @@ function renderSkippedChapterList() {
   let refocus = null;
   list.replaceChildren();
   $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
+  updateDockSummary();
   if (state.tocEntries.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted-xs";
@@ -1763,6 +1821,29 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     detectActiveTab({ silentIfNonScribble: true });
   }
 });
+
+// Theme: "system" follows the OS (the CSS media query); light/dark override it.
+const THEME_CHOICES = ["light", "system", "dark"];
+
+function applyTheme(choice) {
+  const theme = THEME_CHOICES.includes(choice) ? choice : "system";
+  if (theme === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  for (const button of document.querySelectorAll("[data-theme-choice]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.themeChoice === theme));
+  }
+}
+
+for (const button of document.querySelectorAll("[data-theme-choice]")) {
+  button.addEventListener("click", async () => {
+    applyTheme(button.dataset.themeChoice);
+    try {
+      await chrome.storage.local.set({ theme: button.dataset.themeChoice });
+    } catch {
+      // Non-fatal: the choice just will not persist
+    }
+  });
+}
 
 // Boot
 $("extVersionLabel").textContent = `v${chrome.runtime.getManifest().version}`;

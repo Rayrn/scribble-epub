@@ -32,7 +32,7 @@ On every push to `main` (or manual `workflow_dispatch`), `.github/workflows/rele
 
 ## Where to start
 
-- Header control: `#updateExtBtn` (**Update**) in `extension/sidepanel.html`.
+- Control: `#updateExtBtn` (**Check for update**, shown as **Update vX.Y.Z** when a newer build exists) on the Options tab in `extension/sidepanel.html`.
 - CI workflow: `.github/workflows/release.yml`.
 
 ## Dependencies
