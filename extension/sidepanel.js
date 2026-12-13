@@ -487,10 +487,10 @@ function updateVolumePreviewHint() {
   // land up to a few chapters past it, so the reason follows the count and never calls it a limit.
   // Positions past the chapters actually selected are ignored by the run, so they do not count.
   const hasEditedSplits = (getManualVolumeBreaks(chapters, { quiet: true }) || []).length > 0;
-  const reason = hasEditedSplits
-    ? "split where you set"
-    : volCount === 0
-      ? "every selected chapter is skipped"
+  const reason = volCount === 0
+    ? "every selected chapter is skipped"
+    : hasEditedSplits
+      ? "split where you set"
       : volCount === 1
         ? `fits in one EPUB (target ${chunkSize} chapters each)`
         : `${chapters} chapters at a target of ${chunkSize} per EPUB`;

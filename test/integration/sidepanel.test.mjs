@@ -2335,4 +2335,9 @@ test("the plan hint treats the per-EPUB size as a target, not a cap", async () =
   state.skippedChapterUrls = new Set(state.tocEntries.map((entry) => entry.url));
   internals.renderSkippedChapterList();
   assert.match(byId("volumePreviewHint").textContent, /^0 EPUBs \(Ch\. 1–30\) · every selected chapter is skipped · /);
+
+  // An edited split must not hide that nothing will be produced.
+  byId("volumeBreaksInput").value = "10";
+  internals.renderSkippedChapterList();
+  assert.match(byId("volumePreviewHint").textContent, /^0 EPUBs \(Ch\. 1–30\) · every selected chapter is skipped · /);
 });
