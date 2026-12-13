@@ -140,6 +140,21 @@ test("volume suggestions prefer nearby interludes and chapter-number resets", ()
   ]);
 });
 
+test("automatic splits keep a new book start out of the preceding EPUB", () => {
+  const chapters = Array.from({ length: 125 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
+  chapters[78] = { title: "Chapter Seventy-Nine: Previous Book Finale" };
+  chapters[79] = { title: "Chapter One – New Book" };
+
+  const suggestions = discoverVolumeBoundarySuggestions(chapters, { chunkSize: 100 });
+  const volumes = chunkChaptersIntoVolumes(chapters, { chunkSize: 100 });
+
+  assert.deepEqual(suggestions.map(({ afterIndex, type }) => ({ afterIndex, type })), [
+    { afterIndex: 79, type: "book" },
+  ]);
+  assert.deepEqual(volumes.map(({ chapters: volume }) => volume.length), [79, 46]);
+  assert.equal(volumes[1].chapters[0].title, "Chapter One – New Book");
+});
+
 test("manual volume breaks override automatic splits and retain every chapter", () => {
   const chapters = Array.from({ length: 24 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
   const volumes = chunkChaptersIntoVolumes(chapters, { chunkSize: 10, manualBreaks: [6, 15] });

@@ -1053,6 +1053,35 @@ test("repacking passes edited split positions to the volume chunker", async () =
   assert.deepEqual(Array.from(chunkOptions.manualBreaks), [6, 15]);
 });
 
+test("repacking a partial cache keeps only split positions within that cache", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const cachedChapters = Array.from({ length: 10 }, (_, index) => ({
+    seriesId: "411747",
+    chapterId: String(index + 1),
+    title: `Chapter ${index + 1}: Story`,
+    url: `https://www.scribblehub.com/read/story/chapter/${index + 1}/`,
+    rawContentHtml: `<p>Chapter ${index + 1}</p>`,
+  }));
+  let chunkOptions;
+  const { byId, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    cache: {
+      async getChaptersForSeries() { return cachedChapters; },
+      async countChaptersForSeries() { return cachedChapters.length; },
+    },
+    chunkChaptersIntoVolumes: (_chapters, options) => {
+      chunkOptions = options;
+      return [];
+    },
+  }));
+  byId("chunkSizeInput").value = "10";
+  byId("volumeBreaksInput").value = "6, 15";
+
+  await internals.handleRepackCached();
+
+  assert.deepEqual(Array.from(chunkOptions.manualBreaks), [6]);
+  assert.match(byId("statusBanner").textContent, /Re-packed 10 chapter/);
+});
+
 test("tab inspection stops after a background run restores its settings", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   let resolveCachedSeries;

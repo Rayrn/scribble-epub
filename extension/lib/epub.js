@@ -95,6 +95,14 @@ function getTitleBoundary(chapters, cutIndex) {
 function findSuggestedCut(chapters, target, window, startOffset = 0) {
   const minCut = Math.max(1, target - window);
   const maxCut = Math.min(chapters.length - 1, target + window);
+  // A reset to Chapter One starts a new book. Check the whole current volume
+  // before falling back to the narrow size window so its opening chapter is
+  // never put at the end of the preceding EPUB.
+  for (let cut = Math.max(1, startOffset + 1); cut <= maxCut; cut += 1) {
+    const boundary = getTitleBoundary(chapters, cut);
+    if (boundary?.type === "book") return { cut, ...boundary };
+  }
+
   const candidates = [];
   for (let cut = minCut; cut <= maxCut; cut += 1) {
     if (cut <= startOffset) continue;

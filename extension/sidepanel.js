@@ -346,7 +346,7 @@ function getCleanerOptions() {
   };
 }
 
-function getManualVolumeBreaks(maxChapters) {
+function getManualVolumeBreaks(maxChapters, { ignoreOutOfRange = false } = {}) {
   const raw = $("volumeBreaksInput").value.trim();
   if (!raw) return [];
   const parsed = raw.split(",").map((part) => Number(part.trim()));
@@ -354,7 +354,9 @@ function getManualVolumeBreaks(maxChapters) {
     showBanner("Volume split positions must be unique positive chapter counts separated by commas.", "error");
     return null;
   }
-  const breaks = [...parsed].sort((a, b) => a - b);
+  const breaks = [...parsed]
+    .filter((value) => !ignoreOutOfRange || value <= maxChapters)
+    .sort((a, b) => a - b);
   const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
   const maxSpan = chunkSize + getVolumeBoundaryWindow(chunkSize);
   if (breaks.some((value, index) => value > maxChapters || value - (breaks[index - 1] || 0) > maxSpan)) {
@@ -1442,7 +1444,9 @@ async function handleRepackCached() {
   const skippedCount = ordered.filter((chapter) => chapter.omitFromEpub).length;
 
   const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
-  const manualBreaks = getManualVolumeBreaks(ordered.length);
+  // Cached re-packs can contain only part of the selection that created these
+  // saved cuts. Keep cuts that still fit and ignore the stale remainder.
+  const manualBreaks = getManualVolumeBreaks(ordered.length, { ignoreOutOfRange: true });
   if (manualBreaks == null) return;
   const firstNum = extractChapterNumberFromTitle(ordered[0]?.title) || 1;
   const volumes = chunkChaptersIntoVolumes(ordered, {
