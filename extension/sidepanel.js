@@ -483,13 +483,16 @@ function updateVolumePreviewHint() {
   const { count: volCount, exact, chapters } = planVolumeCount(grabCount, chunkSize);
   const endNum = startNum + chapters - 1;
   const estMs = Math.max(0, chapters - 1) * (getDelaySeconds() * 1000 + 650) + 800;
-  // Say why the grab is one EPUB or several, so the per-EPUB limit is not a mystery.
+  // Say why the grab is one EPUB or several. The size is a target, not a cap: a title-aware cut can
+  // land up to a few chapters past it, so the reason follows the count and never calls it a limit.
   const hasEditedSplits = (getManualVolumeBreaks(getSelectionLimit(), { quiet: true }) || []).length > 0;
   const reason = hasEditedSplits
     ? "split where you set"
-    : chapters > chunkSize
-      ? `${chapters} chapters is over the ${chunkSize}-per-EPUB limit, so it splits`
-      : `within the ${chunkSize}-per-EPUB limit`;
+    : volCount === 0
+      ? "every selected chapter is skipped"
+      : volCount === 1
+        ? `fits in one EPUB (target ${chunkSize} chapters each)`
+        : `${chapters} chapters at a target of ${chunkSize} per EPUB`;
   $("volumePreviewHint").textContent = `${exact ? "" : "About "}${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}) · ${reason} · about ${formatDuration(estMs)} to fetch if nothing is cached`;
   // Only a count taken from the loaded chapter list matches what the run produces, so the
   // button stays generic and the summary says "about" until then.

@@ -721,7 +721,7 @@ test("side panel handles preference storage failures and keeps safe defaults", a
   await internals.savePrefs();
   internals.updateVolumePreviewHint();
   assert.equal(internals.state.running, false);
-  assert.match(byId("volumePreviewHint").textContent, /^About 1 EPUB \(Ch\. 1–100\) · within the 100-per-EPUB limit · about /);
+  assert.match(byId("volumePreviewHint").textContent, /^About 1 EPUB \(Ch\. 1–100\) · fits in one EPUB \(target 100 chapters each\) · about /);
 });
 
 test("side panel resolves and rejects browser download requests and clears local volumes", async () => {
@@ -2176,7 +2176,7 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   byId("chunkSizeInput").value = "10";
   internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
   assert.equal(byId("startRunBtn").textContent, "Download 3 EPUBs");
-  assert.match(byId("volumePreviewHint").textContent, /^3 EPUBs \(Ch\. 1–30\) · 30 chapters is over the 10-per-EPUB limit, so it splits · about .* to fetch if nothing is cached$/);
+  assert.match(byId("volumePreviewHint").textContent, /^3 EPUBs \(Ch\. 1–30\) · 30 chapters at a target of 10 per EPUB · about .* to fetch if nothing is cached$/);
   assert.match(byId("dockSummaryText").textContent, /^30 chapters → 3 EPUBs · /);
 
   byId("volumeBreaksInput").value = "30";
@@ -2194,6 +2194,7 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   state.skippedChapterUrls = new Set(state.tocEntries.map((entry) => entry.url));
   internals.renderSkippedChapterList();
   assert.equal(byId("startRunBtn").textContent, "Download 0 EPUBs");
+  assert.match(byId("volumePreviewHint").textContent, /· every selected chapter is skipped · /);
   assert.match(byId("dockSummaryText").textContent, /→ 0 EPUBs · /);
 
   // A loaded list shorter than the series can be continued past by the run, so the count is an estimate.
@@ -2218,7 +2219,7 @@ test("the exact count follows what the run selects: fewer chapters than asked, a
   internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
   // The default 100-chapter grab of a 30-chapter story only selects 30.
   assert.match(byId("dockSummaryText").textContent, /^30 chapters → 1 EPUB · /);
-  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · within the 100-per-EPUB limit · /);
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · fits in one EPUB \(target 100 chapters each\) · /);
 
   // Chapter 35 is past the list: the run clamps it, so the panel must not claim zero EPUBs.
   state.mode = "series";
@@ -2234,4 +2235,25 @@ test("Options is the visible panel in the page markup, so the updater works befo
   const hiddenInMarkup = (id) => new RegExp(`<[^>]*id="${id}"[^>]*\\shidden[\\s>]`).test(html);
   assert.equal(hiddenInMarkup("tabOptions"), false);
   for (const id of ["tabPlan", "tabSplits", "tabSkips", "panelTabs"]) assert.equal(hiddenInMarkup(id), true, id);
+});
+
+test("the plan hint treats the per-EPUB size as a target, not a cap", async () => {
+  const { byId, internals } = await loadSidePanel({ chunkChaptersIntoVolumes: realChunkChaptersIntoVolumes });
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.totalChapters = 105;
+  state.tocEntries = Array.from({ length: 105 }, (_, index) => ({
+    index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
+  }));
+  byId("totalToGrabInput").value = "105";
+  byId("chunkSizeInput").value = "100";
+  internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
+  // A title-aware cut can land past the target, so the wording follows the count and never says "limit".
+  const hint = byId("volumePreviewHint").textContent;
+  assert.match(hint, /^2 EPUBs \(Ch\. 1–105\) · 105 chapters at a target of 100 per EPUB · /);
+  assert.doesNotMatch(hint, /limit/);
+
+  byId("totalToGrabInput").value = "60";
+  internals.updateVolumePreviewHint();
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–60\) · fits in one EPUB \(target 100 chapters each\) · /);
 });
