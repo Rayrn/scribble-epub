@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { createLockManager } from "./fake-locks.mjs";
 import { discoverVolumeBoundarySuggestions, getVolumeBoundaryWindow } from "../../extension/lib/epub.js";
 import {
   MAX_CHAPTERS_PER_RUN,
@@ -66,7 +67,7 @@ function makeElement() {
   };
 }
 
-const RESULT_TYPES = new Set(["DOWNLOAD_RESULT", "UPDATE_LOCK_RESULT"]);
+const RESULT_TYPES = new Set(["DOWNLOAD_RESULT"]);
 
 // A stand-in for chrome.runtime messaging. `messages` records every request the panel sends;
 // `send` delivers a broadcast, or answers a request when given a *_RESULT with its requestId.
@@ -226,8 +227,10 @@ async function loadSidePanel(options = {}) {
     async fetchSeriesTocOldestFirst(...args) { return fetcherOptions.fetchSeriesTocOldestFirst?.(...args) ?? []; }
     async clearNavigationHeaders(...args) { return fetcherOptions.clearNavigationHeaders?.(...args); }
   }
+  const locks = options.locks || createLockManager();
   const sandbox = {
     chrome,
+    navigator: { locks },
     document,
     window: {
       location: { href: "chrome-extension://test/sidepanel.html" },
@@ -276,13 +279,13 @@ async function loadSidePanel(options = {}) {
       handleLoadFullToc, launchBackgroundRun, handleRepackCached,
       saveSkippedChapterUrls, resetSkippedChapterSelectionForStoryChange, autoDiscoverVolumeBoundaries,
       clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
-      requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
+      requestBackgroundDownload, requestOperationLock, releaseOperationLock,
       applyRemoteRunStatus, restoreRunnerContext, buildBackgroundRunConfig,
       renderVolumesList, savePrefs, updateVolumePreviewHint,
       getCachedChapterStartNumber, showBanner,
     };
   })()`, sandbox, { filename: fileURLToPath(sourceUrl) });
-  return { port, byId, chrome, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
+  return { port, byId, chrome, locks, chips, cache, fetcherOptions, savedPrefs, createdElements, revokedUrls, windowListeners, internals };
 }
 
 function seriesPageOptions(seriesUrl, overrides = {}) {
@@ -317,12 +320,15 @@ function seriesPageOptions(seriesUrl, overrides = {}) {
 }
 
 async function runTocLoadWithGrantedOperationLock(panel) {
-  const loading = panel.internals.handleLoadFullToc();
-  await new Promise((resolve) => setImmediate(resolve));
-  const request = panel.port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
-  assert.ok(request, "TOC loading should reserve the shared operation lock");
-  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: request.requestId, acquired: true });
-  await loading;
+  let lockHeldDuringLoad = false;
+  const fetchToc = panel.fetcherOptions.fetchSeriesTocOldestFirst;
+  panel.fetcherOptions.fetchSeriesTocOldestFirst = async (...args) => {
+    lockHeldDuringLoad = panel.locks.held.has("scribble-epub-operation");
+    return fetchToc ? fetchToc(...args) : [];
+  };
+  await panel.internals.handleLoadFullToc();
+  assert.ok(lockHeldDuringLoad, "TOC loading should hold the shared operation lock");
+  assert.equal(panel.locks.held.size, 0, "TOC loading should release the shared operation lock");
 }
 
 test("side panel entry point connects to the worker and renders background progress", async () => {
@@ -354,98 +360,34 @@ test("side panel entry point connects to the worker and renders background progr
   assert.equal(byId("startRunBtn").disabled, true);
 });
 
-test("side panel honors the shared update lock and releases it on a no-update result", async () => {
-  const { port, byId } = await loadSidePanel();
-  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: true });
-  assert.equal(byId("startRunBtn").disabled, true);
-  assert.equal(byId("updateExtBtn").disabled, true);
-
-  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: false });
-  assert.equal(byId("startRunBtn").disabled, false);
-
-  const clickUpdate = byId("updateExtBtn").listeners.get("click")[0];
-  const update = clickUpdate({ shiftKey: false });
-  const lockRequest = port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
-  assert.ok(lockRequest);
-  port.send({
-    type: "UPDATE_LOCK_RESULT",
-    requestId: lockRequest.requestId,
-    acquired: true,
-  });
-  await update;
-
-  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
-  assert.equal(byId("startRunBtn").disabled, false);
-});
-
-test("closing the side panel releases an abandoned update lock", async () => {
-  const { port, windowListeners, internals } = await loadSidePanel();
-  const request = internals.requestExtensionUpdateLock();
-  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
-  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
-  await request;
-
-  windowListeners.get("pagehide")();
-
-  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
-});
-
-test("closing the side panel keeps the update lock during extension file writes", async () => {
+test("side panel takes the shared operation lock for an update and releases it on a no-update result", async () => {
+  let lockHeldDuringCheck = false;
   const panel = await loadSidePanel({
-    checkLatestRelease: async () => ({ latestVersion: "0.1.21", updateAvailable: true }),
-    downloadAndInstallLatestUpdate: async ({ onStatus }) => onStatus("Writing v0.1.21 files…"),
-  });
-  const update = panel.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
-  await new Promise((resolve) => setImmediate(resolve));
-  const lockRequest = panel.port.messages.find((message) => message.type === "UPDATE_LOCK_START");
-  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
-  await update;
-
-  panel.windowListeners.get("pagehide")();
-
-  assert.equal(panel.port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId), false);
-  panel.internals.releaseExtensionUpdateLock();
-});
-
-test("update locks renew while active, expire in other panels, and queue their release", async () => {
-  const timers = [];
-  const { byId, port, internals } = await loadSidePanel({
-    setTimeout(callback, delay) {
-      const timer = { callback, delay, cleared: false };
-      timers.push(timer);
-      return timer;
+    checkLatestRelease: async () => {
+      lockHeldDuringCheck = panel.locks.held.has("scribble-epub-operation");
+      return { latestVersion: "0.1.20", currentVersion: "0.1.20", updateAvailable: false };
     },
-    clearTimeout(timer) { timer.cleared = true; },
   });
-  const request = internals.requestExtensionUpdateLock();
-  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
-  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
-  await request;
+  await panel.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
 
-  const renewalTimer = timers.find((timer) => timer.delay === 60_000 && !timer.cleared);
-  assert.ok(renewalTimer);
-  renewalTimer.callback();
-  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_RENEW" && message.lockId === lockRequest.lockId));
-
-  port.send({ type: "UPDATE_LOCK_STATUS", inProgress: true, expiresAt: Date.now() + 1000 });
-  const expiryTimer = timers.find((timer) => timer.delay === 1000 && !timer.cleared);
-  assert.ok(expiryTimer);
-  assert.equal(byId("startRunBtn").disabled, true);
-  expiryTimer.callback();
-  assert.equal(byId("startRunBtn").disabled, false);
-
-  internals.releaseExtensionUpdateLock();
-  assert.ok(port.messages.some((message) => message.type === "UPDATE_LOCK_END" && message.lockId === lockRequest.lockId));
+  assert.equal(lockHeldDuringCheck, true);
+  assert.equal(panel.locks.held.size, 0);
+  assert.match(panel.byId("statusBanner").textContent, /Up to date/);
+  assert.equal(panel.byId("startRunBtn").disabled, false);
 });
+test("an operation lock held elsewhere refuses a second holder until it is released", async () => {
+  const { internals, locks } = await loadSidePanel();
+  assert.deepEqual(JSON.parse(JSON.stringify(await internals.requestOperationLock())), { acquired: true });
+  const refused = await internals.requestOperationLock();
+  assert.equal(refused.acquired, false);
+  assert.match(refused.message, /in progress/);
 
-test("an unavailable worker rejects an update-lock request instead of acquiring it later", async () => {
-  const { chrome, internals } = await loadSidePanel();
-  chrome.runtime.sendMessage = async () => { throw new Error("Could not establish connection."); };
-
-  await assert.rejects(internals.requestExtensionUpdateLock(), /Could not establish connection/);
-  assert.equal(internals.state.running, false);
+  internals.releaseOperationLock();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(locks.held.size, 0);
+  assert.equal((await internals.requestOperationLock()).acquired, true);
+  internals.releaseOperationLock();
 });
-
 test("Stop asks the background to stop a remote run", async () => {
   const { byId, port, internals } = await loadSidePanel();
   internals.applyRemoteRunStatus({ running: true, context: { state: { seriesId: "123" } } });
@@ -844,7 +786,7 @@ test("side panel cover handling is optional and ignores fetch failures", async (
 test("manual URLs, custom starts, grab presets, and setting changes update the panel state", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   const fetched = [];
-  const { port, byId, chips, internals } = await loadSidePanel(seriesPageOptions(seriesUrl, {
+  const { port, byId, chips, internals, locks } = await loadSidePanel(seriesPageOptions(seriesUrl, {
     grabPresets: ["100", "all"],
     fetcher: {
       async fetchDocument(url, options) { fetched.push({ url, options }); return { html: "manual" }; },
@@ -857,15 +799,10 @@ test("manual URLs, custom starts, grab presets, and setting changes update the p
   assert.match(byId("statusBanner").textContent, /valid scribblehub.com/);
 
   byId("manualUrlInput").value = seriesUrl;
-  const manualLoad = byId("loadManualUrlBtn").listeners.get("click")[0]();
-  await new Promise((resolve) => setImmediate(resolve));
-  const lockRequest = port.messages.find((message) => message.type === "UPDATE_LOCK_START");
-  assert.ok(lockRequest);
-  port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, lockId: lockRequest.lockId, acquired: true });
-  await manualLoad;
+  await byId("loadManualUrlBtn").listeners.get("click")[0]();
   assert.equal(fetched[0].url, seriesUrl);
   assert.equal(fetched[0].options.skipRateLimit, true);
-  assert.equal(port.messages.some((message) => message.type === "UPDATE_LOCK_END"), true);
+  assert.equal(locks.held.size, 0);
   assert.equal(internals.state.mode, "series");
 
   byId("toggleCustomUrlBtn").listeners.get("click")[0]();
@@ -1345,7 +1282,7 @@ test("TOC cleanup failure still releases the shared operation lock and restores 
 
   assert.match(panel.byId("statusBanner").textContent, /Could not clear temporary navigation headers/);
   assert.equal(panel.byId("loadFullTocBtn").disabled, false);
-  assert.ok(panel.port.messages.some((message) => message.type === "UPDATE_LOCK_END"));
+  assert.equal(panel.locks.held.size, 0);
 });
 
 test("remote story context cannot replace the selected story during a local TOC load", async () => {
@@ -1469,11 +1406,7 @@ test("discovery actions load the chapter list when needed without moving the sta
   const { byId, internals } = panel;
   internals.setStartPoint({ url: entries[2].url, label: "Chapter 3", startNumber: 3 });
 
-  const finding = byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
-  await new Promise((resolve) => setImmediate(resolve));
-  const request = panel.port.messages.findLast((message) => message.type === "UPDATE_LOCK_START");
-  panel.port.send({ type: "UPDATE_LOCK_RESULT", requestId: request.requestId, acquired: true });
-  await finding;
+  await byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
 
   assert.equal(tocLoads, 1);
   assert.equal(internals.state.startUrl, entries[2].url);
@@ -1591,36 +1524,27 @@ test("extension update handles a denied lock and an explicit force install", asy
   const denied = await loadSidePanel({
     checkLatestRelease: async () => assert.fail("Must not check releases without the lock"),
   });
-  const deniedClick = denied.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
-  await new Promise((resolve) => setImmediate(resolve));
-  const deniedRequest = denied.port.messages.find((message) => message.type === "UPDATE_LOCK_START");
-  denied.port.send({ type: "UPDATE_LOCK_RESULT", requestId: deniedRequest.requestId, acquired: false, message: "Busy" });
-  await deniedClick;
-  assert.equal(denied.byId("statusBanner").textContent, "Busy");
+  // Another context (for example, the runner) holds the lock.
+  denied.locks.held.add("scribble-epub-operation");
+  await denied.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
+  assert.match(denied.byId("statusBanner").textContent, /in progress/);
 
   let installOptions;
   const install = await loadSidePanel({
     checkLatestRelease: async () => ({ latestVersion: "0.2.0", currentVersion: "0.1.20", updateAvailable: true }),
     downloadAndInstallLatestUpdate: async (options) => { installOptions = options; },
   });
-  const installClick = install.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: true });
-  await new Promise((resolve) => setImmediate(resolve));
-  const lockRequest = install.port.messages.find((message) => message.type === "UPDATE_LOCK_START");
-  install.port.send({ type: "UPDATE_LOCK_RESULT", requestId: lockRequest.requestId, acquired: true });
-  await installClick;
+  await install.byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: true });
   assert.equal(installOptions.forcePickFolder, true);
   assert.equal(typeof installOptions.onStatus, "function");
 });
 
-test("a worker that stops answering rejects pending download and update-lock requests", async () => {
+test("a worker that stops answering rejects a pending download request", async () => {
   const { internals, port } = await loadSidePanel();
   const download = internals.requestBackgroundDownload("blob:pending", "pending.epub");
-  const lock = internals.requestExtensionUpdateLock();
   port.onDisconnect.emit();
   await assert.rejects(download, /Receiving end does not exist/);
-  await assert.rejects(lock, /Receiving end does not exist/);
 });
-
 test("wait countdown callback shows a formatted delay and hides at zero", async () => {
   const { byId, internals } = await loadSidePanel();
   const countdown = byId("waitCountdownText");

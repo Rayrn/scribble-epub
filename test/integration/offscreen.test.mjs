@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { createLockManager } from "./fake-locks.mjs";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -26,8 +27,10 @@ async function loadOffscreen(options = {}) {
   } };
   const sourceUrl = new URL("../../extension/offscreen.js", import.meta.url);
   const source = fs.readFileSync(sourceUrl, "utf8").replace(/^import .*;\s*$/gm, "");
+  const locks = options.locks || createLockManager();
   const sandbox = {
     chrome,
+    navigator: { locks },
     URL: {
       createObjectURL: () => "blob:generated-epub",
       revokeObjectURL: (url) => revoked.push(url),
@@ -42,14 +45,17 @@ async function loadOffscreen(options = {}) {
   };
   vm.runInNewContext(source, sandbox, { filename: fileURLToPath(sourceUrl) });
 
-  /** Deliver a message as chrome.runtime would, returning the reply or undefined when unanswered. */
+  /** Deliver a message as chrome.runtime would; resolves to the reply, or undefined when unanswered. */
   function ask(message) {
-    let reply;
-    for (const listener of listeners) listener(message, {}, (response) => { reply = response; });
-    return reply === undefined ? undefined : JSON.parse(JSON.stringify(reply));
+    return new Promise((resolve) => {
+      for (const listener of listeners) {
+        const answersLater = listener(message, {}, (response) => resolve(JSON.parse(JSON.stringify(response))));
+        if (answersLater !== true) resolve(undefined);
+      }
+    });
   }
   const statuses = () => sent.filter((message) => message.type === "RUNNER_STATUS").map(({ status }) => status);
-  return { ask, sent, downloads, revoked, intervals, statuses };
+  return { ask, sent, downloads, revoked, intervals, statuses, locks };
 }
 
 test("the runner runs a job, requests browser downloads, and clears generated volumes", async () => {
@@ -66,7 +72,7 @@ test("the runner runs a job, requests browser downloads, and clears generated vo
   });
 
   const config = { state: { seriesId: "123", title: "Example" }, startNumber: 1 };
-  const reply = ask({ type: "RUNNER_START", config });
+  const reply = await ask({ type: "RUNNER_START", config });
   assert.equal(reply.ok, true);
   assert.equal(reply.status.running, true);
   await settle();
@@ -75,7 +81,7 @@ test("the runner runs a job, requests browser downloads, and clears generated vo
   assert.equal(typeof context.runId, "string");
   assert.deepEqual(context.state, config.state);
   assert.equal(context.startNumber, 1);
-  assert.equal(ask({ type: "RUNNER_GET_STATUS" }).running, true);
+  assert.equal((await ask({ type: "RUNNER_GET_STATUS" })).running, true);
 
   const [download] = downloads;
   assert.equal(download.message.url, "blob:generated-epub");
@@ -83,14 +89,14 @@ test("the runner runs a job, requests browser downloads, and clears generated vo
   download.resolve({ downloadId: 42 });
   await settle();
 
-  assert.deepEqual(ask({ type: "RUNNER_CLEAR_VOLUMES" }), { ok: true });
+  assert.deepEqual(await ask({ type: "RUNNER_CLEAR_VOLUMES" }), { ok: true });
   assert.deepEqual(revoked, ["blob:generated-epub"]);
   assert.equal(statuses().at(-1).volumes.length, 0);
   releaseRun();
   await settle();
   assert.equal(statuses().at(-1).running, false);
   assert.equal(sent.at(-1).type, "RUNNER_IDLE");
-  assert.equal(ask({ type: "RUNNER_GET_STATUS" }).running, false);
+  assert.equal((await ask({ type: "RUNNER_GET_STATUS" })).running, false);
 });
 
 test("the runner refuses a second start, and Stop aborts the active run", async () => {
@@ -101,18 +107,42 @@ test("the runner refuses a second start, and Stop aborts the active run", async 
       await new Promise(() => {});
     },
   });
-  ask({ type: "RUNNER_START", config: {} });
-  assert.deepEqual(ask({ type: "RUNNER_START", config: { duplicate: true } }), {
+  await ask({ type: "RUNNER_START", config: {} });
+  assert.deepEqual(await ask({ type: "RUNNER_START", config: { duplicate: true } }), {
     error: "A background download is already running.",
   });
-  assert.deepEqual(ask({ type: "RUNNER_STOP" }), { ok: true });
+  assert.deepEqual(await ask({ type: "RUNNER_STOP" }), { ok: true });
   assert.equal(receivedSignal.aborted, true);
+});
+
+test("the runner holds the operation lock for a run and refuses to start while it is held elsewhere", async () => {
+  let finishRun;
+  const { ask, locks, sent, statuses } = await loadOffscreen({
+    runDownloadJob: () => new Promise((resolve) => { finishRun = resolve; }),
+  });
+  const started = await ask({ type: "RUNNER_START", config: {} });
+  assert.equal(started.ok, true);
+  assert.equal(locks.held.has("scribble-epub-operation"), true);
+  finishRun();
+  await settle();
+  await settle();
+  assert.equal(locks.held.size, 0);
+  assert.equal(statuses().at(-1).running, false);
+
+  locks.held.add("scribble-epub-operation");
+  const refused = await ask({ type: "RUNNER_START", config: {} });
+  assert.match(refused.error, /in progress/);
+  assert.equal(sent.at(-1).type, "RUNNER_IDLE");
+  locks.held.delete("scribble-epub-operation");
+  // The refused start leaves the runner free for the next one.
+  const retried = await ask({ type: "RUNNER_START", config: {} });
+  assert.equal(retried.ok, true);
 });
 
 test("the runner leaves other messages for the service worker to answer", async () => {
   const { ask } = await loadOffscreen();
   for (const type of ["START_RUN", "STOP_RUN", "DOWNLOAD", "UPDATE_LOCK_START", "RUNNER_STATUS"]) {
-    assert.equal(ask({ type }), undefined);
+    assert.equal(await ask({ type }), undefined);
   }
 });
 
@@ -120,7 +150,7 @@ test("a failed browser download ends the run", async () => {
   const { ask, downloads, statuses } = await loadOffscreen({
     runDownloadJob: async (_config, { onVolume }) => onVolume(new Uint8Array([1]), "failed.epub"),
   });
-  ask({ type: "RUNNER_START", config: {} });
+  await ask({ type: "RUNNER_START", config: {} });
   await settle();
   downloads[0].resolve({ error: "The user cancelled the download." });
   await settle();
@@ -135,9 +165,9 @@ test("stopping during a browser download cancels it when the download ID arrives
       await downloadResult;
     },
   });
-  ask({ type: "RUNNER_START", config: {} });
+  await ask({ type: "RUNNER_START", config: {} });
   await settle();
-  ask({ type: "RUNNER_STOP" });
+  await ask({ type: "RUNNER_STOP" });
   downloads[0].resolve({ downloadId: 91 });
   await assert.rejects(downloadResult, { name: "AbortError" });
   await settle();
@@ -150,7 +180,7 @@ test("a failed run is published as idle even when nobody is listening", async ()
     noListeners: true,
     runDownloadJob: async () => { throw new Error("job failed"); },
   });
-  ask({ type: "RUNNER_START", config: {} });
+  await ask({ type: "RUNNER_START", config: {} });
   await settle();
   assert.equal(statuses().at(-1).running, false);
 });
@@ -163,7 +193,7 @@ test("the runner reports itself idle periodically so the worker can close it", a
   intervals[0].callback();
   assert.equal(sent.at(-1).type, "RUNNER_IDLE");
 
-  ask({ type: "RUNNER_START", config: {} });
+  await ask({ type: "RUNNER_START", config: {} });
   const sentBefore = sent.length;
   intervals[0].callback();
   assert.equal(sent.slice(sentBefore).some((message) => message.type === "RUNNER_IDLE"), false);

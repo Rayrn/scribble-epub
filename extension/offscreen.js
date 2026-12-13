@@ -5,6 +5,8 @@
 import { runDownloadJob } from "./lib/run-controller.js";
 
 const IDLE_REPORT_MS = 30000;
+// Held for a whole run; side panels take it for updates and chapter-list loads.
+const OPERATION_LOCK = "scribble-epub-operation";
 
 let activeController = null;
 let activeStatus = { running: false, volumes: [] };
@@ -27,14 +29,26 @@ function publishStatus(status = {}) {
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   switch (message?.type) {
-    case "RUNNER_START":
+    case "RUNNER_START": {
       if (activeController) {
         sendResponse({ error: "A background download is already running." });
-      } else {
-        start(message.config || {});
-        sendResponse({ ok: true, status: activeStatus });
+        return false;
       }
-      return false;
+      const controller = new AbortController();
+      activeController = controller;
+      navigator.locks.request(OPERATION_LOCK, { ifAvailable: true }, (lock) => {
+        if (!lock) {
+          activeController = null;
+          sendResponse({ error: "An update or chapter-list load is in progress. Try again when it finishes." });
+          notify({ type: "RUNNER_IDLE" });
+          return undefined;
+        }
+        const run = start(message.config || {}, controller);
+        sendResponse({ ok: true, status: activeStatus });
+        return run;
+      });
+      return true;
+    }
     case "RUNNER_STOP":
       activeController?.abort();
       sendResponse({ ok: true });
@@ -63,9 +77,7 @@ async function download(url, filename, signal) {
   return result?.downloadId;
 }
 
-async function start(config) {
-  const controller = new AbortController();
-  activeController = controller;
+async function start(config, controller) {
   activeStatus = {
     running: true,
     countText: "0 / Preparing…",

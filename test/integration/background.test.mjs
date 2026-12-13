@@ -142,14 +142,9 @@ async function until(predicate) {
   assert.fail("Condition was not reached in time");
 }
 
-const lockStatuses = (harness) => harness.broadcasts.filter((message) => message.type === "UPDATE_LOCK_STATUS");
-
-test("install and startup initialise the side panel, remove stale rules, clear locks, and set the idle badge", async () => {
+test("install and startup initialise the side panel, remove stale rules, and set the idle badge", async () => {
   const harness = createBackgroundHarness();
-  harness.values.extensionUpdateLock = { id: "stale", expiresAt: Date.now() + 60_000 };
-
   harness.runtimeInstalled.emit();
-  await until(() => harness.values.extensionUpdateLock === null);
   harness.runtimeStartup.emit();
   await until(() => harness.panelBehaviorCalls.length === 2 && harness.sessionRuleCalls.length === 2);
 
@@ -285,106 +280,6 @@ test("Stop cancels a start that is still waiting for the runner, and stops a run
   const idle = createBackgroundHarness();
   assert.deepEqual(await idle.invoke({ type: "STOP_RUN" }), { ok: true });
   assert.equal(idle.runnerMessages.length, 0);
-});
-
-test("an extension update lock blocks starting a download until it is released", async () => {
-  const harness = createBackgroundHarness();
-  assert.deepEqual(await harness.invoke({ type: "UPDATE_LOCK_START", lockId: "update-a" }), { acquired: true });
-  assert.equal(lockStatuses(harness).at(-1).inProgress, true);
-
-  assert.deepEqual(await harness.invoke({ type: "START_RUN", config: startConfig }), {
-    error: "An extension update is in progress.",
-  });
-  assert.equal(harness.createCalls.length, 0);
-
-  await harness.invoke({ type: "UPDATE_LOCK_END", lockId: "update-a" });
-  assert.equal(lockStatuses(harness).at(-1).inProgress, false);
-  assert.deepEqual(await harness.invoke({ type: "START_RUN", config: startConfig }), { ok: true });
-});
-
-test("an update cannot start while a download is running or starting", async () => {
-  let running = true;
-  const harness = createBackgroundHarness({ runner: (message) => (message.type === "RUNNER_GET_STATUS" ? { running } : undefined) });
-  harness.setDocumentOpen(true);
-  assert.deepEqual(await harness.invoke({ type: "UPDATE_LOCK_START", lockId: "update-a" }), {
-    acquired: false, message: "Wait for the current download to finish before updating.",
-  });
-  running = false;
-  assert.deepEqual(await harness.invoke({ type: "UPDATE_LOCK_START", lockId: "update-a" }), { acquired: true });
-  await harness.invoke({ type: "UPDATE_LOCK_END", lockId: "update-a" });
-
-  // A start still contacting the runner also holds off updates, because both are serialised.
-  const start = harness.invoke({ type: "START_RUN", config: startConfig });
-  const lock = harness.invoke({ type: "UPDATE_LOCK_START", lockId: "update-b" });
-  await harness.invoke({ type: "STOP_RUN" });
-  assert.deepEqual(await start, { cancelled: true });
-  assert.deepEqual(await lock, { acquired: true });
-});
-
-test("a later stale update-lock restoration cannot overwrite an acquired lock", async () => {
-  let lockReads = 0;
-  const harness = createBackgroundHarness({
-    storageGet: async (key, values) => {
-      if (key === "extensionUpdateLock") {
-        lockReads += 1;
-        if (lockReads > 1) return { extensionUpdateLock: null };
-      }
-      return { [key]: values[key] };
-    },
-  });
-  assert.deepEqual(await harness.invoke({ type: "UPDATE_LOCK_START", lockId: "update-a" }), { acquired: true });
-  assert.deepEqual(await harness.invoke({ type: "UPDATE_LOCK_START", lockId: "update-b" }), {
-    acquired: false, message: "An extension update is already in progress.",
-  });
-  assert.equal(lockReads, 1);
-  assert.equal(harness.values.extensionUpdateLock.id, "update-a");
-});
-
-test("update locks renew during long operations and release waits for lock restoration", async () => {
-  let finishRead;
-  let now = Date.now();
-  const readGate = new Promise((resolve) => { finishRead = resolve; });
-  const harness = createBackgroundHarness({
-    now: () => now,
-    storageGet: async (key, values) => {
-      await readGate;
-      return { [key]: values[key] };
-    },
-  });
-  harness.values.extensionUpdateLock = { id: "lease", expiresAt: now + 120_000 };
-  const release = harness.invoke({ type: "UPDATE_LOCK_END", lockId: "lease" });
-  finishRead();
-  await release;
-  assert.equal(harness.values.extensionUpdateLock, null);
-
-  await harness.invoke({ type: "UPDATE_LOCK_START", lockId: "lease" });
-  const initialExpiry = harness.values.extensionUpdateLock.expiresAt;
-  now += 1;
-  assert.equal(await harness.invoke({ type: "UPDATE_LOCK_RENEW", lockId: "lease" }), true);
-  assert.ok(harness.values.extensionUpdateLock.expiresAt > initialExpiry);
-  assert.ok(lockStatuses(harness).at(-1).expiresAt > initialExpiry);
-  assert.equal(await harness.invoke({ type: "UPDATE_LOCK_RENEW", lockId: "other" }), false);
-});
-
-test("an expired update lock is cleared and reported after worker restoration", async () => {
-  const harness = createBackgroundHarness();
-  harness.values.extensionUpdateLock = { id: "abandoned", expiresAt: Date.now() - 1 };
-  assert.deepEqual(await harness.invoke({ type: "UPDATE_LOCK_STATUS_REQUEST" }), {
-    type: "UPDATE_LOCK_STATUS", inProgress: false, expiresAt: null,
-  });
-  assert.equal(harness.values.extensionUpdateLock, null);
-});
-
-test("an update lock that expires after restoration no longer blocks a run", async () => {
-  let now = 10_000;
-  const harness = createBackgroundHarness({ now: () => now });
-  harness.values.extensionUpdateLock = { id: "abandoned", expiresAt: now + 100 };
-  assert.equal((await harness.invoke({ type: "UPDATE_LOCK_STATUS_REQUEST" })).inProgress, true);
-
-  now += 101;
-  assert.deepEqual(await harness.invoke({ type: "START_RUN", config: startConfig }), { ok: true });
-  assert.equal(harness.values.extensionUpdateLock, null);
-  assert.equal(lockStatuses(harness).at(-1).inProgress, false);
 });
 
 test("downloads return browser IDs, report failures, and can be cancelled", async () => {

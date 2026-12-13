@@ -44,6 +44,8 @@ const RUN_STATE_KEYS = [
   "tocEntries", "startBySeriesIndex", "startUrl", "startLabel", "grabAllRemaining",
 ];
 const SKIPPED_CHAPTERS_STORAGE_KEY = "skippedChapterUrlsBySeries";
+const OPERATION_LOCK = "scribble-epub-operation";
+const OPERATION_BUSY_MESSAGE = "Another download, update or chapter-list load is in progress. Try again when it finishes.";
 const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:${encodeURIComponent(seriesId)}`;
 // Every story's saved skip selection, loaded at boot and kept current from storage changes.
 const savedSkipSelections = new Map();
@@ -51,10 +53,7 @@ let startingRun = false;
 let runnerStatus = null;
 let tabInspectionGeneration = 0;
 let backgroundVolumeSignature = null;
-let remoteUpdateInProgress = false;
-let extensionUpdateLockId = null;
-let updateLockRenewalTimer = null;
-let remoteUpdateExpiryTimer = null;
+let releaseHeldOperationLock = null;
 let runnerVolumeClear = Promise.resolve();
 
 /** Send a request to the service worker or runner, turning an `{ error }` reply into a rejection. */
@@ -64,45 +63,14 @@ async function request(message) {
   return result;
 }
 
-function applyUpdateLockStatus(message) {
-  remoteUpdateInProgress = Boolean(message?.inProgress);
-  if (remoteUpdateExpiryTimer !== null) clearTimeout(remoteUpdateExpiryTimer);
-  remoteUpdateExpiryTimer = null;
-  if (remoteUpdateInProgress && Number.isFinite(message.expiresAt)) {
-    remoteUpdateExpiryTimer = setTimeout(() => {
-      remoteUpdateInProgress = false;
-      remoteUpdateExpiryTimer = null;
-      syncUpdateButtonDisabledState();
-    }, Math.max(0, message.expiresAt - Date.now()));
-    remoteUpdateExpiryTimer?.unref?.();
-  }
-  syncUpdateButtonDisabledState();
-}
-
-// Status updates broadcast by the runner and the service worker. Never answer here:
-// requests are answered by the runner or the service worker.
+// Status broadcast by the runner. Never answer here: the runner or the service worker does.
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === "RUNNER_STATUS") applyRemoteRunStatus(message.status);
-  else if (message?.type === "UPDATE_LOCK_STATUS") applyUpdateLockStatus(message);
 });
-
-function scheduleUpdateLockRenewal() {
-  if (updateLockRenewalTimer !== null) clearTimeout(updateLockRenewalTimer);
-  if (!extensionUpdateLockId) return;
-  updateLockRenewalTimer = setTimeout(() => {
-    updateLockRenewalTimer = null;
-    if (!extensionUpdateLockId) return;
-    chrome.runtime.sendMessage({ type: "UPDATE_LOCK_RENEW", lockId: extensionUpdateLockId }).catch(() => {});
-    scheduleUpdateLockRenewal();
-  }, 60_000);
-  updateLockRenewalTimer?.unref?.();
-}
 
 // No runner answers when none is open, which means nothing is running.
 chrome.runtime.sendMessage({ type: "RUNNER_GET_STATUS" })
   .then((status) => applyRemoteRunStatus(status || { running: false }), () => applyRemoteRunStatus({ running: false }));
-chrome.runtime.sendMessage({ type: "UPDATE_LOCK_STATUS_REQUEST" })
-  .then(applyUpdateLockStatus, () => {});
 
 const cache = new ChapterCache();
 const fetcher = new ScribbleFetcher({
@@ -151,35 +119,37 @@ const state = {
 };
 
 let updateInProgress = false;
-let preserveUpdateLockOnHide = false;
-
-window.addEventListener("pagehide", () => {
-  if (!preserveUpdateLockOnHide) releaseExtensionUpdateLock();
-});
 
 function syncUpdateButtonDisabledState() {
-  const canStart = canStartBackgroundRun(state.running || startingRun, updateInProgress || remoteUpdateInProgress);
+  const canStart = canStartBackgroundRun(state.running || startingRun, updateInProgress);
   $("updateExtBtn").disabled = !canStart;
   $("startRunBtn").disabled = !canStart;
   $("loadManualUrlBtn").disabled = !canStart;
 }
 
-async function requestExtensionUpdateLock() {
-  const lockId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const result = await request({ type: "UPDATE_LOCK_START", lockId });
-  if (result?.acquired) {
-    extensionUpdateLockId = lockId;
-    scheduleUpdateLockRenewal();
-  }
-  return result || { acquired: false };
+/**
+ * Take the extension-wide operation lock without waiting. The background runner holds it for a
+ * whole run, so downloads, updates and chapter-list loads never overlap. Chrome releases it if
+ * this panel closes.
+ */
+function requestOperationLock() {
+  return new Promise((resolve, reject) => {
+    navigator.locks.request(OPERATION_LOCK, { ifAvailable: true }, (lock) => {
+      if (!lock) {
+        resolve({ acquired: false, message: OPERATION_BUSY_MESSAGE });
+        return undefined;
+      }
+      return new Promise((release) => {
+        releaseHeldOperationLock = release;
+        resolve({ acquired: true });
+      });
+    }).catch(reject);
+  });
 }
 
-function releaseExtensionUpdateLock() {
-  if (!extensionUpdateLockId) return;
-  if (updateLockRenewalTimer !== null) clearTimeout(updateLockRenewalTimer);
-  updateLockRenewalTimer = null;
-  chrome.runtime.sendMessage({ type: "UPDATE_LOCK_END", lockId: extensionUpdateLockId }).catch(() => {});
-  extensionUpdateLockId = null;
+function releaseOperationLock() {
+  releaseHeldOperationLock?.();
+  releaseHeldOperationLock = null;
 }
 
 function applyRemoteRunStatus(status) {
@@ -360,7 +330,7 @@ async function ensureTocLoaded() {
     showBanner("Open the story's series page (or a chapter linked to it) so its chapter list can be loaded.", "info");
     return false;
   }
-  if (state.running || updateInProgress || remoteUpdateInProgress) {
+  if (state.running || updateInProgress) {
     showBanner("Wait for the current download or update to finish before loading the chapter list.", "info");
     return false;
   }
@@ -1303,12 +1273,12 @@ async function launchBackgroundRun() {
  * Resolves true once the list is loaded.
  */
 async function handleLoadFullToc({ keepStartPoint = false } = {}) {
-  if (state.running || updateInProgress || remoteUpdateInProgress || !state.seriesUrl) return false;
+  if (state.running || updateInProgress || !state.seriesUrl) return false;
   updateInProgress = true;
   syncUpdateButtonDisabledState();
   let operationLockAcquired = false;
   try {
-    const lock = await requestExtensionUpdateLock();
+    const lock = await requestOperationLock();
     if (!lock.acquired) {
       showBanner(lock.message || "Another operation is already running.", "info");
       return false;
@@ -1403,7 +1373,7 @@ async function handleLoadFullToc({ keepStartPoint = false } = {}) {
       $("progressPanel").hidden = true;
     }
     refreshCacheBadges().catch((err) => showBanner(`Could not refresh cached chapter controls: ${err.message}`, "error"));
-    releaseExtensionUpdateLock();
+    releaseOperationLock();
     updateInProgress = false;
     syncUpdateButtonDisabledState();
   }
@@ -1471,14 +1441,13 @@ async function handleRepackCached() {
 $("detectTabBtn").addEventListener("click", () => detectActiveTab({ silentIfNonScribble: false }));
 
 $("updateExtBtn").addEventListener("click", async (event) => {
-  if (!canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress)) return;
+  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
   const btn = $("updateExtBtn");
   updateInProgress = true;
-  preserveUpdateLockOnHide = false;
   syncUpdateButtonDisabledState();
   let installationScheduled = false;
   try {
-    const lock = await requestExtensionUpdateLock();
+    const lock = await requestOperationLock();
     if (!lock.acquired) {
       showBanner(lock.message || "The extension cannot be updated while another operation is active.", "info");
       return;
@@ -1500,10 +1469,7 @@ $("updateExtBtn").addEventListener("click", async (event) => {
     }
     await downloadAndInstallLatestUpdate({
       forcePickFolder: event.shiftKey,
-      onStatus: (msg) => {
-        if (msg.startsWith("Writing v")) preserveUpdateLockOnHide = true;
-        showBanner(msg, "info");
-      },
+      onStatus: (msg) => showBanner(msg, "info"),
     });
     installationScheduled = true;
   } catch (err) {
@@ -1512,8 +1478,7 @@ $("updateExtBtn").addEventListener("click", async (event) => {
     }
   } finally {
     if (!installationScheduled) {
-      preserveUpdateLockOnHide = false;
-      releaseExtensionUpdateLock();
+      releaseOperationLock();
       updateInProgress = false;
       syncUpdateButtonDisabledState();
     }
@@ -1521,7 +1486,7 @@ $("updateExtBtn").addEventListener("click", async (event) => {
 });
 
 $("loadManualUrlBtn").addEventListener("click", async () => {
-  if (!canStartBackgroundRun(state.running, updateInProgress || remoteUpdateInProgress)) return;
+  if (!canStartBackgroundRun(state.running, updateInProgress)) return;
   const url = $("manualUrlInput").value.trim();
   const info = classifyScribbleUrl(url);
   if (info.kind === "other") {
@@ -1532,7 +1497,7 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
   syncUpdateButtonDisabledState();
   let operationLockAcquired = false;
   try {
-    const lock = await requestExtensionUpdateLock();
+    const lock = await requestOperationLock();
     if (!lock.acquired) {
       showBanner(lock.message || "Another operation is already running.", "info");
       return;
@@ -1551,7 +1516,7 @@ $("loadManualUrlBtn").addEventListener("click", async () => {
       } catch (err) {
         showBanner(`Could not clear temporary navigation headers: ${err.message}`, "error");
       }
-      releaseExtensionUpdateLock();
+      releaseOperationLock();
     }
     updateInProgress = false;
     syncUpdateButtonDisabledState();

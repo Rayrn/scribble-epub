@@ -8,7 +8,7 @@ The extension uses vanilla ES modules and native Web Streams compression, with t
 
 | Module | Responsibility |
 | --- | --- |
-| `extension/background.js` | Service worker that opens the Side Panel, opens and closes the offscreen runner, guards runs against extension updates, owns privileged browser API calls, and sets the toolbar run badge. |
+| `extension/background.js` | Service worker that opens the Side Panel, opens and closes the offscreen runner, owns privileged browser API calls, and sets the toolbar run badge. |
 | `extension/offscreen.html` / `extension/offscreen.js` | Standalone Offscreen API entry point that runs downloads and answers status, stop, and volume-clearing requests. |
 | `extension/sidepanel.js` | Side Panel UI for story selection, run settings, status, cache management, and re-packing cached chapters. |
 | `extension/lib/run-controller.js` | Single chapter-fetch, cache, progress, and EPUB-generation pipeline used by the offscreen runner. |
@@ -46,6 +46,7 @@ flowchart TD
 
 - **Offscreen run lifetime:** The Side Panel sends settings to the service worker, which opens a standalone Offscreen API document and hands the run to it. The document invokes the one `run-controller.js` pipeline without loading Side Panel UI code. Closing the Side Panel therefore leaves an active run intact; reopening it asks the runner for its current status, and the service worker marks the toolbar icon with `RUN` while work continues.
 - **One owner for run state:** The offscreen runner holds the run's status, settings, and generated EPUB links in memory and is the only place they live. The Side Panel and service worker talk to it with one-shot `chrome.runtime.sendMessage` requests and receive its status broadcasts, so nothing has to be mirrored, persisted, or replayed when the service worker restarts. When it is idle, the runner reports so periodically, and the service worker closes it once no Side Panel is open.
+- **One operation at a time:** Background runs, chapter-list loads, manual URL loads, and extension updates share one Web Lock (`scribble-epub-operation`), because they share the scoped request headers and Scribble Hub's rate limit. The runner holds it for a whole run, and each Side Panel operation takes it without waiting, so a second operation is refused with a message instead of queueing. Chrome releases the lock when its holder closes, so a closed panel or runner can never leave it stuck.
 - **Single browser API owner:** The service worker performs downloads, cookie synchronisation, and `declarativeNetRequest` updates for both visible and offscreen fetches because Chrome exposes only `runtime` messaging APIs inside Offscreen documents.
 - **Run boundary:** Closing the Side Panel is safe, while closing Chrome or reloading the extension ends the in-memory run. Fetched chapters remain in `IndexedDB` and can be selected again after reopening.
 - **Scoped `declarativeNetRequest` headers:** Fetching from `chrome-extension://<id>` normally omits `Referer` and sets cross-site `Sec-Fetch-*` headers, which Scribble Hub's Cloudflare rules block with `403`. `ScribbleFetcher` attaches chained `Referer` and same-origin navigation headers scoped strictly via `initiatorDomains` so normal tab browsing is untouched.
@@ -59,7 +60,7 @@ flowchart TD
 <summary>Source Map</summary>
 
 - [extension/manifest.json](../../extension/manifest.json) - Manifest V3 permissions, host permissions, and Side Panel registration.
-- [extension/background.js](../../extension/background.js) - Offscreen document lifecycle, update guard, service-worker API bridge, toolbar badge, and downloads.
+- [extension/background.js](../../extension/background.js) - Offscreen document lifecycle, service-worker API bridge, toolbar badge, and downloads.
 - [extension/offscreen.html](../../extension/offscreen.html) - Static entry point required by the Offscreen API.
 - [extension/offscreen.js](../../extension/offscreen.js) - Offscreen runner, its run status, and its message handlers.
 - [extension/lib/run-controller.js](../../extension/lib/run-controller.js) - UI-independent chapter fetch and EPUB job pipeline.
