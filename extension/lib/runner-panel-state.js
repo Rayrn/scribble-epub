@@ -39,8 +39,8 @@ export function resetRunnerSeriesState(state) {
   state.newestCachedChapter = null;
 }
 
-export function applyCachedSeriesIfCurrent(state, seriesId, selectedSeriesId, cachedSeries) {
-  if (!cachedSeries || selectedSeriesId !== seriesId) return false;
+function applyCachedSeries(state, cachedSeries) {
+  if (!cachedSeries) return;
   if (!state.title && cachedSeries.title) state.title = cachedSeries.title;
   if ((!state.author || state.author === "Unknown Author") && cachedSeries.author) {
     state.author = cachedSeries.author;
@@ -56,7 +56,6 @@ export function applyCachedSeriesIfCurrent(state, seriesId, selectedSeriesId, ca
   if (state.tocEntries.length === 0 && cachedSeries.tocEntries?.length > 0) {
     state.tocEntries = cachedSeries.tocEntries;
   }
-  return true;
 }
 
 export async function hydrateCachedSeriesState(state, seriesId, {
@@ -74,7 +73,7 @@ export async function hydrateCachedSeriesState(state, seriesId, {
     return { applied: false, chapter: null };
   }
 
-  applyCachedSeriesIfCurrent(state, seriesId, seriesId, cachedSeries);
+  applyCachedSeries(state, cachedSeries);
   const newest = applyNewestCachedChapterIfCurrent(state, seriesId, seriesId, chapters);
   return { applied: true, chapter: newest.chapter };
 }

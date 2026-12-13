@@ -163,6 +163,16 @@ test("manual volume breaks override automatic splits and retain every chapter", 
   assert.deepEqual(volumes.flatMap(({ chapters: volume }) => volume), chapters);
 });
 
+test("edited splits may be any distance apart and positions past the list are ignored", () => {
+  const chapters = Array.from({ length: 60 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
+
+  const farApart = chunkChaptersIntoVolumes(chapters, { chunkSize: 10, manualBreaks: [35] });
+  assert.deepEqual(farApart.map(({ chapters: volume }) => volume.length), [35, 10, 10, 5]);
+
+  const pastEnd = chunkChaptersIntoVolumes(chapters.slice(0, 25), { chunkSize: 10, manualBreaks: [40] });
+  assert.deepEqual(pastEnd.map(({ chapters: volume }) => volume.length), [10, 10, 5]);
+});
+
 test("automatic boundaries do not split a final remainder shorter than the target", () => {
   const chapters = Array.from({ length: 95 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
   chapters[90] = { title: "Interlude – Late Story" };
@@ -171,6 +181,33 @@ test("automatic boundaries do not split a final remainder shorter than the targe
 
   assert.deepEqual(volumes.map(({ chapters: volume }) => volume.length), [95]);
 });
+
+const automaticBoundaryLayouts = [
+  { name: "plain titles", count: 250, chunkSize: 100, titles: {}, expectedCuts: [100, 200] },
+  { name: "an interlude near the target", count: 250, chunkSize: 100, titles: { 97: "Interlude – Royalty" }, expectedCuts: [97, 197] },
+  { name: "a book reset inside the volume", count: 250, chunkSize: 100, titles: { 60: "Chapter One – New Book" }, expectedCuts: [60, 160] },
+  { name: "a book reset near the end", count: 230, chunkSize: 100, titles: { 199: "Chapter One – New Book" }, expectedCuts: [100, 199] },
+  { name: "an interlude in a short remainder", count: 95, chunkSize: 100, titles: { 90: "Interlude – Late Story" }, expectedCuts: [] },
+  { name: "exactly one volume", count: 100, chunkSize: 100, titles: {}, expectedCuts: [] },
+  { name: "one chapter over a volume", count: 101, chunkSize: 100, titles: {}, expectedCuts: [100] },
+  { name: "a chunk of one", count: 5, chunkSize: 1, titles: {}, expectedCuts: [1, 2, 3, 4] },
+  { name: "an unusable chunk size", count: 7, chunkSize: 0, titles: {}, expectedCuts: [] },
+];
+
+for (const { name, count, chunkSize, titles, expectedCuts } of automaticBoundaryLayouts) {
+  test(`automatic cuts with ${name} are fixed and shared by suggestions and chunking`, () => {
+    const chapters = Array.from({ length: count }, (_, index) => ({ title: titles[index] || `Chapter ${index + 1}: Story` }));
+
+    const suggested = discoverVolumeBoundarySuggestions(chapters, { chunkSize }).map(({ afterIndex }) => afterIndex);
+    const sizes = chunkChaptersIntoVolumes(chapters, { chunkSize }).map(({ chapters: volume }) => volume.length);
+    const cuts = sizes.slice(0, -1).map((size, index) => sizes.slice(0, index + 1).reduce((sum, n) => sum + n, 0));
+
+    // Suggestions and chunking share their cut logic, so agreeing is not enough: pin the cuts too.
+    assert.deepEqual(suggested, expectedCuts);
+    assert.deepEqual(cuts, expectedCuts);
+    assert.equal(sizes.reduce((sum, n) => sum + n, 0), count);
+  });
+}
 
 test("EPUB output omits selected chapters from its spine and navigation", async () => {
   const bytes = await buildEpubBytes({

@@ -1,16 +1,17 @@
+/**
+ * Offscreen runner: owns the background run and its status. Side panels and the service worker
+ * ask it directly with one-shot messages, so its state never needs mirroring or restoring.
+ */
 import { runDownloadJob } from "./lib/run-controller.js";
 
-let port;
-let portReady = false;
+const IDLE_REPORT_MS = 30000;
+// Held for a whole run; side panels take it for updates and chapter-list loads.
+const OPERATION_LOCK = "scribble-epub-operation";
+
 let activeController = null;
-let closing = false;
-let reconnectTimer = null;
-const requestPrefix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-let requestId = 0;
 let activeStatus = { running: false, volumes: [] };
-const pendingDownloads = new Map();
-const abandonedDownloadIds = new Set();
-const queuedMessages = [];
+// Download requests the service worker has not answered yet.
+let pendingDownloads = 0;
 
 function createAbortError() {
   const error = new Error("Aborted");
@@ -18,120 +19,85 @@ function createAbortError() {
   return error;
 }
 
-function connect() {
-  if (closing) return;
-  if (reconnectTimer !== null) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  port = chrome.runtime.connect({ name: "background-runner" });
-  portReady = true;
-  port.onMessage.addListener((message) => {
-    if (message?.type === "DOWNLOAD_RESULT") {
-      const pending = pendingDownloads.get(message.requestId);
-      if (!pending) {
-        if (abandonedDownloadIds.delete(message.requestId) && Number.isInteger(message.downloadId)) {
-          send({ type: "CANCEL_DOWNLOAD", downloadId: message.downloadId }, true);
-        }
-        return;
-      }
-      pendingDownloads.delete(message.requestId);
-      clearTimeout(pending.timeout);
-      if (message.error) pending.reject(new Error(message.error));
-      else pending.resolve(message.downloadId);
-    } else if (message?.type === "GET_RUNNER_STATUS") {
-      publishStatus();
-    } else if (message?.type === "START_RUN") {
-      start(message.config, message.context);
-    } else if (message?.type === "STOP_RUN") {
-      activeController?.abort();
-    } else if (message?.type === "CLEAR_VOLUMES") {
-      clearVolumes();
-    }
-  });
-  port.onDisconnect.addListener(() => {
-    portReady = false;
-    scheduleReconnect();
-  });
-  while (portReady && queuedMessages.length) {
-    try {
-      port.postMessage(queuedMessages[0]);
-      queuedMessages.shift();
-    } catch {
-      portReady = false;
-      scheduleReconnect();
-    }
-  }
-}
-
-function send(message, queue = false) {
-  if (!portReady) {
-    if (queue) queuedMessages.push(message);
-    return false;
-  }
-  try {
-    port.postMessage(message);
-    return true;
-  } catch {
-    portReady = false;
-    if (queue) queuedMessages.push(message);
-    scheduleReconnect();
-    return false;
-  }
-}
-
-function scheduleReconnect() {
-  if (closing || reconnectTimer !== null) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, 250);
+/** Send a one-way message; nobody may be listening (for example, no side panel is open). */
+function notify(message) {
+  chrome.runtime.sendMessage(message).catch(() => {});
 }
 
 function publishStatus(status = {}) {
   activeStatus = { ...activeStatus, ...status };
-  send({ type: "RUNNER_STATUS", status: activeStatus });
+  notify({ type: "RUNNER_STATUS", status: activeStatus });
 }
 
-async function download(url, filename, saveAs = false, signal) {
-  const id = `${requestPrefix}-${++requestId}`;
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(createAbortError());
-      return;
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  switch (message?.type) {
+    case "RUNNER_START": {
+      if (activeController) {
+        sendResponse({ error: "A background download is already running." });
+        return false;
+      }
+      const controller = new AbortController();
+      activeController = controller;
+      navigator.locks.request(OPERATION_LOCK, { ifAvailable: true }, (lock) => {
+        if (!lock) {
+          activeController = null;
+          sendResponse({ error: "An update or chapter-list load is in progress. Try again when it finishes." });
+          notify({ type: "RUNNER_IDLE" });
+          return undefined;
+        }
+        const run = start(message.config || {}, controller);
+        sendResponse({ ok: true, status: activeStatus });
+        return run;
+      });
+      return true;
     }
-    const abandon = () => {
-      const pending = pendingDownloads.get(id);
-      if (!pending) return;
-      pendingDownloads.delete(id);
-      clearTimeout(pending.timeout);
-      const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
-      if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
-      else abandonedDownloadIds.add(id);
-      reject(createAbortError());
-    };
-    const timeout = setTimeout(() => {
-      if (!pendingDownloads.has(id)) return;
-      pendingDownloads.delete(id);
-      signal?.removeEventListener("abort", abandon);
-      const queuedIndex = queuedMessages.findIndex((message) => message.type === "DOWNLOAD" && message.requestId === id);
-      if (queuedIndex >= 0) queuedMessages.splice(queuedIndex, 1);
-      else abandonedDownloadIds.add(id);
-      reject(new Error("The browser download request timed out."));
-    }, 120000);
-    pendingDownloads.set(id, {
-      resolve: (downloadId) => { signal?.removeEventListener("abort", abandon); resolve(downloadId); },
-      reject: (error) => { signal?.removeEventListener("abort", abandon); reject(error); },
-      timeout,
-    });
-    signal?.addEventListener("abort", abandon, { once: true });
-    if (!send({ type: "DOWNLOAD", requestId: id, url, filename, saveAs }, true)) return;
+    case "RUNNER_STOP":
+      activeController?.abort();
+      sendResponse({ ok: true });
+      return false;
+    case "RUNNER_GET_STATUS":
+      sendResponse({ ...activeStatus, downloadsPending: pendingDownloads > 0 });
+      return false;
+    case "RUNNER_CLEAR_VOLUMES":
+      clearVolumes();
+      sendResponse({ ok: true });
+      return false;
+    default:
+      return false;
+  }
+});
+
+/** Ask the service worker to download an EPUB, cancelling it if the run stopped meanwhile. */
+async function download(url, filename, signal) {
+  if (signal.aborted) throw createAbortError();
+  pendingDownloads += 1;
+  const request = chrome.runtime.sendMessage({ type: "DOWNLOAD", url, filename, saveAs: false });
+  // A download ID that arrives after Stop is cancelled rather than left running. This document
+  // must stay open until then, so it reports itself idle only once every request has settled.
+  request.then((result) => {
+    if (signal.aborted && Number.isInteger(result?.downloadId)) {
+      notify({ type: "CANCEL_DOWNLOAD", downloadId: result.downloadId });
+    }
+  }, () => {}).finally(() => {
+    pendingDownloads -= 1;
+    if (!activeController && pendingDownloads === 0) notify({ type: "RUNNER_IDLE" });
   });
+  // Stop ends the run at once instead of waiting for the browser to answer.
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(createAbortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([request, aborted]);
+    if (result?.error) throw new Error(result.error);
+    return result?.downloadId;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
-async function start(config, context) {
-  if (activeController) return;
-  activeController = new AbortController();
+async function start(config, controller) {
   activeStatus = {
     running: true,
     countText: "0 / Preparing…",
@@ -143,18 +109,18 @@ async function start(config, context) {
     banner: "",
     bannerKind: "info",
     volumes: activeStatus.volumes || [],
-    context,
+    context: { runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`, ...config },
   };
   publishStatus();
   try {
     await runDownloadJob(config, {
-      signal: activeController.signal,
+      signal: controller.signal,
       onStatus: (status) => publishStatus(status),
       onVolume: async (bytes, filename) => {
         const blobUrl = URL.createObjectURL(new Blob([bytes], { type: "application/epub+zip" }));
         activeStatus.volumes = [...(activeStatus.volumes || []), { filename, url: blobUrl }];
         publishStatus();
-        await download(blobUrl, filename, false, activeController.signal);
+        await download(blobUrl, filename, controller.signal);
       },
     });
   } catch {
@@ -162,6 +128,7 @@ async function start(config, context) {
   } finally {
     activeController = null;
     publishStatus({ running: false, waitVisible: false, wait: "" });
+    if (pendingDownloads === 0) notify({ type: "RUNNER_IDLE" });
   }
 }
 
@@ -169,17 +136,9 @@ function clearVolumes() {
   for (const volume of activeStatus.volumes || []) URL.revokeObjectURL(volume.url);
   activeStatus.volumes = [];
   publishStatus();
-  send({ type: "VOLUMES_CLEARED" }, true);
 }
 
-window.addEventListener("pagehide", () => {
-  closing = true;
-  for (const pending of pendingDownloads.values()) {
-    clearTimeout(pending.timeout);
-    pending.reject(new Error("The background download runner closed."));
-  }
-  pendingDownloads.clear();
-  abandonedDownloadIds.clear();
-});
-
-connect();
+// While idle, remind the service worker so it can close this document once no panel needs it.
+setInterval(() => {
+  if (!activeController && pendingDownloads === 0) notify({ type: "RUNNER_IDLE" });
+}, IDLE_REPORT_MS);

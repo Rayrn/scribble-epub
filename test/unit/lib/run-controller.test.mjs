@@ -144,8 +144,12 @@ test("title lookahead honours an edited split and keeps announcement selections 
     ...entry,
     rawContentHtml: "<p>" + entry.title + "</p>",
   }]));
+  let chaptersRead = 0;
   class CacheMock {
-    async getChapterByUrl(url) { return cachedChapters.get(url) || null; }
+    async getChapterByUrl(url) {
+      chaptersRead += 1;
+      return cachedChapters.get(url) || null;
+    }
     async getNextUrlMapForSeries() { return new Map(); }
   }
   class FetcherMock {
@@ -155,6 +159,8 @@ test("title lookahead honours an edited split and keeps announcement selections 
 
   const runWithBreaks = async (manualBreaks) => {
     const emittedTitles = [];
+    const chaptersReadAtEmit = [];
+    chaptersRead = 0;
     const result = await runDownloadJob({
       state: {
         mode: "series",
@@ -181,11 +187,12 @@ test("title lookahead honours an edited split and keeps announcement selections 
         ScribbleFetcher: FetcherMock,
         buildEpubBytes: async ({ chapters }) => {
           emittedTitles.push(chapters.map(({ title }) => title));
+          chaptersReadAtEmit.push(chaptersRead);
           return new Uint8Array([1]);
         },
       },
     });
-    return { emittedTitles, result };
+    return { emittedTitles, chaptersReadAtEmit, result };
   };
 
   const automatic = await runWithBreaks([]);
@@ -220,6 +227,23 @@ test("title lookahead honours an edited split and keeps announcement selections 
     ],
   ]);
   assert.deepEqual(edited.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 2 });
+
+  // An edited split further away than the chunk size plus its window holds back title lookahead.
+  const farSplit = await runWithBreaks([18]);
+  assert.deepEqual(farSplit.emittedTitles.map((titles) => titles.length), [17, 2]);
+  assert.deepEqual(farSplit.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 2 });
+
+  // A split past the end of the complete chapter list can never be reached, so it must not hold
+  // back automatic splitting: the first EPUB still arrives mid-run.
+  const pastEnd = await runWithBreaks([25]);
+  assert.deepEqual(pastEnd.emittedTitles, automatic.emittedTitles);
+  assert.ok(pastEnd.chaptersReadAtEmit[0] < 20, `first EPUB after ${pastEnd.chaptersReadAtEmit[0]} chapters`);
+  assert.deepEqual(pastEnd.chaptersReadAtEmit, automatic.chaptersReadAtEmit);
+
+  // A split exactly at the end is kept, as in the chunker and re-pack: everything before it is one volume.
+  const atEnd = await runWithBreaks([20]);
+  assert.deepEqual(atEnd.emittedTitles.map((titles) => titles.length), [19]);
+  assert.deepEqual(atEnd.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 1 });
 });
 
 test("a skipped TOC chapter stays omitted when its cache URL differs", async () => {
