@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,7 +37,6 @@ jobs:
       - name: Package version-stamped extension zip
         id: pkg
         env:
-          RUN_NUM: ${{ github.run_number }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -48,7 +49,18 @@ jobs:
             const mfPath = "dist/extension/manifest.json";
             const mf = JSON.parse(fs.readFileSync(mfPath, "utf8"));
             const parts = String(mf.version || "0.1.0").split(".");
-            const nextVer = `${parts[0] || 0}.${parts[1] || 1}.${process.env.RUN_NUM}`;
+            const major = parts[0] || "0";
+            const minor = parts[1] || "1";
+            // Patch = one more than the highest released vMAJOR.MINOR.* tag, or 0 for a new minor.
+            // The release-main concurrency group serialises runs, so two runs cannot pick the same patch.
+            const tagPattern = new RegExp(`^v${major}\\.${minor}\\.(\\d+)$`);
+            const patches = require("child_process")
+              .execFileSync("git", ["tag", "--list", `v${major}.${minor}.*`], { encoding: "utf8" })
+              .split("\n")
+              .map((tag) => tagPattern.exec(tag))
+              .filter(Boolean)
+              .map((match) => Number(match[1]));
+            const nextVer = `${major}.${minor}.${patches.length ? Math.max(...patches) + 1 : 0}`;
             mf.version = nextVer;
             fs.writeFileSync(mfPath, JSON.stringify(mf, null, 2) + "\n");
             fs.writeFileSync(
