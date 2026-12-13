@@ -1334,10 +1334,13 @@ async function launchBackgroundRun() {
   const config = JSON.parse(JSON.stringify(buildBackgroundRunConfig()));
   const seriesId = config.state.seriesId;
   const selectionRevision = skippedChapterSelectionRevision;
+  const manualBreaksInput = $("volumeBreaksInput").value;
   await savePrefs();
   if (!canStartBackgroundRun(state.running, updateInProgress)) return;
-  if (state.seriesId !== seriesId || skippedChapterSelectionRevision !== selectionRevision) {
-    showBanner("The story or skipped chapters changed while preparing the download. Review the selection and start again.", "info");
+  if (state.seriesId !== seriesId || skippedChapterSelectionRevision !== selectionRevision ||
+      JSON.stringify(buildBackgroundRunConfig()) !== JSON.stringify(config) ||
+      $("volumeBreaksInput").value !== manualBreaksInput) {
+    showBanner("The story or run settings changed while preparing the download. Review the selection and start again.", "info");
     return;
   }
   $("startRunBtn").disabled = true;
@@ -1453,7 +1456,20 @@ async function handleLoadFullToc() {
 
 async function handleRepackCached() {
   if (!state.seriesId || state.running) return;
-  const cachedChapters = await cache.getChaptersForSeries(state.seriesId);
+  const seriesId = state.seriesId;
+  const selectionRevision = skippedChapterSelectionRevision;
+  const runConfig = JSON.stringify(buildBackgroundRunConfig());
+  const manualBreaksInput = $("volumeBreaksInput").value;
+  const selectionIsCurrent = () => state.seriesId === seriesId &&
+    skippedChapterSelectionRevision === selectionRevision &&
+    JSON.stringify(buildBackgroundRunConfig()) === runConfig &&
+    $("volumeBreaksInput").value === manualBreaksInput &&
+    !state.running && !runnerStatus?.running && !updateInProgress;
+  const cachedChapters = await cache.getChaptersForSeries(seriesId);
+  if (!selectionIsCurrent()) {
+    showBanner("The story or run settings changed while cached chapters were loading. Review the selection and re-pack again.", "info");
+    return;
+  }
   if (cachedChapters.length === 0) {
     showBanner("No cached chapters found for this series yet.", "error");
     return;
@@ -1494,6 +1510,10 @@ async function handleRepackCached() {
   });
 
   const coverAsset = await maybeFetchCoverBytes(null);
+  if (!selectionIsCurrent()) {
+    showBanner("The story or run settings changed while preparing the EPUBs. Review the selection and re-pack again.", "info");
+    return;
+  }
   let emittedVolumes = 0;
   for (const vol of volumes) {
     if (await emitVolume(vol, coverAsset)) emittedVolumes += 1;

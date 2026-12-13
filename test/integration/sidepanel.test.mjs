@@ -1143,6 +1143,63 @@ test("starting a run is cancelled if the story or skip selection changes while p
   assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
 });
 
+test("starting a run is cancelled if visible run settings change while preferences save", async () => {
+  let releaseSave;
+  const { port, byId, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  byId("chunkSizeInput").value = "25";
+  releaseSave();
+  await starting;
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  assert.match(byId("statusBanner").textContent, /run settings changed/);
+});
+
+test("repacking is cancelled if the selected story changes while its cache is loading", async () => {
+  let resolveCachedChapters;
+  let cacheReads = 0;
+  let chunkCalls = 0;
+  const panel = await loadSidePanel({
+    cache: {
+      getChaptersForSeries: () => cacheReads++ === 0
+        ? new Promise((resolve) => { resolveCachedChapters = resolve; })
+        : Promise.resolve([]),
+    },
+    chunkChaptersIntoVolumes: () => {
+      chunkCalls += 1;
+      return [];
+    },
+  });
+  panel.internals.state.seriesId = "series-a";
+  panel.internals.state.mode = "series";
+  panel.internals.state.title = "Story A";
+  panel.internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  panel.internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  const repacking = panel.internals.handleRepackCached();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  panel.internals.restoreRunnerContext({
+    state: { seriesId: "series-b", mode: "series", title: "Story B", tocEntries: [] },
+    skipUrls: ["/chapter/b"],
+  });
+  resolveCachedChapters([{
+    seriesId: "series-a", chapterId: "1", title: "Chapter 1",
+    url: "https://www.scribblehub.com/read/story-a/chapter/1/", rawContentHtml: "<p>A</p>",
+  }]);
+  await repacking;
+
+  assert.equal(chunkCalls, 0);
+  assert.match(panel.byId("statusBanner").textContent, /story or run settings changed/);
+});
+
 test("tab inspection stops after a background run restores its settings", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   let resolveCachedSeries;
