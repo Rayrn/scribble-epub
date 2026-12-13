@@ -295,21 +295,10 @@ export function parseSeriesDocument(doc, pageUrl) {
   }
 
   const pageTocEntries = parseTocEntriesFromDoc(doc, pageUrl);
-  // Only trust order="1" on page 1 when the list is complete or its first visible entry
-  // is explicitly titled Chapter 1. A paginated TOC can reuse page-relative order values.
-  const orderOneEntry = pageTocEntries.find((e) => e.order === 1);
-  if (
-    !firstChapterUrl &&
-    orderOneEntry &&
-    (pageTocEntries.length >= totalChapters || extractChapterNumberFromTitle(orderOneEntry.title) === 1)
-  ) {
-    firstChapterUrl = orderOneEntry.url;
-  } else if (
-    !firstChapterUrl &&
-    pageTocEntries.length > 0 &&
-    totalChapters &&
-    pageTocEntries.length >= totalChapters
-  ) {
+  // A partial newest-first TOC can begin with a new book's "Chapter One" and
+  // can reuse page-relative order values, so infer the series start only when
+  // the visible TOC is known to be complete.
+  if (!firstChapterUrl && totalChapters && pageTocEntries.length >= totalChapters) {
     const normalized = normalizeTocOldestFirst(pageTocEntries, null);
     firstChapterUrl = normalized[0]?.url || null;
   }

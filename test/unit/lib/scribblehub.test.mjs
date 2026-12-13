@@ -149,13 +149,25 @@ test("series parsing uses fallback metadata and removes collapsed description co
   assert.equal(series.author, "Unknown Author");
   assert.equal(series.totalChapters, 8);
   assert.equal(series.description, "A long description  with details");
-  assert.equal(series.firstChapterUrl, "https://www.scribblehub.com/read/411747-story/chapter/1/");
+  assert.equal(series.firstChapterUrl, null, "an incomplete TOC cannot establish the series' first chapter");
   assert.equal(series.continueChapterLabel, "Continue reading");
   assert.equal(series.genres.length, 0);
   const chapterPage = parseSeriesDocument(parseMiniHtml("<title>Story page</title>"),
     "https://www.scribblehub.com/read/411747-story/chapter/1/");
   assert.equal(chapterPage.seriesUrl, "https://www.scribblehub.com/read/411747-story/chapter/1/");
   assert.equal(chapterPage.title, "Story page");
+});
+
+test("series parsing does not infer the series start from a new book's Chapter One", () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const doc = parseMiniHtml(`<span class="cnt_toc">4</span><ol class="toc_ol">
+    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter One: New Book</a></li>
+    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter Eighty-Eight: Previous Book</a></li>
+  </ol>`);
+
+  const series = parseSeriesDocument(doc, seriesUrl);
+
+  assert.equal(series.firstChapterUrl, null);
 });
 
 test("chapter parsing falls back to headings and navigation text while skipping invalid targets", () => {
