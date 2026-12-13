@@ -210,7 +210,15 @@ export function normalizeTocOldestFirst(entries, firstChapterUrl = null) {
     }
   }
 
-  // 3. Compare chapter numbers in titles near the start vs end, or fallback to chapterId (WordPress post ID).
+  // Chapter IDs are WordPress post IDs and remain chronological when book chapter numbers reset.
+  const firstId = Number(deduped[0].chapterId);
+  const lastId = Number(deduped[deduped.length - 1].chapterId);
+  if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId) {
+    if (firstId > lastId) deduped.reverse();
+    return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
+  }
+
+  // 3. Fall back to chapter numbers in titles when chronological IDs are unavailable.
   const firstNum = extractChapterNumberFromTitle(deduped[0].title);
   const lastNum = extractChapterNumberFromTitle(deduped[deduped.length - 1].title);
   if (firstNum !== null && lastNum !== null && firstNum !== lastNum) {
@@ -218,12 +226,6 @@ export function normalizeTocOldestFirst(entries, firstChapterUrl = null) {
       deduped.reverse();
     }
     return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
-  }
-
-  const firstId = Number(deduped[0].chapterId);
-  const lastId = Number(deduped[deduped.length - 1].chapterId);
-  if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId > lastId) {
-    deduped.reverse();
   }
 
   return deduped.map((item, idx) => ({ ...item, index: idx + 1 }));
@@ -583,14 +585,16 @@ export class ScribbleFetcher {
     if (page1Entries.length >= 2) {
       const first = page1Entries[0];
       const last = page1Entries[page1Entries.length - 1];
-      const n1 = extractChapterNumberFromTitle(first.title);
-      const n2 = extractChapterNumberFromTitle(last.title);
-      if (n1 !== null && n2 !== null && n1 !== n2) {
-        isDescending = n1 > n2;
-      } else if (Number.isFinite(first.order) && Number.isFinite(last.order)) {
+      const firstId = Number(first.chapterId);
+      const lastId = Number(last.chapterId);
+      if (Number.isFinite(first.order) && Number.isFinite(last.order) && first.order !== last.order) {
         isDescending = first.order > last.order;
+      } else if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId) {
+        isDescending = firstId > lastId;
       } else {
-        isDescending = Number(first.chapterId) > Number(last.chapterId);
+        const n1 = extractChapterNumberFromTitle(first.title);
+        const n2 = extractChapterNumberFromTitle(last.title);
+        if (n1 !== null && n2 !== null && n1 !== n2) isDescending = n1 > n2;
       }
     }
 
