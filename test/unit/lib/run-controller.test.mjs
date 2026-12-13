@@ -130,6 +130,98 @@ test("skipped chapters remain cached but are omitted from EPUB output", async ()
   assert.deepEqual(result, { collectedCount: 2, packedCount: 1, omittedCount: 1, volumeCount: 1 });
 });
 
+test("title lookahead honours an edited split and keeps announcement selections omitted", async () => {
+  const tocEntries = Array.from({ length: 20 }, (_, index) => ({
+    index: index + 1,
+    title: "Chapter " + (index + 1) + ": Story",
+    url: "/chapter/" + (index + 1),
+    seriesId: "series-a",
+    chapterId: String(index + 1),
+  }));
+  tocEntries[3].title = "Announcement! Update";
+  tocEntries[9].title = "Interlude – At the Gate";
+  const cachedChapters = new Map(tocEntries.map((entry) => [entry.url, {
+    ...entry,
+    rawContentHtml: "<p>" + entry.title + "</p>",
+  }]));
+  class CacheMock {
+    async getChapterByUrl(url) { return cachedChapters.get(url) || null; }
+    async getNextUrlMapForSeries() { return new Map(); }
+  }
+  class FetcherMock {
+    constructor() {}
+    async clearNavigationHeaders() {}
+  }
+
+  const runWithBreaks = async (manualBreaks) => {
+    const emittedTitles = [];
+    const result = await runDownloadJob({
+      state: {
+        mode: "series",
+        seriesId: "series-a",
+        seriesUrl: "/series",
+        title: "Example",
+        author: "Author",
+        totalChapters: 20,
+        startBySeriesIndex: true,
+        startUrl: tocEntries[0].url,
+        tocEntries,
+        grabAllRemaining: false,
+      },
+      options: { includeCover: false },
+      startNumber: 1,
+      totalToGrab: 20,
+      chunkSize: 10,
+      delaySeconds: 0,
+      manualBreaks,
+      skipUrls: [tocEntries[3].url],
+    }, {
+      dependencies: {
+        ChapterCache: CacheMock,
+        ScribbleFetcher: FetcherMock,
+        buildEpubBytes: async ({ chapters }) => {
+          emittedTitles.push(chapters.map(({ title }) => title));
+          return new Uint8Array([1]);
+        },
+      },
+    });
+    return { emittedTitles, result };
+  };
+
+  const automatic = await runWithBreaks([]);
+  assert.deepEqual(automatic.emittedTitles, [
+    [
+      "Chapter 1: Story", "Chapter 2: Story", "Chapter 3: Story",
+      "Chapter 5: Story", "Chapter 6: Story", "Chapter 7: Story",
+      "Chapter 8: Story", "Chapter 9: Story",
+    ],
+    [
+      "Interlude – At the Gate", "Chapter 11: Story", "Chapter 12: Story",
+      "Chapter 13: Story", "Chapter 14: Story", "Chapter 15: Story",
+      "Chapter 16: Story", "Chapter 17: Story", "Chapter 18: Story",
+      "Chapter 19: Story",
+    ],
+    ["Chapter 20: Story"],
+  ]);
+  assert.deepEqual(automatic.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 3 });
+
+  const edited = await runWithBreaks([12]);
+  assert.deepEqual(edited.emittedTitles, [
+    [
+      "Chapter 1: Story", "Chapter 2: Story", "Chapter 3: Story",
+      "Chapter 5: Story", "Chapter 6: Story", "Chapter 7: Story",
+      "Chapter 8: Story", "Chapter 9: Story", "Interlude – At the Gate",
+      "Chapter 11: Story", "Chapter 12: Story",
+    ],
+    [
+      "Chapter 13: Story", "Chapter 14: Story", "Chapter 15: Story",
+      "Chapter 16: Story", "Chapter 17: Story", "Chapter 18: Story",
+      "Chapter 19: Story", "Chapter 20: Story",
+    ],
+  ]);
+  assert.deepEqual(edited.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 2 });
+});
+
 test("a skipped TOC chapter stays omitted when its cache URL differs", async () => {
   const cachedChapter = {
     seriesId: "series-a", chapterId: "2", title: "Announcement!", url: "/cached/chapter/2",

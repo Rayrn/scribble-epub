@@ -37,6 +37,7 @@ const pendingDownloads = new Map();
 const SKIPPED_CHAPTERS_STORAGE_KEY = "skippedChapterUrlsBySeries";
 const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:${encodeURIComponent(seriesId)}`;
 let skippedChapterSaveQueue = Promise.resolve();
+let skippedChapterSelectionRevision = 0;
 let downloadRequestId = 0;
 let runnerStatus = null;
 let tabInspectionGeneration = 0;
@@ -794,6 +795,7 @@ function restoreRunnerContext(context) {
     $("volumeBreaksInput").value = "";
     $("volumeBoundaryPreview").textContent = "";
     state.skippedChapterUrls = new Set();
+    markSkippedChapterSelectionChanged();
     $("tocPickerWrap").hidden = true;
   }
   for (const key of [
@@ -819,7 +821,10 @@ function restoreRunnerContext(context) {
       ? "Restored split positions for the active run."
       : "Automatic title-aware splitting is active for this run.";
   }
-  if (Array.isArray(context.skipUrls)) state.skippedChapterUrls = new Set(context.skipUrls);
+  if (Array.isArray(context.skipUrls)) {
+    state.skippedChapterUrls = new Set(context.skipUrls);
+    markSkippedChapterSelectionChanged();
+  }
   renderSkippedChapterList();
   if (Number.isFinite(context.delaySeconds)) $("delaySecondsInput").value = context.delaySeconds;
   if (context.options) {
@@ -891,12 +896,18 @@ function renderTocDropdown(filterText = "") {
 
 async function loadSkippedChapterUrls(seriesId, inspectionGeneration = null) {
   const key = skippedChapterStorageKey(seriesId);
+  const selectionRevision = skippedChapterSelectionRevision;
   const stored = await chrome.storage.local.get(key);
   if (state.seriesId !== seriesId ||
+      selectionRevision !== skippedChapterSelectionRevision ||
       (inspectionGeneration !== null && !isCurrentIdleInspection(inspectionGeneration))) return false;
   state.skippedChapterUrls = new Set(Array.isArray(stored[key]) ? stored[key] : []);
   renderSkippedChapterList();
   return true;
+}
+
+function markSkippedChapterSelectionChanged() {
+  skippedChapterSelectionRevision += 1;
 }
 
 async function saveSkippedChapterUrls() {
@@ -1584,6 +1595,7 @@ $("skipChapterList").addEventListener("change", async (event) => {
   if (!checkbox) return;
   if (checkbox.checked) state.skippedChapterUrls.add(checkbox.dataset.chapterUrl);
   else state.skippedChapterUrls.delete(checkbox.dataset.chapterUrl);
+  markSkippedChapterSelectionChanged();
   await saveSkippedChapterUrls();
   $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
 });
@@ -1591,6 +1603,7 @@ $("skipChapterList").addEventListener("change", async (event) => {
 $("findAnnouncementChaptersBtn").addEventListener("click", async () => {
   const matches = state.tocEntries.filter((entry) => /\bannouncements?\b/i.test(entry.title));
   for (const entry of matches) state.skippedChapterUrls.add(entry.url);
+  if (matches.length) markSkippedChapterSelectionChanged();
   renderSkippedChapterList();
   await saveSkippedChapterUrls();
   showBanner(matches.length
@@ -1600,6 +1613,7 @@ $("findAnnouncementChaptersBtn").addEventListener("click", async () => {
 
 $("clearSkippedChaptersBtn").addEventListener("click", async () => {
   state.skippedChapterUrls.clear();
+  markSkippedChapterSelectionChanged();
   renderSkippedChapterList();
   await saveSkippedChapterUrls();
 });

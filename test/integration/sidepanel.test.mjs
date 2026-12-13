@@ -1321,6 +1321,31 @@ test("skip selections load only for the currently selected series", async () => 
   assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/b"]);
 });
 
+test("a pending skip-storage read cannot overwrite a newly selected announcement", async () => {
+  let resolveStoredSelection;
+  const { byId, internals } = await loadSidePanel({
+    storageGet: (key) => {
+      if (key === "skippedChapterUrlsBySeries:series-a") {
+        return new Promise((resolve) => { resolveStoredSelection = resolve; });
+      }
+      return Promise.resolve(typeof key === "string" ? { [key]: undefined } : key);
+    },
+  });
+  internals.state.seriesId = "series-a";
+  internals.state.tocEntries = [
+    { index: 1, title: "Chapter 1: Story", url: "/chapter/1" },
+    { index: 2, title: "Announcement! Update", url: "/chapter/announcement" },
+  ];
+  const loading = internals.loadSkippedChapterUrls("series-a");
+
+  await byId("findAnnouncementChaptersBtn").listeners.get("click")[0]();
+  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": [] });
+  await loading;
+
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/announcement"]);
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/announcement"]);
+});
+
 test("skip saves capture the initiating series and keep series settings independent", async () => {
   const { internals, savedPrefs } = await loadSidePanel();
   internals.state.seriesId = "series-a";

@@ -72,7 +72,7 @@ export function extractChapterNumberFromTitle(title) {
   if (!title) return null;
   const chMatch = title.match(/\b(?:chapter|ch\.?)\s*(\d+(?:\.\d+)?)\b/i);
   if (chMatch) return Number(chMatch[1]);
-  const wordMatch = title.match(/\b(?:chapter|ch\.?)\s+([a-z]+(?:[- ][a-z]+){0,5})(?=\s*(?:[:–—-]|$))/i);
+  const wordMatch = title.match(/\b(?:chapter|ch\.?)\s+([a-z]+(?:[- ][a-z]+)*)(?=\s*(?:[:–—-]|$))/i);
   if (wordMatch) {
     const parsed = parseEnglishChapterNumber(wordMatch[1]);
     if (parsed != null) return parsed;
@@ -90,20 +90,41 @@ function parseEnglishChapterNumber(raw) {
   };
   const tens = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
   const words = raw.toLowerCase().replace(/-/g, " ").split(/\s+/).filter((word) => word !== "and");
-  if (words.length === 1 && Object.hasOwn(units, words[0])) return units[words[0]];
-  if (words.length === 1 && Object.hasOwn(tens, words[0])) return tens[words[0]];
-  if (words.length === 2 && Object.hasOwn(tens, words[0]) && Object.hasOwn(units, words[1]) && units[words[1]] > 0 && units[words[1]] < 10) {
-    return tens[words[0]] + units[words[1]];
-  }
-  if (words.length >= 2 && words[1] === "hundred" && units[words[0]] > 0 && units[words[0]] < 10) {
-    if (words.length === 2) return units[words[0]] * 100;
-    if (words.length === 3 && Object.hasOwn(units, words[2])) return units[words[0]] * 100 + units[words[2]];
-    if (words.length === 3 && Object.hasOwn(tens, words[2])) return units[words[0]] * 100 + tens[words[2]];
-    if (words.length === 4 && Object.hasOwn(tens, words[2]) && Object.hasOwn(units, words[3]) && units[words[3]] > 0 && units[words[3]] < 10) {
-      return units[words[0]] * 100 + tens[words[2]] + units[words[3]];
+  const parseUnderThousand = (parts) => {
+    if (parts.length === 1 && Object.hasOwn(units, parts[0])) return units[parts[0]];
+    if (parts.length === 1 && Object.hasOwn(tens, parts[0])) return tens[parts[0]];
+    if (parts.length === 2 && Object.hasOwn(tens, parts[0]) &&
+        Object.hasOwn(units, parts[1]) && units[parts[1]] > 0 && units[parts[1]] < 10) {
+      return tens[parts[0]] + units[parts[1]];
     }
+    if (parts.length >= 2 && parts[1] === "hundred" &&
+        Object.hasOwn(units, parts[0]) && units[parts[0]] > 0 && units[parts[0]] < 10) {
+      if (parts.length === 2) return units[parts[0]] * 100;
+      if (parts.length === 3 && Object.hasOwn(units, parts[2])) {
+        return units[parts[0]] * 100 + units[parts[2]];
+      }
+      if (parts.length === 3 && Object.hasOwn(tens, parts[2])) {
+        return units[parts[0]] * 100 + tens[parts[2]];
+      }
+      if (parts.length === 4 && Object.hasOwn(tens, parts[2]) &&
+          Object.hasOwn(units, parts[3]) && units[parts[3]] > 0 && units[parts[3]] < 10) {
+        return units[parts[0]] * 100 + tens[parts[2]] + units[parts[3]];
+      }
+    }
+    return null;
+  };
+
+  const thousandIndex = words.indexOf("thousand");
+  if (thousandIndex >= 0) {
+    if (words.indexOf("thousand", thousandIndex + 1) >= 0) return null;
+    const thousands = parseUnderThousand(words.slice(0, thousandIndex));
+    const remainderWords = words.slice(thousandIndex + 1);
+    const remainder = remainderWords.length ? parseUnderThousand(remainderWords) : 0;
+    return thousands != null && thousands > 0 && remainder != null
+      ? thousands * 1000 + remainder
+      : null;
   }
-  return null;
+  return parseUnderThousand(words);
 }
 
 /**
