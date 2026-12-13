@@ -35,21 +35,33 @@ jobs:
         run: |
           set -euo pipefail
 
-          LAST_RELEASE_RUN="$(gh api \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?per_page=1" \
-            --jq '.workflow_runs[0].run_number // 0')"
-          if [[ ! "$LAST_RELEASE_RUN" =~ ^[0-9]+$ ]]; then
-            echo "Could not read the latest release workflow run number: $LAST_RELEASE_RUN" >&2
-            exit 1
-          fi
-          NEXT_RELEASE_RUN=$((LAST_RELEASE_RUN + 1))
-
           BASE_VERSION="$(jq -r '.version // empty' extension/manifest.json)"
           if [[ ! "$BASE_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
             echo "Manifest version must use major.minor.patch format: $BASE_VERSION" >&2
             exit 1
           fi
-          VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${NEXT_RELEASE_RUN}"
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+
+          # Mirrors release.yml: the patch is one more than the highest existing vMAJOR.MINOR.* tag, or 0.
+          TAG_REFS="$(gh api \
+            "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$MAJOR.$MINOR." \
+            --paginate --jq '.[].ref')"
+          LAST_PATCH=""
+          while IFS= read -r ref; do
+            if [[ "$ref" =~ ^refs/tags/v${MAJOR}\.${MINOR}\.([0-9]+)$ ]]; then
+              patch="${BASH_REMATCH[1]}"
+              if [[ -z "$LAST_PATCH" || "$patch" -gt "$LAST_PATCH" ]]; then LAST_PATCH="$patch"; fi
+            fi
+          done <<< "$TAG_REFS"
+          if [[ -n "$LAST_PATCH" ]]; then
+            NEXT_PATCH=$((LAST_PATCH + 1))
+            LATEST_TAG="v$MAJOR.$MINOR.$LAST_PATCH"
+          else
+            NEXT_PATCH=0
+            LATEST_TAG="none for $MAJOR.$MINOR"
+          fi
+          VERSION="$MAJOR.$MINOR.$NEXT_PATCH"
 
           cat > version-preview-comment.md <<EOF
           <!-- scribble-epub-version-preview -->
@@ -58,7 +70,7 @@ jobs:
 
           If this PR is merged and the next release workflow run publishes successfully, the extension version will be **$VERSION**.
 
-          The release workflow stamps the manifest's major and minor version with its run number. The latest release workflow run is #$LAST_RELEASE_RUN, so the next run is expected to be #$NEXT_RELEASE_RUN. Another release run before this PR is merged will change the preview.
+          The release workflow keeps the manifest's major and minor version and sets the patch to one more than the latest release tag for that minor (latest: $LATEST_TAG), or 0 for a new minor. Another release before this PR is merged will change the preview.
           EOF
 
           if [[ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]]; then
