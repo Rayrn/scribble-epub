@@ -580,16 +580,37 @@ export class ScribbleFetcher {
       return sorted[clampedTarget - 1] || sorted[0];
     }
 
-    // Determine whether Scribble Hub's TOC is descending (default: newest first) or ascending (toc_order=asc)
+    // Scribble Hub can reset order values on each page. Prefer chronological chapter IDs,
+    // and trust order values only when page 1's range fits the global edge of the TOC.
     let isDescending = true;
+    let orderIsGlobal = false;
+    let chronologicalTotal = total;
     if (page1Entries.length >= 2) {
       const first = page1Entries[0];
       const last = page1Entries[page1Entries.length - 1];
       const firstId = Number(first.chapterId);
       const lastId = Number(last.chapterId);
-      if (Number.isFinite(first.order) && Number.isFinite(last.order) && first.order !== last.order) {
-        isDescending = first.order > last.order;
-      } else if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId) {
+      const hasChapterIdDirection = Number.isFinite(firstId) && Number.isFinite(lastId) && firstId !== lastId;
+      const chapterIdsDescending = hasChapterIdDirection && firstId > lastId;
+      const hasOrderDirection = Number.isFinite(first.order) && Number.isFinite(last.order) && first.order !== last.order;
+      const orderDescending = hasOrderDirection && first.order > last.order;
+      const orderAscending = hasOrderDirection && first.order < last.order;
+      const orderValues = page1Entries.map((entry) => entry.order);
+      const ordersFollowDirection = hasOrderDirection && orderValues.every((order, index) =>
+        index === 0 || (orderDescending ? order < orderValues[index - 1] : order > orderValues[index - 1])
+      );
+      const highestOrder = Math.max(first.order, last.order);
+      const orderFitsGlobalDescending = orderDescending && ordersFollowDirection &&
+        highestOrder > page1Entries.length && highestOrder >= total - page1Entries.length;
+      const orderFitsGlobalAscending = orderAscending && ordersFollowDirection && first.order === 1 &&
+        hasChapterIdDirection && !chapterIdsDescending;
+      orderIsGlobal = (orderFitsGlobalDescending || orderFitsGlobalAscending) &&
+        (!hasChapterIdDirection || (orderDescending === chapterIdsDescending));
+
+      if (orderIsGlobal) {
+        isDescending = orderDescending;
+        if (isDescending) chronologicalTotal = highestOrder;
+      } else if (hasChapterIdDirection) {
         isDescending = firstId > lastId;
       } else {
         const n1 = extractChapterNumberFromTitle(first.title);
@@ -600,12 +621,19 @@ export class ScribbleFetcher {
 
     const pageSize = page1Entries.length || 15;
 
-    const offsetFromTop = isDescending ? total - clampedTarget : clampedTarget - 1;
+    const offsetFromTop = isDescending ? chronologicalTotal - clampedTarget : clampedTarget - 1;
     const targetPage = Math.floor(offsetFromTop / pageSize) + 1;
     const indexInPage = offsetFromTop % pageSize;
 
-    if (targetPage === 1 && page1Entries[indexInPage]) {
-      return { ...page1Entries[indexInPage], index: clampedTarget };
+    const exactPage1Order = orderIsGlobal
+      ? page1Entries.find((entry) => entry.order === clampedTarget)
+      : null;
+    if (exactPage1Order) {
+      return { ...exactPage1Order, index: clampedTarget };
+    }
+    const positionalPage1Entry = page1Entries[indexInPage];
+    if (targetPage === 1 && positionalPage1Entry) {
+      return { ...positionalPage1Entry, index: clampedTarget };
     }
 
     const targetTocUrl = `${seriesUrl}?toc=${targetPage}`;
@@ -618,7 +646,7 @@ export class ScribbleFetcher {
       throw new Error(`TOC page ${targetPage} returned no chapters.`);
     }
 
-    const byOrder = entries.find((e) => e.order === clampedTarget);
+    const byOrder = orderIsGlobal ? entries.find((e) => e.order === clampedTarget) : null;
     if (byOrder) {
       return { ...byOrder, index: clampedTarget };
     }

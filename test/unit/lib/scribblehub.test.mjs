@@ -322,8 +322,8 @@ test("chapter resolver uses TOC chronology across reset chapter titles", async (
     </ol>`);
   };
   const newestFirstPage = parseMiniHtml(`<span class="cnt_toc">4</span><ol class="toc_ol">
-    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter Two: New Book</a></li>
-    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter One: New Book</a></li>
+    <li class="toc_w" order="1"><a class="toc_a" href="/read/411747-story/chapter/1004/">Chapter Two: New Book</a></li>
+    <li class="toc_w" order="2"><a class="toc_a" href="/read/411747-story/chapter/1003/">Chapter One: New Book</a></li>
   </ol>`);
 
   const firstChapter = await fetcher.resolveSeriesChapterByIndex({
@@ -336,6 +336,33 @@ test("chapter resolver uses TOC chronology across reset chapter titles", async (
   assert.deepEqual(requested, [`${baseUrl}?toc=2`]);
   assert.equal(firstChapter.chapterId, "1001");
   assert.equal(firstChapter.title, "Chapter One: Beginning");
+});
+
+test("chapter resolver uses global order metadata when the cached total is stale", async () => {
+  const baseUrl = "https://www.scribblehub.com/series/411747/story/";
+  const requests = [];
+  const fetcher = new ScribbleFetcher();
+  fetcher.fetchDocument = async (url) => {
+    requests.push(url);
+    return parseMiniHtml("<p>Unexpected TOC request</p>");
+  };
+  const newestFirstPage = parseMiniHtml(`<span class="cnt_toc">50</span><ol class="toc_ol">
+    ${Array.from({ length: 15 }, (_, index) => {
+      const chapter = 51 - index;
+      return `<li class="toc_w" order="${chapter}"><a class="toc_a" href="/read/411747-story/chapter/${1000 + chapter}/">Chapter ${chapter}</a></li>`;
+    }).join("")}
+  </ol>`);
+
+  const chapter40 = await fetcher.resolveSeriesChapterByIndex({
+    seriesUrl: baseUrl,
+    totalChapters: 50,
+    targetIndex: 40,
+    initialDoc: newestFirstPage,
+  });
+
+  assert.deepEqual(requests, []);
+  assert.equal(chapter40.chapterId, "1040");
+  assert.equal(chapter40.order, 40);
 });
 
 test("chapter resolver uses chapter IDs when reset titles contradict list direction", async () => {
