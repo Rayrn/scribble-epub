@@ -46,7 +46,7 @@ Each chapter is sanitised into strict XHTML (`OEBPS/chapters/ch-NNNN.xhtml`) wit
 - Cached chapters load in `0ms` with zero network traffic if a run is stopped and resumed.
 - **Re-pack All Cached Chapters** rebuilds volumes in under a second when you change `Per EPUB` chunk size or toggle cleanup options.
 - **Start** and **Re-pack** use the settings shown when you click them; later edits apply to the next run.
-- **Export, import or clear specific chapters** manages the currently open series' cache; imports validate and merge chapter records, replacing matching chapter IDs after confirmation.
+- **Export, import or clear specific chapters** manages the currently open series' cache; Export writes only the ticked chapters (the file name ends in `-partial` when that is a subset), or every cached chapter when none are ticked. Imports validate and merge chapter records, replacing matching chapter IDs after confirmation.
 - Cache exports are versioned JSON files that can move chapter data between extension installations.
 - **Clear All** deletes all cached chapters and metadata for the currently open series.
 

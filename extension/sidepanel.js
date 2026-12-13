@@ -628,6 +628,7 @@ function updateCacheSelectionControls() {
   const selectionCount = selectedCacheChapterIds.size;
   $("cacheSelectionSummary").textContent = `${selectionCount} selected`;
   $("clearSelectedCacheBtn").disabled = selectionCount === 0 || state.running;
+  $("exportCacheBtn").textContent = selectionCount > 0 ? `Export selected (${selectionCount})` : "Export all";
   $("selectVisibleCacheBtn").disabled = getVisibleCacheChapters().length === 0 || state.running;
 }
 
@@ -713,11 +714,20 @@ function getSeriesMetadataSnapshot() {
 
 async function handleExportSeriesCache() {
   if (!state.seriesId || state.running) return;
-  const chapters = await cache.getChaptersForSeries(state.seriesId);
-  if (chapters.length === 0) {
+  const cached = await cache.getChaptersForSeries(state.seriesId);
+  if (cached.length === 0) {
     showBanner("There are no cached chapters for this series to export.", "info");
     return;
   }
+  // Ticked chapters limit the export; with none ticked the whole series is exported.
+  const chapters = selectedCacheChapterIds.size > 0
+    ? cached.filter((chapter) => selectedCacheChapterIds.has(String(chapter.chapterId)))
+    : cached;
+  if (chapters.length === 0) {
+    showBanner("None of the selected chapters are cached any more, so there is nothing to export.", "info");
+    return;
+  }
+  const partial = chapters.length < cached.length;
   const series = await cache.getSeries(state.seriesId) || getSeriesMetadataSnapshot();
   const archive = {
     format: "scribble-hub-to-epub-cache",
@@ -726,7 +736,7 @@ async function handleExportSeriesCache() {
     series: buildCacheArchiveSeriesRecord(series),
     chapters,
   };
-  const filename = `${sanitizeFilename(series.title || `scribblehub-${state.seriesId}`)}-cache.json`;
+  const filename = `${sanitizeFilename(series.title || `scribblehub-${state.seriesId}`)}-cache${partial ? "-partial" : ""}.json`;
   const objectUrl = URL.createObjectURL(new Blob([JSON.stringify(archive, null, 2)], {
     type: "application/json",
   }));
@@ -735,7 +745,7 @@ async function handleExportSeriesCache() {
   link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
-  showBanner(`Exported ${chapters.length} cached chapter(s) for ${series.title || "this series"}.`, "success");
+  showBanner(`Exported ${partial ? `${chapters.length} of ${cached.length}` : chapters.length} cached chapter(s) for ${series.title || "this series"}.`, "success");
 }
 
 function validateCacheArchive(archive) {
