@@ -647,6 +647,8 @@ test("export is limited to the ticked chapters and says so", async () => {
     },
     sanitizeFilename: (name) => name.replaceAll(" ", "-"),
     onObjectUrl: (blob) => { pendingBlob = blob; },
+    // Each export schedules a 60s object-URL revocation; a real timer would keep the worker alive.
+    setTimeout: () => 0,
   }));
   internals.state.seriesId = "411747";
   byId("cacheManagerDetails").open = true;
