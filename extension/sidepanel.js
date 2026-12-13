@@ -1366,6 +1366,10 @@ async function launchBackgroundRun() {
     showBanner(`Could not load or save skipped chapter selections: ${err.message}`, "error");
     return;
   }
+  const currentRequestedChapters = state.grabAllRemaining
+    ? 5000
+    : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
+  if (getManualVolumeBreaks(currentRequestedChapters) === null) return;
   const config = JSON.parse(JSON.stringify(buildBackgroundRunConfig()));
   const seriesId = config.state.seriesId;
   const selectionRevision = skippedChapterSelectionRevision;

@@ -1552,6 +1552,31 @@ test("a run waits for pending stored skip selections before sending its config",
   assert.deepEqual(Array.from(startMessage.config.skipUrls), ["/chapter/announcement"]);
 });
 
+test("a run revalidates split positions after waiting for stored skips", async () => {
+  let resolveStoredSelection;
+  const { port, byId, internals } = await loadSidePanel({
+    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
+      ? new Promise((resolve) => { resolveStoredSelection = resolve; })
+      : Promise.resolve(typeof key === "string" ? { [key]: undefined } : key),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  byId("volumeBreaksInput").value = "25";
+
+  const loading = internals.loadSkippedChapterUrls("series-a");
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  byId("volumeBreaksInput").value = "not-a-number";
+  resolveStoredSelection({ "skippedChapterUrlsBySeries:series-a": [] });
+  await Promise.all([loading, starting]);
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  assert.match(byId("statusBanner").textContent, /unique positive chapter counts/);
+});
+
 test("a run waits for pending skip-selection writes before starting", async () => {
   let releaseSkipSave;
   const { port, byId, internals } = await loadSidePanel({
