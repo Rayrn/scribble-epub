@@ -1422,11 +1422,14 @@ async function handleRepackCached() {
   const skippedCount = ordered.filter((chapter) => chapter.omitFromEpub).length;
 
   const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
+  const manualBreaks = getManualVolumeBreaks(ordered.length);
+  if (manualBreaks == null) return;
   const firstNum = extractChapterNumberFromTitle(ordered[0]?.title) || 1;
   const volumes = chunkChaptersIntoVolumes(ordered, {
     chunkSize,
     startNumber: firstNum,
     seriesTitle: $("titleInput").value.trim() || state.title || "Series",
+    manualBreaks,
   });
 
   const coverAsset = await maybeFetchCoverBytes(null);
