@@ -30,17 +30,14 @@ async function clearSessionRules() {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+function initializeExtension() {
   enableSidePanelOnActionClick();
   clearSessionRules();
   updateActionBadge({ running: false });
-});
+}
 
-chrome.runtime.onStartup.addListener(() => {
-  enableSidePanelOnActionClick();
-  clearSessionRules();
-  updateActionBadge({ running: false });
-});
+chrome.runtime.onInstalled.addListener(initializeExtension);
+chrome.runtime.onStartup.addListener(initializeExtension);
 
 /** Answer a message with an async result, reporting failures as `{ error }`. */
 function respond(sendResponse, work) {
@@ -50,42 +47,47 @@ function respond(sendResponse, work) {
   return true;
 }
 
+async function setNavigationHeaders(refererUrl) {
+  const extHost = new URL(chrome.runtime.getURL("")).hostname;
+  const requestHeaders = [
+    { header: "sec-fetch-dest", operation: "set", value: "document" },
+    { header: "sec-fetch-mode", operation: "set", value: "navigate" },
+    { header: "sec-fetch-site", operation: "set", value: "same-origin" },
+  ];
+  if (refererUrl) {
+    requestHeaders.unshift({ header: "referer", operation: "set", value: refererUrl });
+  }
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [DNR_RULE_ID],
+    addRules: [{
+      id: DNR_RULE_ID,
+      priority: 1,
+      action: { type: "modifyHeaders", requestHeaders },
+      condition: {
+        initiatorDomains: [extHost],
+        urlFilter: "*://*.scribblehub.com/*",
+      },
+    }],
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type === "FETCHER_SET_HEADERS") {
-    const extHost = new URL(chrome.runtime.getURL("")).hostname;
-    const requestHeaders = [
-      { header: "sec-fetch-dest", operation: "set", value: "document" },
-      { header: "sec-fetch-mode", operation: "set", value: "navigate" },
-      { header: "sec-fetch-site", operation: "set", value: "same-origin" },
-    ];
-    if (message.refererUrl) {
-      requestHeaders.unshift({ header: "referer", operation: "set", value: message.refererUrl });
-    }
-    chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [DNR_RULE_ID],
-      addRules: [{
-        id: DNR_RULE_ID,
-        priority: 1,
-        action: { type: "modifyHeaders", requestHeaders },
-        condition: {
-          initiatorDomains: [extHost],
-          urlFilter: "*://*.scribblehub.com/*",
-        },
-      }],
-    }).then(() => sendResponse({ ok: true }), (error) => sendResponse({ error: error.message }));
-    return true;
-  }
-  if (message?.type === "FETCHER_CLEAR_HEADERS") {
-    chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [DNR_RULE_ID] })
-      .then(() => sendResponse({ ok: true }), (error) => sendResponse({ error: error.message }));
-    return true;
-  }
-  if (message?.type === "FETCHER_SYNC_COOKIES") {
-    syncPartitionedCookies()
-      .then(() => sendResponse({ ok: true }), (error) => sendResponse({ error: error.message }));
-    return true;
-  }
   switch (message?.type) {
+    case "FETCHER_SET_HEADERS":
+      return respond(sendResponse, async () => {
+        await setNavigationHeaders(message.refererUrl);
+        return { ok: true };
+      });
+    case "FETCHER_CLEAR_HEADERS":
+      return respond(sendResponse, async () => {
+        await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [DNR_RULE_ID] });
+        return { ok: true };
+      });
+    case "FETCHER_SYNC_COOKIES":
+      return respond(sendResponse, async () => {
+        await syncPartitionedCookies();
+        return { ok: true };
+      });
     case "START_RUN":
       return respond(sendResponse, () => startRun(message.config));
     case "STOP_RUN":

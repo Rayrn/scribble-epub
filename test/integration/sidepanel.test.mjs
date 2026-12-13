@@ -1682,3 +1682,83 @@ test("starting without a chosen chapter explains how to select a start point", a
   await internals.launchBackgroundRun();
   assert.match(byId("statusBanner").textContent, /Choose a starting chapter first/);
 });
+
+test("a lock request that fails is reported instead of throwing from update and load handlers", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
+  const failingLocks = { held: new Set(), request: async () => { throw new Error("locks unavailable"); } };
+  const panel = await loadSidePanel({
+    ...seriesPageOptions(seriesUrl),
+    locks: failingLocks,
+    checkLatestRelease: async () => assert.fail("Must not check releases without the lock"),
+  });
+  const { byId, internals } = panel;
+
+  await byId("updateExtBtn").listeners.get("click")[0]({ shiftKey: false });
+  assert.match(byId("statusBanner").textContent, /Could not reserve the extension.*locks unavailable/);
+  assert.equal(byId("startRunBtn").disabled, false);
+
+  byId("manualUrlInput").value = seriesUrl;
+  byId("statusBanner").textContent = "";
+  await byId("loadManualUrlBtn").listeners.get("click")[0]();
+  assert.match(byId("statusBanner").textContent, /Could not reserve the extension.*locks unavailable/);
+  assert.equal(byId("loadManualUrlBtn").disabled, false);
+
+  internals.state.seriesUrl = seriesUrl;
+  byId("statusBanner").textContent = "";
+  assert.equal(await internals.handleLoadFullToc(), false);
+  assert.match(byId("statusBanner").textContent, /Could not reserve the extension.*locks unavailable/);
+  assert.equal(byId("startRunBtn").disabled, false);
+});
+
+test("typing a start chapter number keeps the saved start label in step with the displayed one", async () => {
+  const { byId, internals } = await loadSidePanel();
+  const state = internals.state;
+  state.mode = "series";
+  state.firstChapterUrl = "/chapter/1";
+  state.tocEntries = [1, 2, 3].map((index) => ({ index, title: `Chapter ${index}`, url: `/chapter/${index}` }));
+
+  const change = () => byId("startNumberInput").listeners.get("change")[0]();
+  byId("startNumberInput").value = "3";
+  change();
+  assert.equal(byId("startChapterLabel").textContent, "#3 — Chapter 3");
+  assert.equal(state.startLabel, "#3 — Chapter 3");
+  assert.equal(state.startUrl, "/chapter/3");
+
+  byId("startNumberInput").value = "1";
+  change();
+  assert.equal(state.startLabel, "Chapter 1 (First Chapter)");
+
+  state.tocEntries = [];
+  byId("startNumberInput").value = "40";
+  change();
+  assert.equal(state.startLabel, "Chapter #40 (resolved from TOC on start)");
+  assert.equal(state.startUrl, null);
+});
+
+test("the skip filter clears when a running job switches the panel to another story", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  byId("skipChapterFilterInput").value = "announcement";
+
+  internals.restoreRunnerContext({ state: { seriesId: "series-b", mode: "series", title: "Story B", tocEntries: [] } });
+
+  assert.equal(byId("skipChapterFilterInput").value, "");
+});
+
+test("starting a run also disables the manual URL Load button until the start settles", async () => {
+  let releaseSave;
+  const { byId, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byId("loadManualUrlBtn").disabled, true);
+  assert.equal(byId("startRunBtn").disabled, true);
+  assert.equal(byId("updateExtBtn").disabled, true);
+  releaseSave();
+  await starting;
+});
