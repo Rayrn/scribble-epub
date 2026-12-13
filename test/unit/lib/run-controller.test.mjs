@@ -239,6 +239,11 @@ test("title lookahead honours an edited split and keeps announcement selections 
   assert.deepEqual(pastEnd.emittedTitles, automatic.emittedTitles);
   assert.ok(pastEnd.chaptersReadAtEmit[0] < 20, `first EPUB after ${pastEnd.chaptersReadAtEmit[0]} chapters`);
   assert.deepEqual(pastEnd.chaptersReadAtEmit, automatic.chaptersReadAtEmit);
+
+  // A split exactly at the end is kept, as in the chunker and re-pack: everything before it is one volume.
+  const atEnd = await runWithBreaks([20]);
+  assert.deepEqual(atEnd.emittedTitles.map((titles) => titles.length), [19]);
+  assert.deepEqual(atEnd.result, { collectedCount: 20, packedCount: 19, omittedCount: 1, volumeCount: 1 });
 });
 
 test("a skipped TOC chapter stays omitted when its cache URL differs", async () => {

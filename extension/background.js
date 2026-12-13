@@ -9,6 +9,7 @@ const RUNNER_START_ATTEMPTS = 50;
 let actionBadgeKey = null;
 // Starts still creating or contacting the runner. Stop bumps the generation to cancel them.
 let pendingStarts = 0;
+let startsBegun = 0;
 let stopGeneration = 0;
 let creatingRunner = null;
 
@@ -150,6 +151,7 @@ async function startRun(config) {
   const generation = stopGeneration;
   const cancelled = () => generation !== stopGeneration;
   pendingStarts += 1;
+  startsBegun += 1;
   try {
     await ensureRunnerDocument();
     // A newly created document may not be listening yet, so retry until it answers.
@@ -174,9 +176,12 @@ async function stopRun() {
 /** Close an idle runner once no side panel can still use its generated EPUB links. */
 async function closeRunnerIfUnused() {
   if (pendingStarts || creatingRunner) return;
+  const startsSeen = startsBegun;
   const panels = await chrome.runtime.getContexts({ contextTypes: ["SIDE_PANEL"] });
-  if (panels.length > 0 || pendingStarts || !(await chrome.offscreen.hasDocument())) return;
+  if (panels.length > 0 || !(await chrome.offscreen.hasDocument())) return;
   if (await isRunnerBusy()) return;
+  // A start may have begun while the checks above were waiting, so their answers are stale.
+  if (startsBegun !== startsSeen || pendingStarts || creatingRunner) return;
   await chrome.offscreen.closeDocument();
   updateActionBadge({ running: false });
 }

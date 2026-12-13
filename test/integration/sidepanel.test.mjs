@@ -1762,3 +1762,102 @@ test("starting a run also disables the manual URL Load button until the start se
   releaseSave();
   await starting;
 });
+
+test("a skip change from another panel updates the selection even while a run is active", async () => {
+  const { chrome, internals } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  internals.applyRemoteRunStatus({ running: true, context: { runId: "run-1", state: { seriesId: "series-a" } } });
+
+  chrome.storage.onChanged.emit({ "skippedChapterUrlsBySeries:series-a": { newValue: ["/chapter/a", "/chapter/b"] } }, "local");
+
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/a", "/chapter/b"]);
+  internals.applyRemoteRunStatus({ running: false, context: { runId: "run-1", state: { seriesId: "series-a" } } });
+  assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/a", "/chapter/b"]);
+});
+
+test("Stop is available while a start is being prepared and cancels it before it is sent", async () => {
+  let releaseSave;
+  const { port, byId, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  byId("stopRunBtn").hidden = true; // hidden in the page until a run starts
+
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byId("stopRunBtn").hidden, false);
+
+  byId("stopRunBtn").listeners.get("click")[0]();
+  releaseSave();
+  await starting;
+
+  assert.equal(port.messages.some((message) => message.type === "START_RUN"), false);
+  assert.ok(port.messages.some((message) => message.type === "STOP_RUN"));
+  assert.match(byId("statusBanner").textContent, /start cancelled/i);
+  assert.equal(byId("stopRunBtn").hidden, true);
+  assert.equal(byId("startRunBtn").disabled, false);
+});
+
+test("settings edited while a run is starting are kept when the run's own status arrives", async () => {
+  let releaseSave;
+  const { port, byId, internals } = await loadSidePanel({
+    storageSet: () => new Promise((resolve) => { releaseSave = resolve; }),
+  });
+  internals.state.mode = "series";
+  internals.state.seriesId = "series-a";
+  internals.state.seriesUrl = "https://www.scribblehub.com/series/series-a/story/";
+  internals.state.startUrl = "https://www.scribblehub.com/read/story-a/chapter/1/";
+  byId("chunkSizeInput").value = "40";
+  const starting = internals.launchBackgroundRun();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  byId("chunkSizeInput").value = "25";
+  releaseSave();
+  await starting;
+
+  const start = port.messages.find((message) => message.type === "START_RUN");
+  assert.equal(start.config.chunkSize, 40);
+  assert.equal(byId("chunkSizeInput").value, "25");
+
+  // A panel that did not start the run still restores its settings.
+  const other = await loadSidePanel();
+  other.byId("chunkSizeInput").value = "25";
+  other.port.send({ type: "RUNNER_STATUS", status: { running: true, context: {
+    runId: "run-9", chunkSize: 40, state: { seriesId: "series-a", mode: "series", title: "A", tocEntries: [] },
+  } } });
+  assert.equal(other.byId("chunkSizeInput").value, 40);
+});
+
+test("re-packing takes the shared operation lock around its cover fetch and refuses to run beside another operation", async () => {
+  const chapter = {
+    seriesId: "series-a", chapterId: "1", title: "Chapter 1", url: "/chapter/1", rawContentHtml: "<p>A</p>",
+  };
+  let lockHeldDuringCover = null;
+  let cacheReads = 0;
+  const panel = await loadSidePanel({
+    cache: { getChaptersForSeries: async () => { cacheReads += 1; return [chapter]; } },
+    fetcher: { fetchBinary: async () => { lockHeldDuringCover = panel.locks.held.has("scribble-epub-operation"); return new Uint8Array([1]); } },
+    chunkChaptersIntoVolumes: () => [],
+  });
+  panel.internals.state.seriesId = "series-a";
+  panel.internals.state.coverUrl = "https://cdn.example/cover.jpg";
+  panel.byId("optIncludeCover").checked = true;
+
+  await panel.internals.handleRepackCached();
+  assert.equal(lockHeldDuringCover, true);
+  assert.equal(panel.locks.held.size, 0);
+  assert.equal(panel.byId("startRunBtn").disabled, false);
+
+  // Another operation (for example, a download in the runner) holds the lock.
+  lockHeldDuringCover = null;
+  cacheReads = 0;
+  panel.locks.held.add("scribble-epub-operation");
+  await panel.internals.handleRepackCached();
+  assert.equal(cacheReads, 0);
+  assert.equal(lockHeldDuringCover, null);
+  assert.match(panel.byId("statusBanner").textContent, /in progress/);
+});

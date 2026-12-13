@@ -328,6 +328,30 @@ test("an idle runner closes only when no side panel can still use its EPUB links
   assert.deepEqual(harness.closeCalls, ["closed"]);
 });
 
+test("a start that begins while the idle checks wait is not closed by their stale answers", async () => {
+  let releaseStatus;
+  const statusGate = new Promise((resolve) => { releaseStatus = resolve; });
+  const harness = createBackgroundHarness({
+    runner: async (message) => {
+      if (message.type === "RUNNER_GET_STATUS") {
+        await statusGate;
+        return { running: false };
+      }
+      return { ok: true };
+    },
+  });
+  harness.setDocumentOpen(true);
+
+  await harness.invoke({ type: "RUNNER_IDLE" });
+  await until(() => harness.runnerMessages.some((message) => message.type === "RUNNER_GET_STATUS"));
+  assert.deepEqual(await harness.invoke({ type: "START_RUN", config: startConfig }), { ok: true });
+  releaseStatus();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual(harness.closeCalls, []);
+  assert.equal(harness.isDocumentOpen(), true);
+});
+
 test("an idle report does not close a runner that a start is still creating", async () => {
   let finishCreate;
   const harness = createBackgroundHarness({

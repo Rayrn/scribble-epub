@@ -49,6 +49,7 @@ const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:
 // Every story's saved skip selection, loaded at boot and kept current from storage changes.
 const savedSkipSelections = new Map();
 let startingRun = false;
+let activeLaunch = null;
 let runnerStatus = null;
 let tabInspectionGeneration = 0;
 let backgroundVolumeSignature = null;
@@ -192,7 +193,8 @@ function applyRemoteRunStatus(status) {
   const previousRunnerStatus = runnerStatus;
   const wasRunnerRunning = Boolean(previousRunnerStatus?.running);
   runnerStatus = status;
-  restoreContextForNewRunnerRun(previousRunnerStatus, status, restoreRunnerContext);
+  // The panel starting a run already shows its settings, including edits made since the click.
+  if (!startingRun) restoreContextForNewRunnerRun(previousRunnerStatus, status, restoreRunnerContext);
   const localOperationOwnsUi = localOperationOwnsPanel(Boolean(state.abortController), status.running);
   if (!localOperationOwnsUi) {
     state.running = Boolean(status.running) || Boolean(state.abortController);
@@ -980,7 +982,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   for (const [key, { newValue }] of Object.entries(changes)) {
     const seriesId = rememberSkipSelection(key, newValue);
-    if (seriesId && seriesId === state.seriesId && !state.running) {
+    if (seriesId && seriesId === state.seriesId) {
       state.skippedChapterUrls = new Set(savedSkipSelections.get(seriesId));
       renderSkippedChapterList();
     }
@@ -1298,18 +1300,27 @@ async function launchBackgroundRun() {
   if (manualBreaks === null) return;
   // The run uses the settings as they are now; later edits apply to the next run.
   const config = JSON.parse(JSON.stringify(buildBackgroundRunConfig(manualBreaks)));
+  const launch = { cancelled: false };
+  activeLaunch = launch;
   startingRun = true;
   syncUpdateButtonDisabledState();
+  $("stopRunBtn").hidden = false;
   showBanner("Starting background download…", "info");
   try {
     await Promise.all([savePrefs(), runnerVolumeClear]);
+    if (launch.cancelled) {
+      showBanner("Background start cancelled.", "info");
+      return;
+    }
     const result = await request({ type: "START_RUN", config });
     if (result?.cancelled) showBanner("Background start cancelled.", "info");
     else if (result?.status) applyRemoteRunStatus(result.status);
   } catch (err) {
     showBanner(err.message, "error");
   } finally {
+    if (activeLaunch === launch) activeLaunch = null;
     startingRun = false;
+    if (!state.running) $("stopRunBtn").hidden = true;
     syncUpdateButtonDisabledState();
   }
 }
@@ -1403,19 +1414,31 @@ async function handleLoadFullToc({ keepStartPoint = false } = {}) {
 }
 
 async function handleRepackCached() {
-  if (!state.seriesId || state.running) return;
+  if (!state.seriesId || !canStartBackgroundRun(state.running, updateInProgress)) return;
   const selectionLimit = getSelectionLimit();
   const breaks = getManualVolumeBreaks(selectionLimit);
   if (breaks == null) return;
   // Re-pack with the story and settings as they are now, even if they change while it works.
   const story = { ...state, tocEntries: [...state.tocEntries] };
-  const { seriesId, tocEntries } = story;
   const skippedUrls = [...state.skippedChapterUrls];
   const chunkSize = getChunkSize();
   const seriesTitle = readMetadataInputs().title || state.title || "Series";
   const epubConfig = { ...metadataOverrides(), options: readEpubOptions() };
   const includeCover = $("optIncludeCover").checked;
 
+  // The cover fetch rewrites the shared request-header rule, so re-packing takes the same lock
+  // as a run, a chapter-list load, and an update.
+  await withOperationLock(async () => {
+    try {
+      await repackCachedChapters({ story, selectionLimit, breaks, skippedUrls, chunkSize, seriesTitle, epubConfig, includeCover });
+    } finally {
+      await clearNavigationHeadersSafe();
+    }
+  });
+}
+
+async function repackCachedChapters({ story, selectionLimit, breaks, skippedUrls, chunkSize, seriesTitle, epubConfig, includeCover }) {
+  const { seriesId, tocEntries } = story;
   const cachedChapters = await cache.getChaptersForSeries(seriesId);
   if (cachedChapters.length === 0) {
     showBanner("No cached chapters found for this series yet.", "error");
@@ -1664,6 +1687,7 @@ $("authorInput").addEventListener("input", () => {
 $("startRunBtn").addEventListener("click", launchBackgroundRun);
 
 $("stopRunBtn").addEventListener("click", () => {
+  if (activeLaunch) activeLaunch.cancelled = true;
   if (state.abortController) state.abortController.abort();
   if (!state.abortController || runnerStatus?.running) {
     chrome.runtime.sendMessage({ type: "STOP_RUN" }).catch((err) => showBanner(`Could not stop the download: ${err.message}`, "error"));

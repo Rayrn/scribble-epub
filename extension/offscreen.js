@@ -68,13 +68,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 /** Ask the service worker to download an EPUB, cancelling it if the run stopped meanwhile. */
 async function download(url, filename, signal) {
   if (signal.aborted) throw createAbortError();
-  const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD", url, filename, saveAs: false });
-  if (result?.error) throw new Error(result.error);
-  if (signal.aborted) {
-    if (Number.isInteger(result?.downloadId)) notify({ type: "CANCEL_DOWNLOAD", downloadId: result.downloadId });
-    throw createAbortError();
+  const request = chrome.runtime.sendMessage({ type: "DOWNLOAD", url, filename, saveAs: false });
+  // A download ID that arrives after Stop is cancelled rather than left running.
+  request.then((result) => {
+    if (signal.aborted && Number.isInteger(result?.downloadId)) {
+      notify({ type: "CANCEL_DOWNLOAD", downloadId: result.downloadId });
+    }
+  }, () => {});
+  // Stop ends the run at once instead of waiting for the browser to answer.
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(createAbortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([request, aborted]);
+    if (result?.error) throw new Error(result.error);
+    return result?.downloadId;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
-  return result?.downloadId;
 }
 
 async function start(config, controller) {

@@ -157,9 +157,9 @@ test("a failed browser download ends the run", async () => {
   assert.equal(statuses().at(-1).running, false);
 });
 
-test("stopping during a browser download cancels it when the download ID arrives", async () => {
+test("Stop ends a run at once while the browser download is pending, then cancels a late download ID", async () => {
   let downloadResult;
-  const { ask, sent, downloads, statuses } = await loadOffscreen({
+  const { ask, sent, downloads, statuses, locks } = await loadOffscreen({
     runDownloadJob: async (_config, { onVolume }) => {
       downloadResult = onVolume(new Uint8Array([1]), "cancelled.epub");
       await downloadResult;
@@ -168,11 +168,17 @@ test("stopping during a browser download cancels it when the download ID arrives
   await ask({ type: "RUNNER_START", config: {} });
   await settle();
   await ask({ type: "RUNNER_STOP" });
-  downloads[0].resolve({ downloadId: 91 });
+
+  // The browser has not answered yet, but the run is already over and the lock is free.
   await assert.rejects(downloadResult, { name: "AbortError" });
   await settle();
-  assert.ok(sent.some((message) => message.type === "CANCEL_DOWNLOAD" && message.downloadId === 91));
   assert.equal(statuses().at(-1).running, false);
+  assert.equal(locks.held.size, 0);
+  assert.equal(sent.some((message) => message.type === "CANCEL_DOWNLOAD"), false);
+
+  downloads[0].resolve({ downloadId: 91 });
+  await settle();
+  assert.ok(sent.some((message) => message.type === "CANCEL_DOWNLOAD" && message.downloadId === 91));
 });
 
 test("a failed run is published as idle even when nobody is listening", async () => {
