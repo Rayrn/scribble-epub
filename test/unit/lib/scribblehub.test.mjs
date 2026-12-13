@@ -36,6 +36,8 @@ test("classifyScribbleUrl parses series and chapter URLs accurately", () => {
   assert.equal(extractChapterNumberFromTitle("Chapter 3.5: The Return"), 3.5);
   assert.equal(extractChapterNumberFromTitle("Chapter Sixty-Nine — Carve-Out"), 69);
   assert.equal(extractChapterNumberFromTitle("Chapter One Hundred and Five: New Book"), 105);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Hundred and Twenty-Five: New Book"), 125);
+  assert.equal(extractChapterNumberFromTitle("Chapter One Hundred and Twenty Five: New Book"), 125);
   assert.equal(extractChapterNumberFromTitle("Interlude: No number"), null);
 });
 

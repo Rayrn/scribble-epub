@@ -155,7 +155,10 @@ export function chunkChaptersIntoVolumes(
   while (offset < chapters.length) {
     const target = offset + safeChunk;
     const manualCut = requestedBreaks.find((cut) => cut > offset && cut <= offset + safeChunk + windows);
-    const suggestedCut = findSuggestedCut(chapters, target, windows, offset)?.cut;
+    const hasFullVolumeRemaining = chapters.length - offset > safeChunk;
+    const suggestedCut = hasFullVolumeRemaining
+      ? findSuggestedCut(chapters, target, windows, offset)?.cut
+      : null;
     const cut = Math.min(chapters.length, manualCut ?? suggestedCut ?? target);
     const slice = chapters.slice(offset, cut);
     const rangeStart = baseStart + offset;

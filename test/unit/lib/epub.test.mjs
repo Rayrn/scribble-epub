@@ -148,6 +148,15 @@ test("manual volume breaks override automatic splits and retain every chapter", 
   assert.deepEqual(volumes.flatMap(({ chapters: volume }) => volume), chapters);
 });
 
+test("automatic boundaries do not split a final remainder shorter than the target", () => {
+  const chapters = Array.from({ length: 95 }, (_, index) => ({ title: `Chapter ${index + 1}: Story` }));
+  chapters[90] = { title: "Interlude – Late Story" };
+
+  const volumes = chunkChaptersIntoVolumes(chapters, { chunkSize: 100 });
+
+  assert.deepEqual(volumes.map(({ chapters: volume }) => volume.length), [95]);
+});
+
 test("EPUB output omits selected chapters from its spine and navigation", async () => {
   const bytes = await buildEpubBytes({
     title: "Example",

@@ -72,7 +72,7 @@ export function extractChapterNumberFromTitle(title) {
   if (!title) return null;
   const chMatch = title.match(/\b(?:chapter|ch\.?)\s*(\d+(?:\.\d+)?)\b/i);
   if (chMatch) return Number(chMatch[1]);
-  const wordMatch = title.match(/\b(?:chapter|ch\.?)\s+([a-z]+(?:[- ][a-z]+){0,3})(?=\s*(?:[:–—-]|$))/i);
+  const wordMatch = title.match(/\b(?:chapter|ch\.?)\s+([a-z]+(?:[- ][a-z]+){0,5})(?=\s*(?:[:–—-]|$))/i);
   if (wordMatch) {
     const parsed = parseEnglishChapterNumber(wordMatch[1]);
     if (parsed != null) return parsed;

@@ -35,6 +35,8 @@ import {
 
 const pendingDownloads = new Map();
 const SKIPPED_CHAPTERS_STORAGE_KEY = "skippedChapterUrlsBySeries";
+const skippedChapterStorageKey = (seriesId) => `${SKIPPED_CHAPTERS_STORAGE_KEY}:${encodeURIComponent(seriesId)}`;
+let skippedChapterSaveQueue = Promise.resolve();
 let downloadRequestId = 0;
 let runnerStatus = null;
 let backgroundVolumeSignature = null;
@@ -375,7 +377,7 @@ function autoDiscoverVolumeBoundaries() {
     return;
   }
   const requested = state.grabAllRemaining
-    ? state.tocEntries.length - startIndex
+    ? Math.min(5000, state.tocEntries.length - startIndex)
     : Math.max(1, parseInt($("totalToGrabInput").value, 10) || 100);
   const chapters = state.tocEntries.slice(startIndex, startIndex + requested);
   const chunkSize = Math.max(1, parseInt($("chunkSizeInput").value, 10) || 100);
@@ -886,18 +888,22 @@ function renderTocDropdown(filterText = "") {
 }
 
 async function loadSkippedChapterUrls(seriesId) {
-  const stored = await chrome.storage.local.get(SKIPPED_CHAPTERS_STORAGE_KEY);
-  const bySeries = stored[SKIPPED_CHAPTERS_STORAGE_KEY] || {};
-  state.skippedChapterUrls = new Set(Array.isArray(bySeries[seriesId]) ? bySeries[seriesId] : []);
+  const key = skippedChapterStorageKey(seriesId);
+  const stored = await chrome.storage.local.get(key);
+  if (state.seriesId !== seriesId) return;
+  state.skippedChapterUrls = new Set(Array.isArray(stored[key]) ? stored[key] : []);
   renderSkippedChapterList();
 }
 
 async function saveSkippedChapterUrls() {
-  if (!state.seriesId) return;
-  const stored = await chrome.storage.local.get(SKIPPED_CHAPTERS_STORAGE_KEY);
-  const bySeries = stored[SKIPPED_CHAPTERS_STORAGE_KEY] || {};
-  bySeries[state.seriesId] = [...state.skippedChapterUrls];
-  await chrome.storage.local.set({ [SKIPPED_CHAPTERS_STORAGE_KEY]: bySeries });
+  const seriesId = state.seriesId;
+  if (!seriesId) return;
+  const key = skippedChapterStorageKey(seriesId);
+  const urls = [...state.skippedChapterUrls];
+  skippedChapterSaveQueue = skippedChapterSaveQueue
+    .catch(() => {})
+    .then(() => chrome.storage.local.set({ [key]: urls }));
+  await skippedChapterSaveQueue;
 }
 
 function renderSkippedChapterList() {

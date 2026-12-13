@@ -175,6 +175,11 @@ async function loadSidePanel(options = {}) {
   });
   const cache = options.cache || {};
   const fetcherOptions = options.fetcher || {};
+  const storageDefaults = (keys) => {
+    if (typeof keys === "string") return { [keys]: savedPrefs[keys] };
+    if (Array.isArray(keys)) return Object.fromEntries(keys.map((key) => [key, savedPrefs[key]]));
+    return { ...keys };
+  };
   const chrome = {
     runtime: {
       connect: ({ name }) => {
@@ -186,7 +191,7 @@ async function loadSidePanel(options = {}) {
     storage: { local: {
       get: async (defaults) => options.storageGet
         ? options.storageGet(defaults)
-        : ({ ...defaults, ...savedPrefs }),
+        : ({ ...storageDefaults(defaults), ...savedPrefs }),
       set: async (values) => options.storageSet
         ? options.storageSet(values)
         : Object.assign(savedPrefs, values),
@@ -271,6 +276,7 @@ async function loadSidePanel(options = {}) {
       handleExportSeriesCache, handleClearSelectedCache, setStartPoint, renderStoryState, renderTocDropdown,
       hydrateFromCachedSeries, applyParsedDocument, detectActiveTab,
       handleLoadFullToc, launchBackgroundRun, handleRepackCached,
+      loadSkippedChapterUrls, saveSkippedChapterUrls, autoDiscoverVolumeBoundaries,
       clearGeneratedVolumes, maybeFetchCoverBytes, emitVolume,
       requestBackgroundDownload, requestExtensionUpdateLock, releaseExtensionUpdateLock,
       contextConnection,
@@ -1082,6 +1088,25 @@ test("auto-discovered split points are editable run settings", async () => {
   assert.deepEqual(Array.from(config.manualBreaks), [90, 190]);
 });
 
+test("all-remaining split discovery stays within the runner's 5,000-chapter limit", async () => {
+  const { byId, internals } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  internals.state.startUrl = "/chapter/1";
+  internals.state.grabAllRemaining = true;
+  internals.state.tocEntries = Array.from({ length: 6000 }, (_, index) => ({
+    index: index + 1,
+    title: `Chapter ${index + 1}: Story`,
+    url: `/chapter/${index + 1}`,
+  }));
+
+  internals.autoDiscoverVolumeBoundaries();
+
+  const breaks = byId("volumeBreaksInput").value.split(",").map(Number);
+  assert.equal(breaks.length, 49);
+  assert.ok(breaks.every((position) => position <= 5000));
+  assert.equal(breaks.at(-1), 4900);
+});
+
 test("announcement discovery selects per-series chapters to skip and clears the selection", async () => {
   const { byId, internals, savedPrefs } = await loadSidePanel();
   const state = internals.state;
@@ -1095,11 +1120,42 @@ test("announcement discovery selects per-series chapters to skip and clears the 
   assert.equal(byId("skipChapterSelectionSummary").textContent, "1 skipped");
   assert.equal(byId("skipChapterList").children[1].children[0].checked, true);
   assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), ["/chapter/2"]);
-  assert.deepEqual(Array.from(savedPrefs.skippedChapterUrlsBySeries["series-a"]), ["/chapter/2"]);
+  assert.deepEqual(Array.from(savedPrefs["skippedChapterUrlsBySeries:series-a"]), ["/chapter/2"]);
 
   await byId("clearSkippedChaptersBtn").listeners.get("click")[0]();
   assert.equal(byId("skipChapterSelectionSummary").textContent, "0 skipped");
   assert.deepEqual(Array.from(internals.buildBackgroundRunConfig().skipUrls), []);
+});
+
+test("skip selections load only for the currently selected series", async () => {
+  let resolveSeriesA;
+  const { internals } = await loadSidePanel({
+    storageGet: (key) => key === "skippedChapterUrlsBySeries:series-a"
+      ? new Promise((resolve) => { resolveSeriesA = resolve; })
+      : Promise.resolve({ [key]: ["/chapter/b"] }),
+  });
+  internals.state.seriesId = "series-a";
+  const loadingA = internals.loadSkippedChapterUrls("series-a");
+  internals.state.seriesId = "series-b";
+  await internals.loadSkippedChapterUrls("series-b");
+  resolveSeriesA({ "skippedChapterUrlsBySeries:series-a": ["/chapter/a"] });
+  await loadingA;
+
+  assert.deepEqual(Array.from(internals.state.skippedChapterUrls), ["/chapter/b"]);
+});
+
+test("skip saves capture the initiating series and keep series settings independent", async () => {
+  const { internals, savedPrefs } = await loadSidePanel();
+  internals.state.seriesId = "series-a";
+  internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  const savingA = internals.saveSkippedChapterUrls();
+  internals.state.seriesId = "series-b";
+  internals.state.skippedChapterUrls = new Set(["/chapter/b"]);
+  const savingB = internals.saveSkippedChapterUrls();
+  await Promise.all([savingA, savingB]);
+
+  assert.deepEqual(Array.from(savedPrefs["skippedChapterUrlsBySeries:series-a"]), ["/chapter/a"]);
+  assert.deepEqual(Array.from(savedPrefs["skippedChapterUrlsBySeries:series-b"]), ["/chapter/b"]);
 });
 
 test("extension update handles a denied lock and an explicit force install", async () => {
