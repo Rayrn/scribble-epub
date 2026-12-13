@@ -2072,13 +2072,14 @@ test("re-packing takes the shared operation lock around its cover fetch and refu
   assert.match(panel.byId("statusBanner").textContent, /in progress/);
 });
 
-test("settings live in tabs: one panel shows at a time, and none before a story is loaded", async () => {
+test("settings live in tabs: one panel shows at a time, and only Options before a story is loaded", async () => {
   const { byId, internals } = await loadSidePanel();
   const panels = ["tabPlan", "tabSplits", "tabSkips", "tabOptions"];
   const visible = () => panels.filter((id) => !byId(id).hidden);
 
+  // With no story only Options shows, without the tab strip, so the updater stays reachable.
   internals.renderStoryState();
-  assert.deepEqual(visible(), []);
+  assert.deepEqual(visible(), ["tabOptions"]);
   assert.equal(byId("panelTabs").hidden, true);
 
   internals.state.seriesId = "series-a";
@@ -2112,8 +2113,8 @@ test("the docked run bar summarises the plan, with split and skip counts on the 
   byId("totalToGrabInput").value = "250";
   byId("chunkSizeInput").value = "100";
   internals.updateVolumePreviewHint();
-  assert.equal(byId("startRunBtn").textContent, "Download 3 EPUBs");
-  assert.match(byId("dockSummaryText").textContent, /^250 chapters → 3 EPUBs · ~/);
+  assert.equal(byId("startRunBtn").textContent, "Download EPUBs", "no exact count without the chapter list");
+  assert.match(byId("dockSummaryText").textContent, /^250 chapters → about 3 EPUBs · ~/);
   assert.equal(byId("tabSplitsBadge").hidden, true);
   assert.equal(byId("tabSkipsBadge").hidden, true);
 
@@ -2125,16 +2126,15 @@ test("the docked run bar summarises the plan, with split and skip counts on the 
   assert.equal(byId("tabSplitsBadge").hidden, false);
   assert.match(byId("dockSummaryText").textContent, /· 2 splits edited · 1 skipped$/);
 
-  byId("totalToGrabInput").value = "100";
-  internals.updateVolumePreviewHint();
-  assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
+  // Edited splits change the estimate: a split at the last chapter leaves one EPUB, not three.
+  byId("volumeBreaksInput").value = "250";
+  internals.renderSkippedChapterList();
+  assert.match(byId("dockSummaryText").textContent, /^250 chapters → about 1 EPUB · /);
+  assert.match(byId("volumePreviewHint").textContent, /^About 1 EPUB /);
 
   internals.state.grabAllRemaining = true;
   internals.updateVolumePreviewHint();
   assert.equal(byId("startRunBtn").textContent, "Download EPUBs", "all-remaining with an unknown total has no count");
-  internals.state.totalChapters = 100;
-  internals.updateVolumePreviewHint();
-  assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
 });
 
 test("the theme toggle overrides the system theme and the choice is saved and restored", async () => {
@@ -2161,4 +2161,29 @@ test("the theme toggle overrides the system theme and the choice is saved and re
   assert.equal(restored.document.documentElement.dataset.theme, "light");
   const junk = await loadSidePanel({ storageGet: async (defaults) => ({ ...defaults, theme: "neon" }) });
   assert.equal(junk.document.documentElement.dataset.theme, undefined, "unknown saved values fall back to system");
+});
+
+test("the EPUB count is exact once the chapter list is loaded, and follows splits and skips", async () => {
+  const { byId, internals } = await loadSidePanel({ chunkChaptersIntoVolumes: realChunkChaptersIntoVolumes });
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.tocEntries = Array.from({ length: 30 }, (_, index) => ({
+    index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
+  }));
+  byId("totalToGrabInput").value = "30";
+  byId("chunkSizeInput").value = "10";
+  internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
+  assert.equal(byId("startRunBtn").textContent, "Download 3 EPUBs");
+  assert.match(byId("volumePreviewHint").textContent, /^Will output 3 EPUBs /);
+  assert.match(byId("dockSummaryText").textContent, /^30 chapters → 3 EPUBs · /);
+
+  byId("volumeBreaksInput").value = "30";
+  byId("volumeBreaksInput").listeners.get("input")[0]();
+  assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
+
+  // A volume whose chapters are all skipped produces no EPUB.
+  byId("volumeBreaksInput").value = "";
+  state.skippedChapterUrls = new Set(Array.from({ length: 10 }, (_, index) => `/chapter/${index + 1}`));
+  internals.renderSkippedChapterList();
+  assert.equal(byId("startRunBtn").textContent, "Download 2 EPUBs");
 });

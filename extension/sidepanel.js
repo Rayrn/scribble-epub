@@ -441,6 +441,18 @@ function showBanner(message, kind = "info") {
   el.className = `status-banner ${kind}`;
 }
 
+/**
+ * How many EPUBs the grab will produce. With the chapter list loaded this runs the same split and
+ * skip logic as the run. Without it, edited splits are honoured and the rest is sized by chunk.
+ */
+function planVolumeCount(grabCount, chunkSize) {
+  const planned = getVolumeStartsByUrl().size;
+  if (planned > 0) return { count: planned, exact: true };
+  const breaks = getManualVolumeBreaks(grabCount, { quiet: true }) || [];
+  const tail = grabCount - (breaks.at(-1) ?? 0);
+  return { count: breaks.length + (tail > 0 ? Math.ceil(tail / chunkSize) : 0), exact: false };
+}
+
 function updateVolumePreviewHint() {
   const startNum = getStartNumber();
   const chunkSize = getChunkSize();
@@ -459,12 +471,14 @@ function updateVolumePreviewHint() {
     return;
   }
 
-  const volCount = Math.ceil(grabCount / chunkSize);
+  const { count: volCount, exact } = planVolumeCount(grabCount, chunkSize);
   const endNum = startNum + grabCount - 1;
   const estMs = Math.max(0, grabCount - 1) * (getDelaySeconds() * 1000 + 650) + 800;
-  $("volumePreviewHint").textContent = `About ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
-  $("startRunBtn").textContent = `Download ${volCount} EPUB${volCount === 1 ? "" : "s"}`;
-  planSummary = `${grabCount} chapter${grabCount === 1 ? "" : "s"} → ${volCount} EPUB${volCount === 1 ? "" : "s"} · ~${formatDuration(estMs)} uncached`;
+  $("volumePreviewHint").textContent = `${exact ? "Will output" : "About"} ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
+  // Only a count taken from the loaded chapter list matches what the run produces, so the
+  // button stays generic and the summary says "about" until then.
+  $("startRunBtn").textContent = exact ? `Download ${volCount} EPUB${volCount === 1 ? "" : "s"}` : "Download EPUBs";
+  planSummary = `${grabCount} chapter${grabCount === 1 ? "" : "s"} → ${exact ? "" : "about "}${volCount} EPUB${volCount === 1 ? "" : "s"} · ~${formatDuration(estMs)} uncached`;
   updateDockSummary();
 }
 
@@ -493,8 +507,8 @@ const TABS = [
 ];
 let activeTab = "tabPlan";
 
-function showTab(panelId) {
-  if (panelId) activeTab = panelId;
+function showTab(panelId, { remember = true } = {}) {
+  if (remember) activeTab = panelId;
   for (const [panel, button] of TABS) {
     const selected = panel === panelId;
     $(panel).hidden = !selected;
@@ -847,7 +861,8 @@ function renderStoryState() {
   $("storyCard").hidden = !hasStory;
   $("panelTabs").hidden = !hasStory;
   $("actionCard").hidden = !hasStory;
-  showTab(hasStory ? activeTab : null);
+  // Without a story only Options (settings and the updater) makes sense, and it needs no tab strip.
+  showTab(hasStory ? activeTab : "tabOptions", { remember: hasStory });
   if (!hasStory) return;
 
   $("pageModeBadge").textContent = state.mode === "chapter" ? "Chapter Tab" : "Series Page";
@@ -1090,7 +1105,7 @@ function renderSkippedChapterList() {
   let refocus = null;
   list.replaceChildren();
   $("skipChapterSelectionSummary").textContent = `${state.skippedChapterUrls.size} skipped`;
-  updateDockSummary();
+  updateVolumePreviewHint();
   if (state.tocEntries.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted-xs";
