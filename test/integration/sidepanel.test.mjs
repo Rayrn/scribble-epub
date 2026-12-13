@@ -721,7 +721,7 @@ test("side panel handles preference storage failures and keeps safe defaults", a
   await internals.savePrefs();
   internals.updateVolumePreviewHint();
   assert.equal(internals.state.running, false);
-  assert.match(byId("volumePreviewHint").textContent, /around 100 chapters each, up to 110/);
+  assert.match(byId("volumePreviewHint").textContent, /^About 1 EPUB \(Ch\. 1–100\) · within the 100-per-EPUB limit · about /);
 });
 
 test("side panel resolves and rejects browser download requests and clears local volumes", async () => {
@@ -2135,6 +2135,7 @@ test("the docked run bar summarises the plan, with split and skip counts on the 
   internals.state.grabAllRemaining = true;
   internals.updateVolumePreviewHint();
   assert.equal(byId("startRunBtn").textContent, "Download EPUBs", "all-remaining with an unknown total has no count");
+  assert.equal(byId("volumePreviewHint").textContent, "All remaining chapters from Ch. 1 onwards, split at about 100 chapters per EPUB");
 });
 
 test("the theme toggle overrides the system theme and the choice is saved and restored", async () => {
@@ -2175,12 +2176,13 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   byId("chunkSizeInput").value = "10";
   internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
   assert.equal(byId("startRunBtn").textContent, "Download 3 EPUBs");
-  assert.match(byId("volumePreviewHint").textContent, /^Will output 3 EPUBs /);
+  assert.match(byId("volumePreviewHint").textContent, /^3 EPUBs \(Ch\. 1–30\) · 30 chapters is over the 10-per-EPUB limit, so it splits · about .* to fetch if nothing is cached$/);
   assert.match(byId("dockSummaryText").textContent, /^30 chapters → 3 EPUBs · /);
 
   byId("volumeBreaksInput").value = "30";
   byId("volumeBreaksInput").listeners.get("input")[0]();
   assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · split where you set · /);
 
   // A volume whose chapters are all skipped produces no EPUB.
   byId("volumeBreaksInput").value = "";
@@ -2216,7 +2218,7 @@ test("the exact count follows what the run selects: fewer chapters than asked, a
   internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
   // The default 100-chapter grab of a 30-chapter story only selects 30.
   assert.match(byId("dockSummaryText").textContent, /^30 chapters → 1 EPUB · /);
-  assert.match(byId("volumePreviewHint").textContent, /^Will output 1 EPUB \(Ch\. 1–30,/);
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · within the 100-per-EPUB limit · /);
 
   // Chapter 35 is past the list: the run clamps it, so the panel must not claim zero EPUBs.
   state.mode = "series";
