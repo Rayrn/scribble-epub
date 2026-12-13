@@ -910,6 +910,13 @@ function markSkippedChapterSelectionChanged() {
   skippedChapterSelectionRevision += 1;
 }
 
+function resetSkippedChapterSelectionForStoryChange(previousSeriesId) {
+  if (previousSeriesId === state.seriesId) return;
+  state.skippedChapterUrls = new Set();
+  markSkippedChapterSelectionChanged();
+  renderSkippedChapterList();
+}
+
 async function saveSkippedChapterUrls() {
   const seriesId = state.seriesId;
   if (!seriesId) return;
@@ -994,6 +1001,7 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null, inspe
     const parsed = parseSeriesDocument(doc, info.canonicalUrl);
     state.mode = "series";
     state.seriesId = parsed.seriesId;
+    resetSkippedChapterSelectionForStoryChange(previousSeriesId);
     state.seriesUrl = parsed.seriesUrl;
     state.title = parsed.title;
     state.author = parsed.author;
@@ -1055,6 +1063,7 @@ async function applyParsedDocument(doc, url, rawHtml = null, tabId = null, inspe
     state.mode = "chapter";
     state.startBySeriesIndex = false;
     state.seriesId = parsedCh.seriesId;
+    resetSkippedChapterSelectionForStoryChange(previousSeriesId);
     state.seriesUrl = parsedCh.seriesUrl || info.inferredSeriesUrl || "";
     state.title = parsedCh.seriesTitle || "";
     state.author = parsedCh.author || "Unknown Author";

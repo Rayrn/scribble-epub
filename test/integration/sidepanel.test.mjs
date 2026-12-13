@@ -1131,6 +1131,41 @@ test("a pending chapter inspection cannot replace a newer tab selection", async 
   assert.equal(panel.byId("startChapterLabel").textContent, "Chapter 7: Second");
 });
 
+test("changing stories clears old skip choices before asynchronous cache hydration", async () => {
+  const seriesUrl = "https://www.scribblehub.com/series/series-b/story-b/";
+  let resolveCachedSeries;
+  const panel = await loadSidePanel(seriesPageOptions(seriesUrl, {
+    tabs: [],
+    classifyScribbleUrl: (url) => ({ kind: "series", canonicalUrl: url, seriesId: "series-b" }),
+    parseSeriesDocument: () => ({
+      seriesId: "series-b", seriesUrl, title: "Story B", author: "Author",
+      coverUrl: null, description: "", genres: [], totalChapters: 0,
+      firstChapterUrl: null, continueChapterUrl: null, continueChapterLabel: null,
+    }),
+    cache: {
+      getSeries: () => new Promise((resolve) => { resolveCachedSeries = resolve; }),
+      async getChaptersForSeries() { return []; },
+      async saveSeries() {},
+    },
+    storageGet: (key) => Promise.resolve({
+      [key]: key === "skippedChapterUrlsBySeries:series-b" ? ["/chapter/b"] : undefined,
+    }),
+  }));
+
+  panel.internals.state.seriesId = "series-a";
+  panel.internals.state.skippedChapterUrls = new Set(["/chapter/a"]);
+  const inspection = panel.internals.applyParsedDocument({}, seriesUrl);
+
+  assert.equal(panel.internals.state.seriesId, "series-b");
+  assert.deepEqual(Array.from(panel.internals.state.skippedChapterUrls), []);
+  assert.deepEqual(Array.from(panel.internals.buildBackgroundRunConfig().skipUrls), []);
+
+  resolveCachedSeries(null);
+  await inspection;
+
+  assert.deepEqual(Array.from(panel.internals.state.skippedChapterUrls), ["/chapter/b"]);
+});
+
 test("an idle inspection cannot replace skip settings restored from a running background job", async () => {
   const seriesUrl = "https://www.scribblehub.com/series/411747/story/";
   let releaseSkipRead;
