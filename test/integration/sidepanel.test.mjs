@@ -781,7 +781,7 @@ test("side panel handles preference storage failures and keeps safe defaults", a
   await internals.savePrefs();
   internals.updateVolumePreviewHint();
   assert.equal(internals.state.running, false);
-  assert.match(byId("volumePreviewHint").textContent, /around 100 chapters each, up to 110/);
+  assert.match(byId("volumePreviewHint").textContent, /^About 1 EPUB \(Ch\. 1–100\) · fits in one EPUB \(target 100 chapters each\) · about /);
 });
 
 test("side panel resolves and rejects browser download requests and clears local volumes", async () => {
@@ -2195,6 +2195,7 @@ test("the docked run bar summarises the plan, with split and skip counts on the 
   internals.state.grabAllRemaining = true;
   internals.updateVolumePreviewHint();
   assert.equal(byId("startRunBtn").textContent, "Download EPUBs", "all-remaining with an unknown total has no count");
+  assert.equal(byId("volumePreviewHint").textContent, "All remaining chapters from Ch. 1 onwards, split at about 100 chapters per EPUB");
 });
 
 test("the theme toggle overrides the system theme and the choice is saved and restored", async () => {
@@ -2235,12 +2236,13 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   byId("chunkSizeInput").value = "10";
   internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
   assert.equal(byId("startRunBtn").textContent, "Download 3 EPUBs");
-  assert.match(byId("volumePreviewHint").textContent, /^Will output 3 EPUBs /);
+  assert.match(byId("volumePreviewHint").textContent, /^3 EPUBs \(Ch\. 1–30\) · 30 chapters at a target of 10 per EPUB · about .* to fetch if nothing is cached$/);
   assert.match(byId("dockSummaryText").textContent, /^30 chapters → 3 EPUBs · /);
 
   byId("volumeBreaksInput").value = "30";
   byId("volumeBreaksInput").listeners.get("input")[0]();
   assert.equal(byId("startRunBtn").textContent, "Download 1 EPUB");
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · split where you set · /);
 
   // A volume whose chapters are all skipped produces no EPUB.
   byId("volumeBreaksInput").value = "";
@@ -2252,6 +2254,7 @@ test("the EPUB count is exact once the chapter list is loaded, and follows split
   state.skippedChapterUrls = new Set(state.tocEntries.map((entry) => entry.url));
   internals.renderSkippedChapterList();
   assert.equal(byId("startRunBtn").textContent, "Download 0 EPUBs");
+  assert.match(byId("volumePreviewHint").textContent, /· every selected chapter is skipped · /);
   assert.match(byId("dockSummaryText").textContent, /→ 0 EPUBs · /);
 
   // A loaded list shorter than the series can be continued past by the run, so the count is an estimate.
@@ -2276,7 +2279,7 @@ test("the exact count follows what the run selects: fewer chapters than asked, a
   internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
   // The default 100-chapter grab of a 30-chapter story only selects 30.
   assert.match(byId("dockSummaryText").textContent, /^30 chapters → 1 EPUB · /);
-  assert.match(byId("volumePreviewHint").textContent, /^Will output 1 EPUB \(Ch\. 1–30,/);
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · fits in one EPUB \(target 100 chapters each\) · /);
 
   // Chapter 35 is past the list: the run clamps it, so the panel must not claim zero EPUBs.
   state.mode = "series";
@@ -2292,4 +2295,49 @@ test("Options is the visible panel in the page markup, so the updater works befo
   const hiddenInMarkup = (id) => new RegExp(`<[^>]*id="${id}"[^>]*\\shidden[\\s>]`).test(html);
   assert.equal(hiddenInMarkup("tabOptions"), false);
   for (const id of ["tabPlan", "tabSplits", "tabSkips", "panelTabs"]) assert.equal(hiddenInMarkup(id), true, id);
+});
+
+test("the plan hint treats the per-EPUB size as a target, not a cap", async () => {
+  const { byId, internals } = await loadSidePanel({ chunkChaptersIntoVolumes: realChunkChaptersIntoVolumes });
+  const state = internals.state;
+  state.seriesId = "series-a";
+  state.totalChapters = 105;
+  state.tocEntries = Array.from({ length: 105 }, (_, index) => ({
+    index: index + 1, title: `Chapter ${index + 1}: Story`, url: `/chapter/${index + 1}`,
+  }));
+  byId("totalToGrabInput").value = "105";
+  byId("chunkSizeInput").value = "100";
+  internals.setStartPoint({ url: "/chapter/1", label: "#1", startNumber: 1 });
+  // A title-aware cut can land past the target, so the wording follows the count and never says "limit".
+  const hint = byId("volumePreviewHint").textContent;
+  assert.match(hint, /^2 EPUBs \(Ch\. 1–105\) · 105 chapters at a target of 100 per EPUB · /);
+  assert.doesNotMatch(hint, /limit/);
+
+  byId("totalToGrabInput").value = "60";
+  internals.updateVolumePreviewHint();
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–60\) · fits in one EPUB \(target 100 chapters each\) · /);
+
+  // An edited split past the chapters actually selected is ignored by the run, so it is not "where you set".
+  state.totalChapters = 30;
+  state.tocEntries = state.tocEntries.slice(0, 30);
+  byId("totalToGrabInput").value = "100";
+  byId("volumeBreaksInput").value = "50";
+  internals.updateVolumePreviewHint();
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · fits in one EPUB \(target 100 chapters each\) · /);
+
+  // Skips that reduce the output to one EPUB, or none, change the explanation too.
+  byId("volumeBreaksInput").value = "";
+  byId("totalToGrabInput").value = "30";
+  byId("chunkSizeInput").value = "10";
+  state.skippedChapterUrls = new Set(Array.from({ length: 20 }, (_, index) => `/chapter/${index + 1}`));
+  internals.renderSkippedChapterList();
+  assert.match(byId("volumePreviewHint").textContent, /^1 EPUB \(Ch\. 1–30\) · fits in one EPUB \(target 10 chapters each\) · /);
+  state.skippedChapterUrls = new Set(state.tocEntries.map((entry) => entry.url));
+  internals.renderSkippedChapterList();
+  assert.match(byId("volumePreviewHint").textContent, /^0 EPUBs \(Ch\. 1–30\) · every selected chapter is skipped · /);
+
+  // An edited split must not hide that nothing will be produced.
+  byId("volumeBreaksInput").value = "10";
+  internals.renderSkippedChapterList();
+  assert.match(byId("volumePreviewHint").textContent, /^0 EPUBs \(Ch\. 1–30\) · every selected chapter is skipped · /);
 });

@@ -466,7 +466,6 @@ function planVolumeCount(grabCount, chunkSize) {
 function updateVolumePreviewHint() {
   const startNum = getStartNumber();
   const chunkSize = getChunkSize();
-  const maxVolumeSize = chunkSize + getVolumeBoundaryWindow(chunkSize);
   const grabCount = state.grabAllRemaining
     ? state.totalChapters
       ? Math.max(1, state.totalChapters - startNum + 1)
@@ -474,7 +473,7 @@ function updateVolumePreviewHint() {
     : getTotalToGrab();
 
   if (grabCount == null) {
-    $("volumePreviewHint").textContent = `Will fetch all remaining chapters from Ch. ${startNum} onwards in EPUBs around ${chunkSize} chapters each (up to ${maxVolumeSize})`;
+    $("volumePreviewHint").textContent = `All remaining chapters from Ch. ${startNum} onwards, split at about ${chunkSize} chapters per EPUB`;
     $("startRunBtn").textContent = "Download EPUBs";
     planSummary = `Ch. ${startNum} onwards`;
     updateDockSummary();
@@ -484,7 +483,18 @@ function updateVolumePreviewHint() {
   const { count: volCount, exact, chapters } = planVolumeCount(grabCount, chunkSize);
   const endNum = startNum + chapters - 1;
   const estMs = Math.max(0, chapters - 1) * (getDelaySeconds() * 1000 + 650) + 800;
-  $("volumePreviewHint").textContent = `${exact ? "Will output" : "About"} ${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}, around ${chunkSize} chapters each, up to ${maxVolumeSize}) · ~${formatDuration(estMs)} uncached`;
+  // Say why the grab is one EPUB or several. The size is a target, not a cap: a title-aware cut can
+  // land up to a few chapters past it, so the reason follows the count and never calls it a limit.
+  // Positions past the chapters actually selected are ignored by the run, so they do not count.
+  const hasEditedSplits = (getManualVolumeBreaks(chapters, { quiet: true }) || []).length > 0;
+  const reason = volCount === 0
+    ? "every selected chapter is skipped"
+    : hasEditedSplits
+      ? "split where you set"
+      : volCount === 1
+        ? `fits in one EPUB (target ${chunkSize} chapters each)`
+        : `${chapters} chapters at a target of ${chunkSize} per EPUB`;
+  $("volumePreviewHint").textContent = `${exact ? "" : "About "}${volCount} EPUB${volCount === 1 ? "" : "s"} (Ch. ${startNum}–${endNum}) · ${reason} · about ${formatDuration(estMs)} to fetch if nothing is cached`;
   // Only a count taken from the loaded chapter list matches what the run produces, so the
   // button stays generic and the summary says "about" until then.
   $("startRunBtn").textContent = exact ? `Download ${volCount} EPUB${volCount === 1 ? "" : "s"}` : "Download EPUBs";
